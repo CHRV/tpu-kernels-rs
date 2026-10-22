@@ -1,0 +1,17 @@
+[package]
+name = "tpu-pjrt"
+description = "Safe wrapper over the PJRT C API of a dynamically loaded TPU plugin (libtpu.so)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libloading.workspace = true
+thiserror.workspace = true
+tpu-pjrt-sys.workspace = true
+tpu-types.workspace = true
+
+[lints]
+workspace = true

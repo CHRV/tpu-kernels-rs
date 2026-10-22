@@ -1,0 +1,15 @@
+[package]
+name = "mosaic-export"
+description = "Prints a mosaic-ir module as serialized Mosaic: MLIR generic form, stable_mosaic-prefixed and versioned."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mosaic-ir.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

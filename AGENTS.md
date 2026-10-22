@@ -1,0 +1,149 @@
+# TPU kernels in Rust
+
+Write Mosaic TPU kernels in Rust and run them through libtpu's PJRT C API,
+with no Python in the loop. Phase 0 findings (formats, versions, what libtpu
+accepts) are in `reference/README.md`; read it before changing an exporter.
+
+## Pipeline and crates
+
+```
+tpu-kernel ──► mosaic-ir ──► mosaic-export ──► tpu-hlo ──► tpu-pjrt ──► libtpu.so
+ (Kiln API)    (pliron IR)    (generic MLIR     (StableHLO   (PJRT C API,
+                               text, versioned)  custom_call) dlopen)
+                              tpu-runtime glues them together
+```
+
+| Crate | Role | Depends on (workspace) |
+|---|---|---|
+| `tpu-types` | `DType`, `TensorSpec`: shared vocabulary | none (leaf) |
+| `tpu-pjrt-sys` | raw bindings, generated from `include/pjrt_c_api.h` | none (leaf) |
+| `tpu-hlo` | StableHLO text wrapping a kernel in `tpu_custom_call` | tpu-types |
+| `tpu-pjrt` | safe PJRT wrapper: plugin, client, buffers, executables | tpu-pjrt-sys, tpu-types |
+| `mosaic-ir` | pliron ops/types/attrs mirroring MLIR (`func`, `arith`, `math`, `scf`, `vector`, `tpu`) | tpu-types |
+| `mosaic-export` | pliron module → `stable_mosaic.`-prefixed generic MLIR | mosaic-ir |
+| `tpu-kernel` | Kiln-shaped authoring API (`Kernel`, `Ref`, `Tile`) | mosaic-ir, tpu-types |
+| `tpu-runtime` | `lower` (no TPU) and `Runtime::compile` / `run` | all of the above |
+
+Two independent stacks meet only in `tpu-runtime`: the **IR stack**
+(`mosaic-ir`, `mosaic-export`, `tpu-kernel`) and the **execution stack**
+(`tpu-pjrt-sys`, `tpu-pjrt`, `tpu-hlo`). The execution stack never depends on
+pliron, so it builds in seconds.
+
+## Working in parallel
+
+- One agent, one crate. Each crate builds and tests alone:
+  `cargo test -p <crate>`, `cargo clippy -p <crate> --all-targets`.
+- Cross-crate contracts are the public items listed in each `lib.rs`. Change
+  a contract only in its own commit, and update its callers in the same
+  change.
+- Where things go:
+  - **New MLIR op**: `mosaic-ir/src/dialects/<dialect>.rs`. Set every
+    attribute Pallas emits, with the same values.
+  - **New type or attribute**: `mosaic-ir/src/{types,attributes}.rs`, with
+    its `MlirType` / `MlirAttr` impl next to it. The exporter needs no change.
+  - **New authoring feature**: `tpu-kernel/src/builder.rs` (memory, control
+    flow, DMAs, matmul), `tpu-kernel/src/tile_ops.rs` (elementwise math,
+    comparisons, conversions, reductions, broadcasts) or
+    `tpu-kernel/src/slicing.rs` (parts of refs, DMAs of slices, double
+    buffering).
+  - **New PJRT call**: `tpu-pjrt`. Regenerate the bindings with
+    `scripts/regen-pjrt-bindings.sh`; never edit `bindings.rs` by hand.
+- Golden files: `reference/mosaic/*.body.generic.mlir` are real JAX outputs.
+  An exporter test must match them byte for byte
+  (`mosaic-export/tests/golden.rs`). Generate them with
+  `tools/mosaic/pallas_refs.py` (add the Pallas kernel to its `KERNELS`);
+  never edit them by hand.
+- A new op is done when (1) a golden test reproduces the Pallas reference
+  that uses it, (2) an example using it passes `scripts/verify-examples.sh`,
+  and (3) the example passes on a TPU.
+
+## Commands
+
+```sh
+cargo test --workspace && cargo clippy --workspace --all-targets   # must stay clean
+cargo fmt --all
+cargo run -p tpu-runtime --example matmul -- --emit                # print Mosaic + StableHLO
+scripts/setup-jax.sh                                               # once: .venv-jax (JAX CPU)
+scripts/verify-examples.sh                                         # verify every example's Mosaic, no TPU
+.venv-jax/bin/python -I tools/mosaic/pallas_refs.py reference/mosaic NAME   # new reference
+scripts/colab-run-example.sh tpu tpu-runtime "matmul dma"          # run on a real TPU
+```
+
+Most work needs no TPU. JAX CPU lowers Pallas kernels for TPU (output
+identical to the TPU's) and jaxlib carries the real `tpu` dialect verifier, so
+`tools/mosaic/check.py` catches malformed kernels locally. Only libtpu's
+layout and code generation passes, and numerics, need the hardware.
+
+TPU access goes through the Colab CLI: create a session with
+`colab new --tpu v5e1 -s tpu`, and **stop it when done** (`colab stop -s tpu`),
+because it consumes compute units. The TPU accepts one process at a time: do
+not import `jax` in the session's kernel before running a Rust binary.
+
+## Authoring API (tpu-kernel)
+
+- `Kernel::builder(name).grid(..).input(..).output(..).scratch(..).build(body)`.
+- Grid axes default to `Arbitrary` (in order), like Pallas; mark independent
+  axes `Parallel` explicitly.
+- Operands: `OperandSpec::vmem` (whole array in VMEM), `::blocked(array,
+  block, IndexMap)` (Mosaic pipelines one block per grid point), `::hbm`
+  (left in HBM, moved with DMAs). Index maps get an `IndexBuilder` with the
+  same scalar ops as the body (`iadd`, `imul`, `imod` = Python `%`...).
+- Body:
+  - tiles: `load`, `store`, `add`..`min` (float and integer), `full`,
+    `splat`, `iota`, `broadcast` (scalar), `broadcast_to` (size-1 dims),
+    `zeros_like`, `dot` (f32 accumulation, bf16 inputs allowed) and
+    `dot_with` (`DotOptions`: transposed operands, `ContractPrecision`);
+  - parts of refs: `x.at([Ix::ds(start, len), Ix::at(i), Ix::All])` gives
+    a `VmemSlice` that `load` / `store` / `zeros_like` accept (`Ix::at`
+    drops the dimension); dynamic offsets on the last two dimensions go
+    through `multiple_of` (`pl.multiple_of`);
+  - math: `exp`, `log`, `sqrt`, `rsqrt`, `tanh`, `abs`, `neg`;
+  - masks: `compare_tiles` -> `Mask`, `select_tiles`, `mask_and`/`mask_or`;
+  - `cast` between `f32`, `bf16` and `s32`; `reduce_sum`/`max`/`min` along
+    an axis, kept with size 1 (f32 and s32, rank >= 2);
+  - scalars: `program_id`, `constant`, `iadd`.., `compare`, `select`,
+    `multiple_of`;
+  - DMAs: `copy_in` / `copy_out` between a `VmemBuffer` and an `HbmRef` or
+    a part of one (`hbm.at([...])`), then `wait`; `stream_in` streams an
+    HBM array through two VMEM slots (`ScratchSpec::DmaSemaphores(2)`),
+    overlapping the copy of chunk `i + 1` with the work on chunk `i`;
+  - control flow: `when`, `fori_loop` carrying any `Carry` (a `Tile`, a
+    `Scalar`, or tuples of them).
+- Safety rules enforced by types or at build time: `VmemBuffer` and
+  `DmaSemaphore` move into a `Dma` and come back only from `wait`; a
+  `VmemSlice` borrows its buffer, which then cannot go into a DMA; a DMA not
+  waited for, or started inside `when` / `fori_loop` and waited outside, is a
+  `KernelError`; `stream_in` owns the slots and semaphores while it streams;
+  static slice bounds and loop carry types are checked.
+- Host data: `tpu_types::HostArray` (bytes + spec, `f32`/`bf16`/`s32`
+  constructors) is what `CompiledKernel::run` takes and returns.
+- Whole-array operands of a grid kernel get `pipeline_mode = synchronous`
+  (one buffer), like in Pallas.
+- Not yet: scalar prefetch and SMEM, masked stores, `when` with else, loops
+  with a step, reshape/transpose/rotate/gather, streaming out to HBM
+  (`stream_out`) and DMAs on semaphore arrays outside `stream_in`,
+  semaphores beyond DMAs, multiple cores and chips.
+
+## Code style
+
+Google has no public Rust style guide yet; Chromium and Android use the
+community style enforced by rustfmt, with these Google conventions on top:
+
+- Formatting: `rustfmt.toml` = AOSP settings (`use_small_heuristics = "Max"`,
+  Unix newlines). Always run `cargo fmt`.
+- `unsafe`: every block has a `// SAFETY:` comment explaining why its
+  preconditions hold (`clippy::undocumented_unsafe_blocks`). Inside an
+  `unsafe fn`, operations still need their own `unsafe` blocks
+  (`unsafe_op_in_unsafe_fn = deny`).
+- No `unwrap` / `expect` in library code: return errors (`thiserror` enums,
+  one per crate). Allowed in tests.
+- Documentation: every public item has a `///` doc whose first line is a
+  summary sentence (`missing_docs`). Each crate's `//!` says what it does and
+  what it must not depend on.
+- Imports: `std`, then external crates, then `crate::`, separated by blank
+  lines, one `use` per path.
+- Naming follows the Rust API guidelines. MLIR names stay verbatim in
+  strings and docs (`tpu.vector_store`), Rust names are idiomatic
+  (`VectorStoreOp`).
+- Comments explain why, not what. Keep them current.
+- MSRV is 1.91 (pliron's macros need it).

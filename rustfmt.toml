@@ -1,0 +1,4 @@
+# Same settings as AOSP's shared rustfmt.toml (build/soong/scripts/rustfmt.toml).
+edition = "2024"
+use_small_heuristics = "Max"
+newline_style = "Unix"

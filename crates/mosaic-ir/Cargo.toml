@@ -1,0 +1,16 @@
+[package]
+name = "mosaic-ir"
+description = "pliron dialects modeling the MLIR subset accepted by Mosaic TPU (func, arith, vector, tpu)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pliron.workspace = true
+thiserror.workspace = true
+tpu-types.workspace = true
+
+[lints]
+workspace = true

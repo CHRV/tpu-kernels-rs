@@ -1,0 +1,15 @@
+[package]
+name = "tpu-hlo"
+description = "Builds the StableHLO text module that wraps a Mosaic kernel in a tpu_custom_call."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+tpu-types.workspace = true
+
+[lints]
+workspace = true

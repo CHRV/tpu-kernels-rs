@@ -1,0 +1,11 @@
+[package]
+name = "tpu-pjrt-sys"
+description = "Raw bindings to the PJRT C API (pjrt_c_api.h), generated once and committed."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

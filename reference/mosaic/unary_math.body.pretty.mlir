@@ -1,0 +1,55 @@
+module attributes {stable_mosaic.version = 17 : i64} {
+  func.func @unary_math_kernel(%arg0: memref<8x128xf32, #tpu.memory_space<vmem>>, %arg1: memref<8x128xf32, #tpu.memory_space<vmem>>, %arg2: memref<8x128xf32, #tpu.memory_space<vmem>>, %arg3: memref<8x128xf32, #tpu.memory_space<vmem>>, %arg4: memref<8x128xf32, #tpu.memory_space<vmem>>, %arg5: memref<8x128xf32, #tpu.memory_space<vmem>>, %arg6: memref<8x128xf32, #tpu.memory_space<vmem>>, %arg7: memref<8x128xf32, #tpu.memory_space<vmem>>, %arg8: memref<8x128xf32, #tpu.memory_space<vmem>>) attributes {dimension_semantics = [], scalar_prefetch = 0 : i64, scratch_operands = 0 : i64, tpu.core_type = #tpu.core_type<tc>} {
+    %c0 = arith.constant 0 : index
+    %c0_0 = arith.constant 0 : index
+    %0 = vector.load %arg0[%c0, %c0_0] : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>
+    %1 = math.exp %0 : vector<8x128xf32>
+    %2 = math.log %0 : vector<8x128xf32>
+    %3 = math.sqrt %0 : vector<8x128xf32>
+    %4 = math.rsqrt %0 : vector<8x128xf32>
+    %5 = math.tanh %0 : vector<8x128xf32>
+    %6 = math.absf %0 : vector<8x128xf32>
+    %cst = arith.constant 0.000000e+00 : f32
+    %7 = vector.broadcast %cst : f32 to vector<8x128xf32>
+    %8 = arith.subf %7, %0 : vector<8x128xf32>
+    %cst_1 = arith.constant 1.000000e+00 : f32
+    %9 = vector.broadcast %cst_1 : f32 to vector<8x128xf32>
+    %10 = arith.cmpf ogt, %0, %9 : vector<8x128xf32>
+    %cst_2 = arith.constant 0.000000e+00 : f32
+    %11 = vector.broadcast %cst_2 : f32 to vector<8x128xf32>
+    %12 = arith.select %10, %0, %11 : vector<8x128xi1>, vector<8x128xf32>
+    %c0_3 = arith.constant 0 : index
+    %c0_4 = arith.constant 0 : index
+    %13 = vector.load %arg1[%c0_3, %c0_4] : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>
+    tpu.vector_store %arg1[%c0_3, %c0_4], %1 {strides = array<i32>} : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>, 
+    %c0_5 = arith.constant 0 : index
+    %c0_6 = arith.constant 0 : index
+    %14 = vector.load %arg2[%c0_5, %c0_6] : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>
+    tpu.vector_store %arg2[%c0_5, %c0_6], %2 {strides = array<i32>} : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>, 
+    %c0_7 = arith.constant 0 : index
+    %c0_8 = arith.constant 0 : index
+    %15 = vector.load %arg3[%c0_7, %c0_8] : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>
+    tpu.vector_store %arg3[%c0_7, %c0_8], %3 {strides = array<i32>} : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>, 
+    %c0_9 = arith.constant 0 : index
+    %c0_10 = arith.constant 0 : index
+    %16 = vector.load %arg4[%c0_9, %c0_10] : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>
+    tpu.vector_store %arg4[%c0_9, %c0_10], %4 {strides = array<i32>} : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>, 
+    %c0_11 = arith.constant 0 : index
+    %c0_12 = arith.constant 0 : index
+    %17 = vector.load %arg5[%c0_11, %c0_12] : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>
+    tpu.vector_store %arg5[%c0_11, %c0_12], %5 {strides = array<i32>} : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>, 
+    %c0_13 = arith.constant 0 : index
+    %c0_14 = arith.constant 0 : index
+    %18 = vector.load %arg6[%c0_13, %c0_14] : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>
+    tpu.vector_store %arg6[%c0_13, %c0_14], %6 {strides = array<i32>} : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>, 
+    %c0_15 = arith.constant 0 : index
+    %c0_16 = arith.constant 0 : index
+    %19 = vector.load %arg7[%c0_15, %c0_16] : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>
+    tpu.vector_store %arg7[%c0_15, %c0_16], %8 {strides = array<i32>} : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>, 
+    %c0_17 = arith.constant 0 : index
+    %c0_18 = arith.constant 0 : index
+    %20 = vector.load %arg8[%c0_17, %c0_18] : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>
+    tpu.vector_store %arg8[%c0_17, %c0_18], %12 {strides = array<i32>} : memref<8x128xf32, #tpu.memory_space<vmem>>, vector<8x128xf32>, 
+    return
+  }
+}

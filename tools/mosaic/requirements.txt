@@ -1,0 +1,2 @@
+# Same version as the Colab TPU runtime the references were validated on.
+jax==0.11.2

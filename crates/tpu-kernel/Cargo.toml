@@ -1,0 +1,16 @@
+[package]
+name = "tpu-kernel"
+description = "Kiln-shaped API to author Mosaic TPU kernels in Rust."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mosaic-ir.workspace = true
+thiserror.workspace = true
+tpu-types.workspace = true
+
+[lints]
+workspace = true
