@@ -119,7 +119,7 @@ each layer is a dozen PJRT calls.
   - tiles: `load`, `store`, `add`..`min` (float and integer), `full`,
     `neg_inf`, `splat`, `iota`, `broadcast` (scalar), `broadcast_to` (size-1 dims),
     `zeros_like`, `dot` (f32 accumulation, bf16 inputs allowed) and
-    `dot_with` (`DotOptions`: transposed operands, `ContractPrecision`);
+    `dot_with` (`DotOptions`: transposed operands, `ContractPrecision`: `Bf16`, `Bf16x3`, `Fp32`);
   - parts of refs: `x.at([Ix::ds(start, len), Ix::at(i), Ix::All])` gives
     a `VmemSlice` that `load` / `store` / `zeros_like` accept (`Ix::at`
     drops the dimension); dynamic offsets on the last two dimensions go

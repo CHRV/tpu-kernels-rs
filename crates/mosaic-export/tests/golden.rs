@@ -836,6 +836,25 @@ fn pallas_dot_options_module(ctx: &mut Context) -> ModuleOp {
     module
 }
 
+/// `a @ b` at `Precision.HIGH`, on `f32[128, 128]`.
+fn pallas_dot_high_module(ctx: &mut Context) -> ModuleOp {
+    let f32_ty: TypeHandle = FP32Type::get(ctx).into();
+    let vmem = vmem_ty(ctx, &[128, 128], f32_ty);
+    let vector = vector_ty(ctx, &[128, 128], f32_ty);
+    let module = ModuleOp::new(ctx, mosaic_ir::pliron::ident!("kernel"));
+    let (func, at) = kernel_fn(ctx, &module, "dot_high_kernel", vec![vmem; 3], vec![]);
+    let a = load(ctx, at, func.argument(ctx, 0), vector);
+    let b = load(ctx, at, func.argument(ctx, 1), vector);
+    let acc = ConstantOp::float_splat(ctx, 0.0, vector);
+    let acc = put(ctx, at, acc).result(ctx);
+    let product = MatmulOp::new(ctx, a, b, acc, DotDimensionNumbersAttr::matmul_2d());
+    product.set_precision(ctx, ContractPrecision::Bf16x3);
+    let product = put(ctx, at, product).result(ctx);
+    store(ctx, at, func.argument(ctx, 2), product, vector);
+    finish(ctx, at);
+    module
+}
+
 /// `block * program_id + iota` along `axis`: global row or column numbers.
 fn global_iota(ctx: &mut Context, at: At, program_id: Value, axis: i64) -> Value {
     let i32 = i32_ty(ctx);
@@ -1032,6 +1051,13 @@ fn pallas_double_buffer_matches_jax_output() {
     let mut ctx = Context::new();
     let module = pallas_double_buffer_module(&mut ctx);
     assert_matches_reference(&ctx, &module, "double_buffer.body.generic.mlir");
+}
+
+#[test]
+fn pallas_dot_high_matches_jax_output() {
+    let mut ctx = Context::new();
+    let module = pallas_dot_high_module(&mut ctx);
+    assert_matches_reference(&ctx, &module, "dot_high.body.generic.mlir");
 }
 
 #[test]

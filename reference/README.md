@@ -143,6 +143,9 @@ libtpu 0.0.50 (PJRT C API 0.116), torch_tpu 0.2.0rc4.
   split point read from SMEM, offsets and sizes through `tpu.assume_multiple`
   of 8, max error 0). The size of a dynamic dimension is the SSA value that
   cut it. Pallas has no reference for this, so there is no golden file.
+- `Precision.HIGH` is `#tpu.contract_precision<bf16x3>` (`dot_high` golden). On
+  a v5e it is off by 1.3e-4 on `f32[128, 128]` products of values in
+  `[-1, 1)`, between the default (2.7e-2) and `fp32` (7e-7) (`examples/dot_options`).
 - Conversions follow `_convert_element_type_lowering_rule` (`narrow_casts`
   golden); `trunci` carries `overflowFlags = #arith.overflow<none>`.
 
@@ -153,7 +156,7 @@ libtpu 0.0.50 (PJRT C API 0.116), torch_tpu 0.2.0rc4.
 - `mosaic/<k>.body.pretty.mlir`: deserialized, readable form.
 - `mosaic/{add,matmul,dma}.{stablehlo.mlir,body.bin}`: lowered on the TPU,
   StableHLO wrapper and raw bytecode body.
-- `mosaic/{index_map_arith,fori_loop,bf16_matmul,softmax,layernorm,causal_mask,unary_math,casts,reductions,ref_slices,double_buffer,dot_options,flash_attention,tile_shapes,bitwise,when_else,gather_extract,run_scoped,scalar_prefetch,semaphores,masked_store,stream_out,remote_copy}.*`:
+- `mosaic/{index_map_arith,fori_loop,bf16_matmul,softmax,layernorm,causal_mask,unary_math,casts,reductions,ref_slices,double_buffer,dot_options,flash_attention,dot_high,tile_shapes,bitwise,when_else,gather_extract,run_scoped,scalar_prefetch,semaphores,masked_store,stream_out,remote_copy}.*`:
   lowered locally with `tools/mosaic/pallas_refs.py`.
 - `mosaic/hand_mul.*`: hand-written kernel, executed successfully.
 - `phase0/`: scripts run via `colab exec` during phase 0.

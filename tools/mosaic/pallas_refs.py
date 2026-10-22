@@ -345,6 +345,21 @@ def double_buffer():
     return fn, (f32(64, 128),)
 
 
+def dot_high():
+    """A matrix product at `Precision.HIGH` (three bf16 passes)."""
+
+    def dot_high_kernel(a_ref, b_ref, o_ref):
+        o_ref[...] = jax.lax.dot_general(
+            a_ref[...], b_ref[...], (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32, precision=jax.lax.Precision.HIGH,
+        )
+
+    def fn(a, b):
+        return pl.pallas_call(dot_high_kernel, out_shape=f32(128, 128))(a, b)
+
+    return fn, (f32(128, 128), f32(128, 128))
+
+
 def dot_options():
     """Matrix products with a transposed operand, and with f32 precision."""
 
@@ -816,6 +831,7 @@ KERNELS = {
     "ref_slices": ref_slices,
     "double_buffer": double_buffer,
     "dot_options": dot_options,
+    "dot_high": dot_high,
     "remote_copy": remote_copy,
     "flash_attention": flash_attention,
     "tile_shapes": tile_shapes,

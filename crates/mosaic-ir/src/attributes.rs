@@ -496,6 +496,8 @@ impl DotDimensionNumbersAttr {
 pub enum ContractPrecision {
     /// One pass in `bf16`.
     Bf16,
+    /// Three `bf16` passes (`lax.Precision.HIGH`).
+    Bf16x3,
     /// Full `f32` precision (`lax.Precision.HIGHEST`), in several passes.
     Fp32,
 }
@@ -510,6 +512,7 @@ impl MlirAttr for ContractPrecisionAttr {
     fn mlir_syntax(&self, _ctx: &Context) -> Result<String, SyntaxError> {
         let keyword = match self.0 {
             ContractPrecision::Bf16 => "bf16",
+            ContractPrecision::Bf16x3 => "bf16x3",
             ContractPrecision::Fp32 => "fp32",
         };
         Ok(format!("#tpu.contract_precision<{keyword}>"))
