@@ -12,7 +12,7 @@ use tpu_types::DType;
 
 use crate::KernelError;
 use crate::builder::KernelBuilder;
-use crate::values::{FloatScalar, Scalar, ScalarArg, Semaphore, SmemRef, Tile};
+use crate::values::{FloatScalar, Scalar, ScalarArg, Semaphore, SmemRef, Tile, UScalar};
 
 impl KernelBuilder<'_> {
     /// `indices` of an SMEM array as `index` values, checked against its
@@ -65,6 +65,33 @@ impl KernelBuilder<'_> {
         let ty = scalar_type(self.ctx, DType::F32);
         let op = LoadOp::new(self.ctx, src.value, positions, ty);
         Ok(FloatScalar { value: self.push(op).result(self.ctx) })
+    }
+
+    /// Element `indices` of the `u32` SMEM array `src`.
+    pub fn smem_load_u32(
+        &mut self,
+        src: &SmemRef,
+        indices: &[ScalarArg],
+    ) -> Result<UScalar, KernelError> {
+        Self::check_smem_dtype("smem_load_u32", src, DType::U32)?;
+        let positions = self.smem_positions(src, indices)?;
+        let ty = scalar_type(self.ctx, DType::U32);
+        let op = LoadOp::new(self.ctx, src.value, positions, ty);
+        Ok(UScalar { value: self.push(op).result(self.ctx) })
+    }
+
+    /// Stores the `u32` scalar `value` at `indices` of `dst`.
+    pub fn smem_store_u32(
+        &mut self,
+        dst: &SmemRef,
+        indices: &[ScalarArg],
+        value: UScalar,
+    ) -> Result<(), KernelError> {
+        Self::check_smem_dtype("smem_store_u32", dst, DType::U32)?;
+        let positions = self.smem_positions(dst, indices)?;
+        let op = StoreOp::new(self.ctx, value.value, dst.value, positions);
+        self.push(op);
+        Ok(())
     }
 
     /// Stores the `s32` scalar `value` at `indices` of `dst` (`s_ref[i] = v`).

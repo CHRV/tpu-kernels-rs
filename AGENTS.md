@@ -117,7 +117,7 @@ each layer is a dozen PJRT calls.
   same scalar ops as the body (`iadd`, `imul`, `imod` = Python `%`...).
 - Body:
   - tiles: `load`, `store`, `add`..`min` (float and integer), `full`,
-    `splat`, `iota`, `broadcast` (scalar), `broadcast_to` (size-1 dims),
+    `neg_inf`, `splat`, `iota`, `broadcast` (scalar), `broadcast_to` (size-1 dims),
     `zeros_like`, `dot` (f32 accumulation, bf16 inputs allowed) and
     `dot_with` (`DotOptions`: transposed operands, `ContractPrecision`);
   - parts of refs: `x.at([Ix::ds(start, len), Ix::at(i), Ix::All])` gives
@@ -125,13 +125,20 @@ each layer is a dozen PJRT calls.
     drops the dimension); dynamic offsets on the last two dimensions go
     through `multiple_of` (`pl.multiple_of`);
   - math: `exp`, `log`, `sqrt`, `rsqrt`, `tanh`, `abs`, `neg`;
-  - masks: `compare_tiles` -> `Mask`, `select_tiles`, `mask_and`/`mask_or`;
-  - `cast` between `f32`, `bf16` and `s32`; `reduce_sum`/`max`/`min` along
-    an axis, kept with size 1 (f32 and s32, rank >= 2);
+  - masks: `compare_tiles` -> `Mask`, `select_tiles` (also
+    `select_or_literal`, `select_literal_or`, `select_scalars`),
+    `mask_and`/`mask_or`;
+  - `cast` between `f32`, `bf16`, `f16` and the 8-, 16- and 32-bit integers,
+    with Pallas's rules (`extf`/`truncf`, `extsi`/`extui`/`trunci`,
+    `fptosi`/`uitofp`...); `reduce_sum`/`max`/`min` along an axis, kept with
+    size 1 (f32 and s32, rank >= 2);
   - scalars: `program_id`, `constant`, `iadd`.., `compare`, `select`,
     `multiple_of`;
   - DMAs: `copy_in` / `copy_out` between a `VmemBuffer` and an `HbmRef` or
-    a part of one (`hbm.at([...])`), then `wait`; `stream_in` streams an
+    a part of one (`hbm.at([...])`), then `wait`; a part can have a
+    run-time size (`Ix::ds_dynamic(start, len)`, `len` a `Scalar`, Kiln's
+    `Slice(offset, Scalar)`): the VMEM buffer is cut to the same size, and
+    `dim`, `has_static_shape` and `is_dynamic_dim` read the sizes back; `stream_in` streams an
     HBM array through two VMEM slots (`ScratchSpec::DmaSemaphores(2)`),
     overlapping the copy of chunk `i + 1` with the work on chunk `i`;
   - control flow: `when`, `fori_loop` carrying any `Carry` (a `Tile`, a
@@ -147,8 +154,11 @@ each layer is a dozen PJRT calls.
 - Whole-array operands of a grid kernel get `pipeline_mode = synchronous`
   (one buffer), like in Pallas.
 - More body operations:
-  - tile shapes: `transpose`, `permute`, `reshape`, `slice` (static
-    window), `roll` (`pltpu.roll`), `take_along_axis` (lane gather);
+  - tile shapes: `transpose`, `permute`, `reshape`, `squeeze`, `to_shape`
+    (reshape or broadcast), `slice` (static window), `lanes` (slice or
+    repeat the last dimension), `concatenate`, `roll` (`pltpu.roll`),
+    `take_along_axis` and `gather` (`tpu.dynamic_gather`, one dimension on
+    libtpu 0.0.50);
   - integers: `bit_and` / `bit_or` / `bit_xor`, `shift_left` /
     `shift_right`, `rem`, `floor_mod`, `mask_not`, `mask_to_tile`, `bitcast`;
     `u32` tiles work with `add`..`min`, comparisons and shifts;
@@ -166,6 +176,53 @@ each layer is a dozen PJRT calls.
   - devices: `KernelDef::collective_id`, `barrier_semaphore`,
     `signal_remote`, `copy_remote` / `wait_remote`. Kiln's `DeviceId` is a
     logical device id (`impl Into<ScalarArg>`).
+- Data types: `DType` has `f32`, `bf16`, `f16`, `s8`/`u8`, `s16`/`u16`,
+  `s32`/`u32`, `s64`/`u64` and `pred`. `s64`/`u64` exist for host arrays and
+  PJRT only (Pallas has no 64-bit tiles either, `cast` rejects them). On a
+  v5e with libtpu 0.0.50, `f16` vectors cannot be loaded, 8-bit vectors
+  cannot be added or multiplied (cast to `s32` first), and `max`/`min` fail
+  on packed 16-bit integers; loads, stores, casts, `add`, `mul`, bit ops,
+  comparisons and `select` on 16-bit integers work, and so does the `s8`
+  matmul (`dot` of two `s8` tiles gives `s32`).
+- Dynamic shapes:
+  - Operands in HBM (and whole VMEM operands) can declare `tpu_types::DYNAMIC`
+    dimensions. The Mosaic body is the same for every size
+    (`memref<?x128xf32, hbm>`); `Runtime::compile_for(kernel, inputs,
+    outputs)` / `lower_for` give the StableHLO call concrete shapes, and the
+    compiled kernel runs on exactly those shapes (`compile` rejects
+    dynamic kernels).
+  - `k.dim(&x.at([]), axis)` (`vmem_dim` for VMEM refs) reads a size as an
+    `i32` (`memref.dim`), `has_static_shape` / `is_dynamic_dim` tell which
+    are dynamic; `fori_loop_dynamic(lower, upper, step, ..)` takes `Scalar`
+    bounds. A dynamic VMEM ref cannot be loaded whole, only through windows
+    of static size.
+  - `Ix::ds_dynamic(start, len)` cuts a DMA view to a run-time size; the VMEM
+    buffer is cut to the same size.
+  - libtpu 0.0.50 limits: `memref.dim` only compiles on `hbm` refs (so
+    dynamic HBM operands use that space; static ones keep Pallas's `any`);
+    a run-time-sized view of a dynamic array at a non-zero offset halts with
+    "Dynamic shape mismatch" (use static tiles in a loop, as
+    `examples/dynamic_scale` and `dynamic_swap` do); an HBM-to-HBM DMA
+    between views of run-time size at different offsets halts the same way;
+    static HBM-to-HBM copies work (`examples/hbm_copy`). Offsets and sizes of
+    the last two dimensions go through `multiple_of`.
+  - No Pallas golden exists for these (Pallas never emits them); the
+    examples are verified by `tools/mosaic/check.py` and run on a v5e.
+- Scalars: `Scalar` (`i32`) with `iadd`.., bit ops `iand`/`ior`/`ixor`/
+  `ishl`/`ishr`; `FloatScalar` (`f32`) with `float_constant`, `fadd`..`fmax`,
+  `fexp`/`flog`/`fsqrt`/`frsqrt`/`fabs`/`fneg`, `fcompare`, `fselect`,
+  `to_int`; `UScalar` (`u32`) with `unsigned_constant`, `uadd`..`umin`,
+  `ushr`, `ucompare`, `uselect`. All three load from and store to SMEM
+  (`smem_load`, `_f32`, `_u32`), including 0-d SMEM scratch. Scalar
+  `umax`/`umin` compile on a v5e (`examples/scalar_types`).
+- DMAs: `copy_in_with` / `copy_out_with` / `copy_hbm_with` take `DmaOptions {
+  priority }` (0 or 1); `copy_hbm` copies between two HBM views;
+  `ScratchSpec::DmaSemaphoreGrid(dims)` / `SemaphoreGrid(dims)` give
+  multi-dimensional semaphore arrays (`dma_semaphore_grid_at`,
+  `semaphore_grid_at`). Not done: DMAs between other memory spaces (SMEM,
+  VMEM to VMEM), and Kiln's `Canonicalize` pass, which folds
+  `memref_slice`/`memref_squeeze` chains into SMEM loads: our `smem_load` /
+  `smem_store` already index the array directly, so there is nothing to fold.
 - Known limits: SMEM operands need a grid-less kernel; `tpu-runtime` compiles
   for one device, so a remote peer other than the device itself can be
   lowered and verified (`--emit-mosaic`) but not run; unsigned `max`/`min`

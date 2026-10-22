@@ -6,7 +6,7 @@ use mosaic_ir::dialects::arith::{
 };
 use mosaic_ir::dialects::math::{Exp2Op, LogOp};
 use mosaic_ir::dialects::tpu::{
-    BitcastOp, DynamicGatherOp, DynamicRotateOp, ReciprocalOp, TransposeOp,
+    BitcastOp, ConcatenateOp, DynamicGatherOp, DynamicRotateOp, ReciprocalOp, TransposeOp,
 };
 use mosaic_ir::dialects::vector::{ExtractStridedSliceOp, ShapeCastOp};
 use mosaic_ir::pliron::value::Value;
@@ -66,6 +66,123 @@ impl KernelBuilder<'_> {
         }
         let result = self.tile_of(tile.value, tile.dtype, dims.to_vec());
         let op = ShapeCastOp::new(self.ctx, tile.value, result.ty);
+        let value = self.push(op).result(self.ctx);
+        Ok(Tile { value, ..result })
+    }
+
+    /// Drops the leading unit dimensions of `tile`, but never below rank 2
+    /// (Kiln's `Squeeze`).
+    pub fn squeeze(&mut self, tile: Tile) -> Result<Tile, KernelError> {
+        let dims = self.dims_of(tile.ty);
+        let leading = dims.iter().take(dims.len().saturating_sub(2)).take_while(|&&d| d == 1);
+        let dims = dims[leading.count()..].to_vec();
+        self.reshape(tile, &dims)
+    }
+
+    /// Gives `tile` the shape `dims`: a reshape when the number of elements
+    /// agrees, a broadcast of its size-1 dimensions otherwise (Kiln's
+    /// `ToShape`).
+    pub fn to_shape(&mut self, tile: Tile, dims: &[i64]) -> Result<Tile, KernelError> {
+        let from = self.dims_of(tile.ty);
+        if from.iter().product::<i64>() == dims.iter().product::<i64>() {
+            self.reshape(tile, dims)
+        } else {
+            self.broadcast_to(tile, dims)
+        }
+    }
+
+    /// Resizes the last dimension of `tile` to `n`, by slicing it, by
+    /// repeating a size-1 lane, or by tiling it a whole number of times
+    /// (Kiln's `Lanes`: the idiom for a row statistic kept as `[rows, 128]`).
+    pub fn lanes(&mut self, tile: Tile, n: i64) -> Result<Tile, KernelError> {
+        let mut dims = self.dims_of(tile.ty);
+        let lane = *dims.last().ok_or_else(|| KernelError::Shape("lanes of a scalar".into()))?;
+        if n <= 0 {
+            return Err(KernelError::Shape(format!("lanes: {n} is not a positive size")));
+        }
+        let rank = dims.len();
+        if lane == n {
+            return Ok(tile);
+        }
+        dims[rank - 1] = n;
+        if lane == 1 {
+            return self.broadcast_to(tile, &dims);
+        }
+        if n < lane {
+            return self.slice(tile, &vec![0; rank], &dims);
+        }
+        if n % lane != 0 {
+            return Err(KernelError::Shape(format!(
+                "lanes: cannot repeat {lane} lanes to reach {n}"
+            )));
+        }
+        self.concatenate(&vec![tile; (n / lane) as usize], rank - 1)
+    }
+
+    /// Joins `tiles` along `axis`; they agree on every other dimension
+    /// (`jnp.concatenate`).
+    pub fn concatenate(&mut self, tiles: &[Tile], axis: usize) -> Result<Tile, KernelError> {
+        let first =
+            *tiles.first().ok_or_else(|| KernelError::Shape("concatenate of nothing".into()))?;
+        let mut dims = self.dims_of(first.ty);
+        if axis >= dims.len() {
+            return Err(KernelError::Shape(format!(
+                "concatenate axis {axis} out of range for rank {}",
+                dims.len()
+            )));
+        }
+        let mut total = 0;
+        for tile in tiles {
+            let other = self.dims_of(tile.ty);
+            let agrees = other.len() == dims.len()
+                && (0..dims.len()).all(|i| i == axis || other[i] == dims[i]);
+            if tile.dtype != first.dtype || !agrees {
+                return Err(KernelError::Shape(format!(
+                    "concatenate along {axis}: {other:?} {} does not match {dims:?} {}",
+                    tile.dtype, first.dtype
+                )));
+            }
+            total += other[axis];
+        }
+        if tiles.len() == 1 {
+            return Ok(first);
+        }
+        dims[axis] = total;
+        let result = self.tile_of(first.value, first.dtype, dims);
+        let sources = tiles.iter().map(|tile| tile.value).collect();
+        let op = ConcatenateOp::new(self.ctx, sources, axis as i64, result.ty);
+        let value = self.push(op).result(self.ctx);
+        Ok(Tile { value, ..result })
+    }
+
+    /// `out[i, j, ..] = tile[.., indices[i, j, ..], ..]` along each of
+    /// `dimensions` (`tpu.dynamic_gather`, Kiln's `Gather`), without the
+    /// wrap-around of negative indices that [`Self::take_along_axis`] adds.
+    ///
+    /// `indices` is an `s32` tile of the same rank as `tile`; the result has
+    /// its shape. The verifier accepts several dimensions, but libtpu 0.0.50
+    /// only lowers one ("failed to legalize `tpu.dynamic_gather`").
+    pub fn gather(
+        &mut self,
+        tile: Tile,
+        indices: Tile,
+        dimensions: &[usize],
+    ) -> Result<Tile, KernelError> {
+        let rank = self.dims_of(tile.ty).len();
+        let valid = !dimensions.is_empty()
+            && dimensions.iter().all(|&d| d < rank)
+            && dimensions.windows(2).all(|w| w[0] < w[1]);
+        if !valid || self.dims_of(indices.ty).len() != rank || indices.dtype != DType::S32 {
+            return Err(KernelError::Shape(format!(
+                "gather along {dimensions:?} needs sorted dimensions below the rank {rank} and \
+                 s32 indices of that rank, got {:?} {}",
+                self.dims_of(indices.ty),
+                indices.dtype
+            )));
+        }
+        let result = self.tile_of(tile.value, tile.dtype, self.dims_of(indices.ty));
+        let dimensions = dimensions.iter().map(|&d| d as i64).collect();
+        let op = DynamicGatherOp::new(self.ctx, tile.value, indices.value, dimensions, result.ty);
         let value = self.push(op).result(self.ctx);
         Ok(Tile { value, ..result })
     }
@@ -285,10 +402,11 @@ impl KernelBuilder<'_> {
         Ok(Tile { value: self.push(op).result(self.ctx), dtype, ty })
     }
 
-    /// Reinterprets the bits of a 32-bit tile as `dtype` (`lax.bitcast_convert_type`).
+    /// Reinterprets the bits of a tile as `dtype` of the same width
+    /// (`lax.bitcast_convert_type`; Pallas does not change widths either).
     pub fn bitcast(&mut self, tile: Tile, dtype: DType) -> Result<Tile, KernelError> {
-        let word = |d: DType| matches!(d, DType::F32 | DType::S32 | DType::U32);
-        if !word(tile.dtype) || !word(dtype) {
+        let plain = |d: DType| d != DType::Pred && d.bit_width() < 64;
+        if !plain(tile.dtype) || !plain(dtype) || tile.dtype.bit_width() != dtype.bit_width() {
             return Err(KernelError::UnsupportedDType { op: "bitcast", dtype });
         }
         let elem = scalar_type(self.ctx, dtype);

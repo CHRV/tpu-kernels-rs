@@ -108,6 +108,42 @@ libtpu 0.0.50 (PJRT C API 0.116), torch_tpu 0.2.0rc4.
   device and runs when the peer is the device itself (`examples/remote_copy`),
   but a real peer needs a multi-device program, which `tpu-runtime` does not
   build yet.
+- Narrow types (v5e, libtpu 0.0.50):
+  - `f16` tiles fail to load ("Invalid vector type for load");
+  - `arith.addi` on `i8` vectors fails ("Only vector<i16> and vector<i32> are
+    supported, but got 'i8'. Please cast your input."), so 8-bit data is
+    widened to 32 bits to compute (`examples/narrow_casts`, `narrow_arith`);
+  - `arith.maxsi` on `vector<8x128x2xi16>` cannot be legalized;
+  - casts between `s8`/`u8`/`s16`/`u16`/`s32`/`bf16`/`f32`, `add`, `mul`,
+    `&`, comparisons and `select` on `s16`, and the `s8 x s8 -> s32` MXU dot
+    (`examples/int8_dot`) run with max error 0.
+- `tpu.dynamic_gather` with `dimensions = [0, 1]` passes the verifier but
+  libtpu 0.0.50 cannot legalize it; one dimension (sublanes or lanes) works.
+- `jnp.concatenate` and `jnp.tile` are `tpu.concatenate` (`tile_extras`);
+  `jnp.where(m, x, 0.0)` is a `vector.broadcast` of the literal plus
+  `arith.select`.
+- Dynamic operands (Kiln's `kDynamic`): one Mosaic body with
+  `memref<?x128xf32, #tpu.memory_space<hbm>>` arguments compiles for each
+  concrete operand shape of the StableHLO call (`examples/dynamic_scale`,
+  `dynamic_swap`). `memref.dim` fails on `any` refs ("Failed to propagate
+  memory space update"), so dynamic HBM operands use `hbm`. Static-size tiles
+  at dynamic offsets work; a view of run-time size at a non-zero offset of a
+  dynamic array, or an HBM-to-HBM DMA between run-time-sized views at
+  different offsets, halts with "Dynamic shape mismatch".
+- Scalars on a v5e: `f32` arithmetic and math, `u32` division, remainder,
+  shifts, `maxui`/`minui` and unsigned comparisons, `i32` bit operations and
+  0-d SMEM scratch all run (`examples/scalar_types`). `exp`/`log`/`rsqrt`
+  are within 2.3e-5.
+- DMA priority 1, 2-d DMA semaphore grids (`examples/dma_options`) and
+  static HBM-to-HBM copies (`examples/hbm_copy`) run.
+- Dynamic-size views: `tpu.memref_slice` with `operandSegmentSizes =
+  [1, rank, n_sizes]` gives `memref<?x128xf32>`; `tpu.enqueue_dma` and
+  `tpu.wait_dma2` accept such views on both sides (`examples/dynamic_dma`: a
+  split point read from SMEM, offsets and sizes through `tpu.assume_multiple`
+  of 8, max error 0). The size of a dynamic dimension is the SSA value that
+  cut it. Pallas has no reference for this, so there is no golden file.
+- Conversions follow `_convert_element_type_lowering_rule` (`narrow_casts`
+  golden); `trunci` carries `overflowFlags = #arith.overflow<none>`.
 
 ## Files
 

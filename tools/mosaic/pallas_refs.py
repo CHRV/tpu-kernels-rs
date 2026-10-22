@@ -687,6 +687,119 @@ def remote_copy():
     return fn, (f32(16, 128),)
 
 
+def narrow_casts():
+    """Conversions between 8/16-bit integers, f16, f32, bf16 and s32."""
+
+    def narrow_casts_kernel(s8_ref, u8_ref, s16_ref, u16_ref, h_ref, x_ref, *o_refs):
+        s8, u8, s16, u16, h, x = (r[...] for r in (s8_ref, u8_ref, s16_ref, u16_ref, h_ref, x_ref))
+        results = [
+            s8.astype(jnp.float32),
+            u8.astype(jnp.float32),
+            s8.astype(jnp.int32),
+            u8.astype(jnp.int32),
+            x.astype(jnp.int8),
+            x.astype(jnp.uint8),
+            (s8.astype(jnp.int32) * 3).astype(jnp.int8),
+            s16.astype(jnp.float32),
+            u16.astype(jnp.int32),
+            h.astype(jnp.float32),
+            x.astype(jnp.float16),
+            s8.astype(jnp.uint8),
+            s8.astype(jnp.bfloat16),
+            x.astype(jnp.int16),
+            x.astype(jnp.uint16),
+        ]
+        for o_ref, result in zip(o_refs, results):
+            o_ref[...] = result
+
+    def fn(s8, u8, s16, u16, h, x):
+        def out(dtype):
+            return jax.ShapeDtypeStruct((32, 128), dtype)
+
+        return pl.pallas_call(
+            narrow_casts_kernel,
+            out_shape=[
+                out(jnp.float32), out(jnp.float32), out(jnp.int32), out(jnp.int32),
+                out(jnp.int8), out(jnp.uint8), out(jnp.int8), out(jnp.float32),
+                out(jnp.int32), out(jnp.float32), out(jnp.float16), out(jnp.uint8),
+                out(jnp.bfloat16), out(jnp.int16), out(jnp.uint16),
+            ],
+        )(s8, u8, s16, u16, h, x)
+
+    def arg(dtype):
+        return jax.ShapeDtypeStruct((32, 128), dtype)
+
+    return fn, (
+        arg(jnp.int8), arg(jnp.uint8), arg(jnp.int16), arg(jnp.uint16), arg(jnp.float16),
+        f32(32, 128),
+    )
+
+
+def narrow_arith():
+    """Arithmetic, comparisons and selects on int16 / uint16 tiles, and int8 data widened to int32."""
+
+    def narrow_arith_kernel(a_ref, b_ref, u_ref, c_ref, d_ref, *o_refs):
+        a, b, u = a_ref[...], b_ref[...], u_ref[...]
+        wide = c_ref[...].astype(jnp.int32) + d_ref[...].astype(jnp.int32)
+        results = [
+            a + b,
+            a * b,
+            jnp.where(u > jnp.uint16(100), a, b),
+            a & b,
+            wide.astype(jnp.int8),
+        ]
+        for o_ref, result in zip(o_refs, results):
+            o_ref[...] = result
+
+    def fn(a, b, u, c, d):
+        def out(dtype):
+            return jax.ShapeDtypeStruct((32, 128), dtype)
+
+        i16, i8 = out(jnp.int16), out(jnp.int8)
+        return pl.pallas_call(
+            narrow_arith_kernel, out_shape=[i16, i16, i16, i16, i8]
+        )(a, b, u, c, d)
+
+    def arg(dtype):
+        return jax.ShapeDtypeStruct((32, 128), dtype)
+
+    return fn, (arg(jnp.int16), arg(jnp.int16), arg(jnp.uint16), arg(jnp.int8), arg(jnp.int8))
+
+
+def int8_dot():
+    """`int8 x int8 -> int32` on the MXU."""
+
+    def int8_dot_kernel(a_ref, b_ref, o_ref):
+        o_ref[...] = jnp.dot(a_ref[...], b_ref[...], preferred_element_type=jnp.int32)
+
+    def fn(a, b):
+        out = jax.ShapeDtypeStruct((128, 128), jnp.int32)
+        return pl.pallas_call(int8_dot_kernel, out_shape=out)(a, b)
+
+    i8 = jax.ShapeDtypeStruct((128, 128), jnp.int8)
+    return fn, (i8, i8)
+
+
+def tile_extras():
+    """Concatenation, tiling along lanes, `where` with a literal, and a -inf tile."""
+
+    def tile_extras_kernel(x_ref, y_ref, cat_ref, tile_ref, sel_ref, rev_ref, ninf_ref):
+        x, y = x_ref[...], y_ref[...]
+        cat_ref[...] = jnp.concatenate([x, y], axis=1)
+        tile_ref[...] = jnp.tile(x, (1, 2))
+        sel_ref[...] = jnp.where(x > y, x, 0.0)
+        rev_ref[...] = jnp.where(x > y, 1.0, y)
+        ninf_ref[...] = jnp.full((8, 128), -jnp.inf, jnp.float32)
+
+    def fn(x, y):
+        return pl.pallas_call(
+            tile_extras_kernel,
+            out_shape=[f32(8, 256), f32(8, 256), f32(8, 128), f32(8, 128), f32(8, 128)],
+        )(x, y)
+
+    return fn, (f32(8, 128), f32(8, 128))
+
+
 KERNELS = {
     "add": add,
     "matmul": matmul,
@@ -706,6 +819,7 @@ KERNELS = {
     "remote_copy": remote_copy,
     "flash_attention": flash_attention,
     "tile_shapes": tile_shapes,
+    "tile_extras": tile_extras,
     "bitwise": bitwise,
     "when_else": when_else,
     "gather_extract": gather_extract,
@@ -714,6 +828,9 @@ KERNELS = {
     "semaphores": semaphores,
     "masked_store": masked_store,
     "stream_out": stream_out,
+    "narrow_casts": narrow_casts,
+    "narrow_arith": narrow_arith,
+    "int8_dot": int8_dot,
 }
 
 

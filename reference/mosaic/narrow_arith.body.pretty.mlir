@@ -1,0 +1,51 @@
+module attributes {stable_mosaic.version = 17 : i64} {
+  func.func @narrow_arith_kernel(%arg0: memref<32x128xi16, #tpu.memory_space<vmem>>, %arg1: memref<32x128xi16, #tpu.memory_space<vmem>>, %arg2: memref<32x128xi16, #tpu.memory_space<vmem>>, %arg3: memref<32x128xi8, #tpu.memory_space<vmem>>, %arg4: memref<32x128xi8, #tpu.memory_space<vmem>>, %arg5: memref<32x128xi16, #tpu.memory_space<vmem>>, %arg6: memref<32x128xi16, #tpu.memory_space<vmem>>, %arg7: memref<32x128xi16, #tpu.memory_space<vmem>>, %arg8: memref<32x128xi16, #tpu.memory_space<vmem>>, %arg9: memref<32x128xi8, #tpu.memory_space<vmem>>) attributes {dimension_semantics = [], scalar_prefetch = 0 : i64, scratch_operands = 0 : i64, tpu.core_type = #tpu.core_type<tc>} {
+    %c0 = arith.constant 0 : index
+    %c0_0 = arith.constant 0 : index
+    %0 = vector.load %arg0[%c0, %c0_0] : memref<32x128xi16, #tpu.memory_space<vmem>>, vector<32x128xi16>
+    %c0_1 = arith.constant 0 : index
+    %c0_2 = arith.constant 0 : index
+    %1 = vector.load %arg1[%c0_1, %c0_2] : memref<32x128xi16, #tpu.memory_space<vmem>>, vector<32x128xi16>
+    %c0_3 = arith.constant 0 : index
+    %c0_4 = arith.constant 0 : index
+    %2 = vector.load %arg2[%c0_3, %c0_4] : memref<32x128xi16, #tpu.memory_space<vmem>>, vector<32x128xi16>
+    %c0_5 = arith.constant 0 : index
+    %c0_6 = arith.constant 0 : index
+    %3 = vector.load %arg3[%c0_5, %c0_6] : memref<32x128xi8, #tpu.memory_space<vmem>>, vector<32x128xi8>
+    %4 = arith.extsi %3 : vector<32x128xi8> to vector<32x128xi32>
+    %c0_7 = arith.constant 0 : index
+    %c0_8 = arith.constant 0 : index
+    %5 = vector.load %arg4[%c0_7, %c0_8] : memref<32x128xi8, #tpu.memory_space<vmem>>, vector<32x128xi8>
+    %6 = arith.extsi %5 : vector<32x128xi8> to vector<32x128xi32>
+    %7 = arith.addi %4, %6 : vector<32x128xi32>
+    %8 = arith.addi %0, %1 : vector<32x128xi16>
+    %9 = arith.muli %0, %1 : vector<32x128xi16>
+    %c100_i16 = arith.constant 100 : i16
+    %10 = vector.broadcast %c100_i16 : i16 to vector<32x128xi16>
+    %11 = arith.cmpi ugt, %2, %10 : vector<32x128xi16>
+    %12 = arith.select %11, %0, %1 : vector<32x128xi1>, vector<32x128xi16>
+    %13 = arith.andi %0, %1 : vector<32x128xi16>
+    %14 = arith.trunci %7 : vector<32x128xi32> to vector<32x128xi8>
+    %c0_9 = arith.constant 0 : index
+    %c0_10 = arith.constant 0 : index
+    %15 = vector.load %arg5[%c0_9, %c0_10] : memref<32x128xi16, #tpu.memory_space<vmem>>, vector<32x128xi16>
+    tpu.vector_store %arg5[%c0_9, %c0_10], %8 {strides = array<i32>} : memref<32x128xi16, #tpu.memory_space<vmem>>, vector<32x128xi16>, 
+    %c0_11 = arith.constant 0 : index
+    %c0_12 = arith.constant 0 : index
+    %16 = vector.load %arg6[%c0_11, %c0_12] : memref<32x128xi16, #tpu.memory_space<vmem>>, vector<32x128xi16>
+    tpu.vector_store %arg6[%c0_11, %c0_12], %9 {strides = array<i32>} : memref<32x128xi16, #tpu.memory_space<vmem>>, vector<32x128xi16>, 
+    %c0_13 = arith.constant 0 : index
+    %c0_14 = arith.constant 0 : index
+    %17 = vector.load %arg7[%c0_13, %c0_14] : memref<32x128xi16, #tpu.memory_space<vmem>>, vector<32x128xi16>
+    tpu.vector_store %arg7[%c0_13, %c0_14], %12 {strides = array<i32>} : memref<32x128xi16, #tpu.memory_space<vmem>>, vector<32x128xi16>, 
+    %c0_15 = arith.constant 0 : index
+    %c0_16 = arith.constant 0 : index
+    %18 = vector.load %arg8[%c0_15, %c0_16] : memref<32x128xi16, #tpu.memory_space<vmem>>, vector<32x128xi16>
+    tpu.vector_store %arg8[%c0_15, %c0_16], %13 {strides = array<i32>} : memref<32x128xi16, #tpu.memory_space<vmem>>, vector<32x128xi16>, 
+    %c0_17 = arith.constant 0 : index
+    %c0_18 = arith.constant 0 : index
+    %19 = vector.load %arg9[%c0_17, %c0_18] : memref<32x128xi8, #tpu.memory_space<vmem>>, vector<32x128xi8>
+    tpu.vector_store %arg9[%c0_17, %c0_18], %14 {strides = array<i32>} : memref<32x128xi8, #tpu.memory_space<vmem>>, vector<32x128xi8>, 
+    return
+  }
+}

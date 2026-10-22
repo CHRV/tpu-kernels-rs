@@ -14,7 +14,7 @@ use std::ffi::OsStr;
 
 use mosaic_export::{ExportError, ExportOptions, export};
 use tpu_hlo::MosaicCall;
-use tpu_kernel::Kernel;
+use tpu_kernel::{Kernel, OperandSpec};
 use tpu_pjrt::{Client, CompileOptions, Device, LoadedExecutable, Plugin};
 use tpu_types::{HostArray, TensorSpec};
 
@@ -51,19 +51,64 @@ pub struct Lowered {
     pub stablehlo: String,
 }
 
-/// Lowers `kernel` without touching any device.
+/// Lowers `kernel` without touching any device. A kernel with dynamic
+/// dimensions needs [`lower_for`].
 pub fn lower(kernel: &Kernel, options: ExportOptions) -> Result<Lowered> {
+    let inputs: Vec<TensorSpec> = kernel.inputs().iter().map(|s| s.array.clone()).collect();
+    let outputs: Vec<TensorSpec> = kernel.outputs().iter().map(|s| s.array.clone()).collect();
+    lower_for(kernel, options, &inputs, &outputs)
+}
+
+/// Lowers `kernel` for operands of the given shapes. Each spec must be the
+/// declared one with every dynamic dimension given a size: the Mosaic body
+/// is the same for all shapes, the StableHLO call is not.
+pub fn lower_for(
+    kernel: &Kernel,
+    options: ExportOptions,
+    inputs: &[TensorSpec],
+    outputs: &[TensorSpec],
+) -> Result<Lowered> {
+    check_shapes("input", kernel.inputs(), inputs)?;
+    check_shapes("output", kernel.outputs(), outputs)?;
     let mosaic = export(kernel.context(), kernel.module(), options)?;
     let mut call = MosaicCall::new(
         kernel.name(),
         mosaic.as_bytes().to_vec(),
-        kernel.inputs().iter().map(|s| s.array.clone()).collect(),
-        kernel.outputs().iter().map(|s| s.array.clone()).collect(),
+        inputs.to_vec(),
+        outputs.to_vec(),
     );
     call.has_communication = kernel.has_communication();
     call.collective_id = kernel.collective_id();
     let stablehlo = call.to_stablehlo(&format!("{}_module", kernel.name()));
     Ok(Lowered { mosaic, stablehlo })
+}
+
+fn check_shapes(role: &str, declared: &[OperandSpec], given: &[TensorSpec]) -> Result<()> {
+    if declared.len() != given.len() {
+        return Err(Error::Arguments(format!(
+            "expected {} {role}s, got {}",
+            declared.len(),
+            given.len()
+        )));
+    }
+    for (i, (declared, given)) in declared.iter().zip(given).enumerate() {
+        if !given.is_static() {
+            return Err(Error::Arguments(format!(
+                "{role} {i} still has dynamic dimensions ({}); give them sizes with `lower_for`",
+                given.dims_mlir()
+            )));
+        }
+        if !declared.array.accepts(given) {
+            return Err(Error::Arguments(format!(
+                "{role} {i} is {}x{} but the kernel declares {}x{}",
+                given.dims_mlir(),
+                given.dtype,
+                declared.array.dims_mlir(),
+                declared.array.dtype
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A PJRT client bound to the first TPU core.
@@ -112,17 +157,32 @@ impl Runtime {
         Ok(DeviceArray { buffer, spec: spec.clone() })
     }
 
-    /// Lowers and compiles `kernel`.
+    /// Lowers and compiles `kernel`. A kernel with dynamic dimensions needs
+    /// [`Runtime::compile_for`].
     pub fn compile(&self, kernel: &Kernel) -> Result<CompiledKernel> {
-        let lowered = lower(kernel, self.export_options)?;
+        let inputs: Vec<TensorSpec> = kernel.inputs().iter().map(|s| s.array.clone()).collect();
+        let outputs: Vec<TensorSpec> = kernel.outputs().iter().map(|s| s.array.clone()).collect();
+        self.compile_for(kernel, &inputs, &outputs)
+    }
+
+    /// Lowers and compiles `kernel` for operands of the given shapes (see
+    /// [`lower_for`]). The result runs on arrays of exactly these shapes;
+    /// compile again for other ones.
+    pub fn compile_for(
+        &self,
+        kernel: &Kernel,
+        inputs: &[TensorSpec],
+        outputs: &[TensorSpec],
+    ) -> Result<CompiledKernel> {
+        let lowered = lower_for(kernel, self.export_options, inputs, outputs)?;
         let executable =
             self.client.compile_mlir(&lowered.stablehlo, &CompileOptions::single_device())?;
         Ok(CompiledKernel {
             client: self.client.clone(),
             device: self.device.clone(),
             executable,
-            inputs: kernel.inputs().iter().map(|s| s.array.clone()).collect(),
-            outputs: kernel.outputs().iter().map(|s| s.array.clone()).collect(),
+            inputs: inputs.to_vec(),
+            outputs: outputs.to_vec(),
             lowered,
         })
     }

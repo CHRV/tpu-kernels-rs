@@ -24,8 +24,16 @@ use crate::scratch::{Scratch, scratch_handle, scratch_type};
 use crate::spec::{Grid, ScratchSpec};
 use crate::tile_ops::Comparison;
 use crate::values::{
-    Carry, Direction, Dma, DmaSemaphore, HbmView, Mask, Pred, Scalar, Tile, Vmem, VmemBuffer,
+    Carry, Direction, Dma, DmaOptions, DmaSemaphore, HbmDma, HbmView, Mask, Pred, Scalar,
+    ScalarArg, Tile, Vmem, VmemBuffer,
 };
+
+fn check_priority(options: DmaOptions) -> Result<(), KernelError> {
+    if matches!(options.priority, 0 | 1) {
+        return Ok(());
+    }
+    Err(KernelError::Operand(format!("DMA priority must be 0 or 1, got {}", options.priority)))
+}
 
 /// Options of [`KernelBuilder::dot_with`] (Kiln's `DotOptions`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -317,11 +325,28 @@ impl<'a> KernelBuilder<'a> {
         init: C,
         body: impl FnOnce(&mut Self, Scalar, C) -> Result<C, KernelError>,
     ) -> Result<C, KernelError> {
-        if step <= 0 {
+        self.fori_loop_dynamic(lower, upper, step, init, body)
+    }
+
+    /// Like [`Self::fori_loop_step`], with bounds and step that can be
+    /// run-time values, such as [`Self::dim`] of a dynamic array. A constant
+    /// step must be positive; a step that is a value is the kernel's
+    /// responsibility.
+    pub fn fori_loop_dynamic<C: Carry>(
+        &mut self,
+        lower: impl Into<ScalarArg>,
+        upper: impl Into<ScalarArg>,
+        step: impl Into<ScalarArg>,
+        init: C,
+        body: impl FnOnce(&mut Self, Scalar, C) -> Result<C, KernelError>,
+    ) -> Result<C, KernelError> {
+        let step = step.into();
+        if let ScalarArg::Const(step) = step
+            && step <= 0
+        {
             return Err(KernelError::Grid(format!("a loop step must be positive, got {step}")));
         }
-        let (lower, upper, step) =
-            (self.constant(lower), self.constant(upper), self.constant(step));
+        let (lower, upper, step) = (self.scalar(lower), self.scalar(upper), self.scalar(step));
         let init_values = init.values();
         let init_types: Vec<TypeHandle> =
             init_values.iter().map(|v| v.get_type(self.ctx)).collect();
@@ -411,7 +436,7 @@ impl<'a> KernelBuilder<'a> {
     }
 
     /// Matrix product `[m, k] x [k, n] -> [m, n]` on the MXU, accumulated in
-    /// `f32`.
+    /// `f32` (`s32` for `s8` operands).
     pub fn dot(&mut self, lhs: Tile, rhs: Tile) -> Result<Tile, KernelError> {
         self.dot_with(lhs, rhs, DotOptions::default())
     }
@@ -438,12 +463,21 @@ impl<'a> KernelBuilder<'a> {
                 rhs: self.describe(rhs.ty, rhs.dtype),
             });
         }
-        if !lhs.dtype.is_float() {
+        // Floats accumulate in `f32`, `s8` in `s32`.
+        let accumulator = if lhs.dtype.is_float() {
+            DType::F32
+        } else if lhs.dtype == DType::S8 {
+            DType::S32
+        } else {
             return Err(KernelError::UnsupportedDType { op: "dot", dtype: lhs.dtype });
-        }
-        let f32_elem = scalar_type(self.ctx, DType::F32);
-        let out_ty: TypeHandle = VectorType::get(self.ctx, vec![m, n], f32_elem).into();
-        let acc = ConstantOp::float_splat(self.ctx, 0.0, out_ty);
+        };
+        let elem = scalar_type(self.ctx, accumulator);
+        let out_ty: TypeHandle = VectorType::get(self.ctx, vec![m, n], elem).into();
+        let acc = if accumulator == DType::F32 {
+            ConstantOp::float_splat(self.ctx, 0.0, out_ty)
+        } else {
+            ConstantOp::int_splat(self.ctx, 0, out_ty)
+        };
         let acc = self.push(acc).result(self.ctx);
         let dims = DotDimensionNumbersAttr::matmul_2d_transposed(
             options.transpose_lhs,
@@ -454,7 +488,7 @@ impl<'a> KernelBuilder<'a> {
             op.set_precision(self.ctx, precision);
         }
         let value = self.push(op).result(self.ctx);
-        Ok(Tile { value, dtype: DType::F32, ty: out_ty })
+        Ok(Tile { value, dtype: accumulator, ty: out_ty })
     }
 
     pub(crate) fn check_same(
@@ -484,11 +518,24 @@ impl<'a> KernelBuilder<'a> {
         dst: VmemBuffer,
         semaphore: DmaSemaphore,
     ) -> Result<Dma, KernelError> {
-        let src = self.hbm_operand(&src.into(), &dst)?;
-        let op = EnqueueDmaOp::new(self.ctx, src, dst.access.value, semaphore.value);
+        self.copy_in_with(src, dst, semaphore, DmaOptions::default())
+    }
+
+    /// [`Self::copy_in`] with `options`.
+    pub fn copy_in_with(
+        &mut self,
+        src: impl Into<HbmView>,
+        dst: VmemBuffer,
+        semaphore: DmaSemaphore,
+        options: DmaOptions,
+    ) -> Result<Dma, KernelError> {
+        check_priority(options)?;
+        let (src, vmem) = self.hbm_operand(&src.into(), &dst)?;
+        let op =
+            EnqueueDmaOp::with_priority(self.ctx, src, vmem, semaphore.value, options.priority);
         self.push(op);
         self.dmas_in_flight += 1;
-        Ok(Dma { buffer: dst, semaphore, hbm: src, direction: Direction::HbmToVmem })
+        Ok(Dma { buffer: dst, semaphore, hbm: src, vmem, direction: Direction::HbmToVmem })
     }
 
     /// Starts copying `src` (VMEM) into `dst` (an [`crate::HbmRef`] or part of
@@ -500,18 +547,70 @@ impl<'a> KernelBuilder<'a> {
         dst: impl Into<HbmView>,
         semaphore: DmaSemaphore,
     ) -> Result<Dma, KernelError> {
-        let dst = self.hbm_operand(&dst.into(), &src)?;
-        let op = EnqueueDmaOp::new(self.ctx, src.access.value, dst, semaphore.value);
+        self.copy_out_with(src, dst, semaphore, DmaOptions::default())
+    }
+
+    /// [`Self::copy_out`] with `options`.
+    pub fn copy_out_with(
+        &mut self,
+        src: VmemBuffer,
+        dst: impl Into<HbmView>,
+        semaphore: DmaSemaphore,
+        options: DmaOptions,
+    ) -> Result<Dma, KernelError> {
+        check_priority(options)?;
+        let (dst, vmem) = self.hbm_operand(&dst.into(), &src)?;
+        let op =
+            EnqueueDmaOp::with_priority(self.ctx, vmem, dst, semaphore.value, options.priority);
         self.push(op);
         self.dmas_in_flight += 1;
-        Ok(Dma { buffer: src, semaphore, hbm: dst, direction: Direction::VmemToHbm })
+        Ok(Dma { buffer: src, semaphore, hbm: dst, vmem, direction: Direction::VmemToHbm })
+    }
+
+    /// Starts copying one HBM view into another of the same shape, without
+    /// going through VMEM. `semaphore` is unusable until [`Self::wait_hbm`]
+    /// returns it. Where both views have run-time sizes, they must be equal.
+    pub fn copy_hbm(
+        &mut self,
+        src: impl Into<HbmView>,
+        dst: impl Into<HbmView>,
+        semaphore: DmaSemaphore,
+    ) -> Result<HbmDma, KernelError> {
+        self.copy_hbm_with(src, dst, semaphore, DmaOptions::default())
+    }
+
+    /// [`Self::copy_hbm`] with `options`.
+    pub fn copy_hbm_with(
+        &mut self,
+        src: impl Into<HbmView>,
+        dst: impl Into<HbmView>,
+        semaphore: DmaSemaphore,
+        options: DmaOptions,
+    ) -> Result<HbmDma, KernelError> {
+        check_priority(options)?;
+        let (src, dst) = (src.into(), dst.into());
+        let (src, src_ty) = self.memref_view(src.base.value, src.base.memref_ty, &src.index)?;
+        let (dst, dst_ty) = self.memref_view(dst.base.value, dst.base.memref_ty, &dst.index)?;
+        self.check_dma_shapes(src_ty, dst_ty)?;
+        let op = EnqueueDmaOp::with_priority(self.ctx, src, dst, semaphore.value, options.priority);
+        self.push(op);
+        self.dmas_in_flight += 1;
+        Ok(HbmDma { semaphore, src, dst })
+    }
+
+    /// Waits for `dma` and gives back its semaphore.
+    pub fn wait_hbm(&mut self, dma: HbmDma) -> DmaSemaphore {
+        let op = WaitDma2Op::new(self.ctx, dma.semaphore.value, dma.src, dma.dst);
+        self.push(op);
+        self.dmas_in_flight -= 1;
+        dma.semaphore
     }
 
     /// Waits for `dma` and gives back its buffer and semaphore.
     pub fn wait(&mut self, dma: Dma) -> (VmemBuffer, DmaSemaphore) {
         let (src, dst) = match dma.direction {
-            Direction::HbmToVmem => (dma.hbm, dma.buffer.access.value),
-            Direction::VmemToHbm => (dma.buffer.access.value, dma.hbm),
+            Direction::HbmToVmem => (dma.hbm, dma.vmem),
+            Direction::VmemToHbm => (dma.vmem, dma.hbm),
         };
         let op = WaitDma2Op::new(self.ctx, dma.semaphore.value, src, dst);
         self.push(op);
@@ -605,7 +704,7 @@ impl KernelBuilder<'_> {
             // libtpu cannot legalize `arith.maxui` / `arith.minui`, and
             // canonicalizes a compare-and-select back into them. Flipping
             // the sign bit maps unsigned order onto signed order.
-            let flip = self.splat(f64::from(1u32 << 31), lhs)?;
+            let flip = self.splat(2f64.powi(lhs.dtype.bit_width() as i32 - 1), lhs)?;
             let (a, b) = (self.bit_xor(lhs, flip)?, self.bit_xor(rhs, flip)?);
             let op = match wins {
                 Comparison::Gt => MaxSIOp::new(self.ctx, a.value, b.value).get_operation(),

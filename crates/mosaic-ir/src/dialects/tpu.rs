@@ -106,28 +106,45 @@ impl AssumeMultipleOp {
 /// `tpu.memref_slice`: a view of `source` starting at `base_indices`
 /// (`i32`), with the static shape of `result_ty`.
 ///
-/// Operand groups: source, base indices, dynamic sizes (always empty here).
+/// Operand groups: source, base indices, and one `i32` size per dynamic
+/// dimension of the result.
 #[pliron_op(name = "tpu.memref_slice", format, interfaces = [OneResultInterface], verifier = "succ")]
 pub struct MemRefSliceOp;
 
 impl MemRefSliceOp {
-    /// Slices `source` at `base_indices`, one per dimension.
+    /// Slices `source` at `base_indices`, one per dimension, to the static
+    /// type `result_ty`.
     pub fn new(
         ctx: &mut Context,
         source: Value,
         base_indices: Vec<Value>,
         result_ty: TypeHandle,
     ) -> Self {
+        Self::with_dynamic_sizes(ctx, source, base_indices, vec![], result_ty)
+    }
+
+    /// Slices `source` at `base_indices`; `dynamic_sizes` give, in order, the
+    /// sizes of the dimensions of `result_ty` that are
+    /// [`DYNAMIC`](crate::types::DYNAMIC).
+    pub fn with_dynamic_sizes(
+        ctx: &mut Context,
+        source: Value,
+        base_indices: Vec<Value>,
+        dynamic_sizes: Vec<Value>,
+        result_ty: TypeHandle,
+    ) -> Self {
         let num_indices = base_indices.len() as i64;
+        let num_sizes = dynamic_sizes.len() as i64;
         let mut operands = vec![source];
         operands.extend(base_indices);
+        operands.extend(dynamic_sizes);
         let op =
             Operation::new(ctx, Self::get_concrete_op_info(), vec![result_ty], operands, vec![], 0);
         set_attr(
             op,
             ctx,
             &attr_names::OPERAND_SEGMENT_SIZES,
-            DenseArrayAttr::i32(vec![1, num_indices, 0]),
+            DenseArrayAttr::i32(vec![1, num_indices, num_sizes]),
         );
         Self { op }
     }
@@ -229,6 +246,17 @@ pub struct EnqueueDmaOp;
 impl EnqueueDmaOp {
     /// Starts a local DMA.
     pub fn new(ctx: &mut Context, source: Value, target: Value, target_semaphore: Value) -> Self {
+        Self::with_priority(ctx, source, target, target_semaphore, 0)
+    }
+
+    /// Starts a local DMA of the given `priority` (0 or 1).
+    pub fn with_priority(
+        ctx: &mut Context,
+        source: Value,
+        target: Value,
+        target_semaphore: Value,
+        priority: i32,
+    ) -> Self {
         let i32_ty: TypeHandle = IntegerType::get(ctx, 32, Signedness::Signless).into();
         let op = Operation::new(
             ctx,
@@ -244,7 +272,7 @@ impl EnqueueDmaOp {
             &attr_names::OPERAND_SEGMENT_SIZES,
             DenseArrayAttr::i32(vec![1, 0, 1, 1, 0, 0, 0]),
         );
-        set_attr(op, ctx, &attr_names::PRIORITY, TypedIntAttr::new(0, i32_ty));
+        set_attr(op, ctx, &attr_names::PRIORITY, TypedIntAttr::new(priority.into(), i32_ty));
         set_attr(op, ctx, &attr_names::STRICT_ORDERING, BoolAttr::new(false));
         Self { op }
     }
@@ -462,6 +490,33 @@ impl DynamicGatherOp {
     }
 
     /// The gathered vector.
+    pub fn result(&self, ctx: &Context) -> Value {
+        self.op.deref(ctx).get_result(0)
+    }
+}
+
+/// `tpu.concatenate`: joins vectors along `dimension` (`jnp.concatenate`,
+/// `jnp.tile`).
+#[pliron_op(name = "tpu.concatenate", format, interfaces = [OneResultInterface], verifier = "succ")]
+pub struct ConcatenateOp;
+
+impl ConcatenateOp {
+    /// Joins `sources`, which differ only in the size of `dimension`, into a
+    /// vector of type `result_ty`.
+    pub fn new(
+        ctx: &mut Context,
+        sources: Vec<Value>,
+        dimension: i64,
+        result_ty: TypeHandle,
+    ) -> Self {
+        let i32_ty: TypeHandle = IntegerType::get(ctx, 32, Signedness::Signless).into();
+        let op =
+            Operation::new(ctx, Self::get_concrete_op_info(), vec![result_ty], sources, vec![], 0);
+        set_attr(op, ctx, &attr_names::DIMENSION, TypedIntAttr::new(dimension, i32_ty));
+        Self { op }
+    }
+
+    /// The joined vector.
     pub fn result(&self, ctx: &Context) -> Value {
         self.op.deref(ctx).get_result(0)
     }

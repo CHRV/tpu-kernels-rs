@@ -171,6 +171,13 @@ pub enum ScratchSpec {
     /// An array of signalling semaphores; the body receives a
     /// [`crate::Semaphores`].
     Semaphores(i64),
+    /// A multi-dimensional array of DMA semaphores (Kiln's
+    /// `AllocaDmaSemaphore({2, 3})`); the body receives a
+    /// [`crate::DmaSemaphoreGrid`].
+    DmaSemaphoreGrid(Vec<i64>),
+    /// A multi-dimensional array of signalling semaphores; the body receives
+    /// a [`crate::SemaphoreGrid`].
+    SemaphoreGrid(Vec<i64>),
     /// A buffer in SMEM; the body receives a [`crate::SmemRef`].
     Smem(TensorSpec),
 }

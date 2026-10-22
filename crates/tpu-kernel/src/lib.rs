@@ -95,6 +95,7 @@ mod index_map;
 mod kernel;
 mod remote;
 mod scalar;
+mod scalar_ext;
 mod scratch;
 mod slicing;
 mod smem;
@@ -114,8 +115,9 @@ pub use spec::{Grid, IndexMap, OperandSpec, Placement, ScratchSpec};
 pub use tile_ops::Comparison;
 pub use tpu_types::DType;
 pub use values::{
-    Carry, Dma, DmaSemaphore, DmaSemaphores, FloatScalar, HbmRef, HbmView, Ix, Mask, Pred, Ref,
-    Scalar, ScalarArg, Semaphore, Semaphores, SmemRef, Tile, Vmem, VmemBuffer, VmemSlice,
+    Carry, Dma, DmaOptions, DmaSemaphore, DmaSemaphoreGrid, DmaSemaphores, FloatScalar, HbmDma,
+    HbmRef, HbmView, Ix, Mask, Pred, Ref, Scalar, ScalarArg, Semaphore, SemaphoreGrid, Semaphores,
+    SmemRef, Tile, UScalar, Vmem, VmemBuffer, VmemSlice,
 };
 
 /// Errors raised while building a kernel.

@@ -10,7 +10,8 @@ use tpu_types::TensorSpec;
 use crate::KernelError;
 use crate::spec::ScratchSpec;
 use crate::values::{
-    DmaSemaphore, DmaSemaphores, Semaphore, Semaphores, SmemRef, VmemAccess, VmemBuffer,
+    DmaSemaphore, DmaSemaphoreGrid, DmaSemaphores, Semaphore, SemaphoreGrid, Semaphores, SmemRef,
+    VmemAccess, VmemBuffer,
 };
 
 /// A scratch value of the kernel, before the body takes it.
@@ -20,6 +21,8 @@ pub(crate) enum ScratchHandle {
     DmaSemaphores(DmaSemaphores),
     Semaphore(Semaphore),
     Semaphores(Semaphores),
+    DmaSemaphoreGrid(DmaSemaphoreGrid),
+    SemaphoreGrid(SemaphoreGrid),
     Smem(SmemRef),
 }
 
@@ -73,6 +76,16 @@ impl Scratch {
         take_signal_semaphores, Semaphores, Semaphores, "a signalling semaphore array"
     );
     take_scratch!(
+        /// Takes scratch semaphore grid `index`, declared as
+        /// [`ScratchSpec::DmaSemaphoreGrid`].
+        take_dma_semaphore_grid, DmaSemaphoreGrid, DmaSemaphoreGrid, "a DMA semaphore grid"
+    );
+    take_scratch!(
+        /// Takes scratch semaphore grid `index`, declared as
+        /// [`ScratchSpec::SemaphoreGrid`].
+        take_semaphore_grid, SemaphoreGrid, SemaphoreGrid, "a signalling semaphore grid"
+    );
+    take_scratch!(
         /// Takes SMEM buffer `index`, declared as [`ScratchSpec::Smem`].
         take_smem, Smem, SmemRef, "an SMEM buffer"
     );
@@ -117,6 +130,8 @@ pub(crate) fn scratch_type(ctx: &Context, spec: &ScratchSpec) -> TypeHandle {
         ScratchSpec::DmaSemaphores(len) => semaphores_type(ctx, dma, vec![*len]),
         ScratchSpec::Semaphore => semaphores_type(ctx, signal, vec![]),
         ScratchSpec::Semaphores(len) => semaphores_type(ctx, signal, vec![*len]),
+        ScratchSpec::DmaSemaphoreGrid(dims) => semaphores_type(ctx, dma, dims.clone()),
+        ScratchSpec::SemaphoreGrid(dims) => semaphores_type(ctx, signal, dims.clone()),
         ScratchSpec::Smem(t) => memref_type(ctx, t, &t.dims, MemorySpace::Smem),
     }
 }
@@ -134,6 +149,12 @@ pub(crate) fn scratch_handle(ctx: &Context, spec: &ScratchSpec, value: Value) ->
         }
         ScratchSpec::Semaphore => ScratchHandle::Semaphore(Semaphore { value }),
         ScratchSpec::Semaphores(len) => ScratchHandle::Semaphores(Semaphores { value, len: *len }),
+        ScratchSpec::DmaSemaphoreGrid(dims) => {
+            ScratchHandle::DmaSemaphoreGrid(DmaSemaphoreGrid { value, dims: dims.clone() })
+        }
+        ScratchSpec::SemaphoreGrid(dims) => {
+            ScratchHandle::SemaphoreGrid(SemaphoreGrid { value, dims: dims.clone() })
+        }
         ScratchSpec::Smem(t) => ScratchHandle::Smem(SmemRef {
             value,
             dtype: t.dtype,

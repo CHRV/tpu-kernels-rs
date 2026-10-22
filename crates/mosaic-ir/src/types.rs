@@ -11,6 +11,8 @@ use tpu_types::DType;
 
 use crate::syntax::{MlirType, SyntaxError, type_syntax};
 
+pub use tpu_types::DYNAMIC;
+
 /// MLIR `index`: the integer type of memref indices and loop counters.
 #[pliron_type(name = "mosaic.index", format, generate_get = true, verifier = "succ")]
 #[derive(Hash, PartialEq, Eq, Debug)]
@@ -127,6 +129,16 @@ impl MemRefType {
     pub fn memory_space(&self) -> MemorySpace {
         self.memory_space
     }
+
+    /// Whether dimension `axis` is [`DYNAMIC`].
+    pub fn is_dynamic_dim(&self, axis: usize) -> bool {
+        self.shape.get(axis) == Some(&DYNAMIC)
+    }
+
+    /// Whether no dimension is [`DYNAMIC`].
+    pub fn has_static_shape(&self) -> bool {
+        !self.shape.contains(&DYNAMIC)
+    }
 }
 
 #[type_interface_impl]
@@ -165,9 +177,10 @@ impl MlirType for SemaphoreType {
     }
 }
 
-/// `8x128x` for shape `[8, 128]`, empty for a 0-d shape.
+/// `8x128x` for shape `[8, 128]`, `?x128x` with a dynamic dimension, empty
+/// for a 0-d shape.
 fn shape_prefix(shape: &[i64]) -> String {
-    shape.iter().map(|d| format!("{d}x")).collect()
+    shape.iter().map(|&d| if d == DYNAMIC { "?x".to_owned() } else { format!("{d}x") }).collect()
 }
 
 /// `elem` if `ty` is a scalar, else a vector of `elem` with the shape of
@@ -191,7 +204,8 @@ pub fn scalar_type(ctx: &Context, dtype: DType) -> TypeHandle {
         DType::F16 => FP16Type::get(ctx).into(),
         DType::Pred => IntegerType::get(ctx, 1, Signedness::Signless).into(),
         DType::S8 | DType::U8 => IntegerType::get(ctx, 8, Signedness::Signless).into(),
-        DType::S16 => IntegerType::get(ctx, 16, Signedness::Signless).into(),
+        DType::S16 | DType::U16 => IntegerType::get(ctx, 16, Signedness::Signless).into(),
         DType::S32 | DType::U32 => IntegerType::get(ctx, 32, Signedness::Signless).into(),
+        DType::S64 | DType::U64 => IntegerType::get(ctx, 64, Signedness::Signless).into(),
     }
 }

@@ -309,9 +309,40 @@ fn transcendentals_need_floats() {
 }
 
 #[test]
-fn unsupported_casts_are_rejected() {
-    let result = with_tile(|k, x| k.cast(x, DType::U8).map(|_| ()));
+fn casts_to_64_bit_types_are_rejected() {
+    let result = with_tile(|k, x| k.cast(x, DType::S64).map(|_| ()));
+    assert!(matches!(
+        result,
+        Err(KernelError::UnsupportedDType { op: "cast (no 64-bit types)", .. })
+    ));
+}
+
+#[test]
+fn casts_between_16_bit_floats_are_rejected() {
+    // Pallas has no lowering for them either.
+    let result = with_tile(|k, x| {
+        let half = k.cast(x, DType::BF16)?;
+        k.cast(half, DType::F16).map(|_| ())
+    });
     assert!(matches!(result, Err(KernelError::UnsupportedDType { op: "cast", .. })));
+}
+
+#[test]
+fn narrow_integer_casts_are_accepted() {
+    let result = with_tile(|k, x| {
+        let bytes = k.cast(x, DType::U8)?;
+        let wide = k.cast(bytes, DType::S32)?;
+        k.cast(wide, DType::S16).map(|_| ())
+    });
+    assert!(result.is_ok());
+}
+
+#[test]
+fn integer_constants_must_fit_their_type() {
+    let result = with_tile(|k, _| k.full(&[32, 128], DType::U8, 256.0).map(|_| ()));
+    assert!(matches!(result, Err(KernelError::Shape(_))));
+    let result = with_tile(|k, _| k.full(&[32, 128], DType::S8, -128.0).map(|_| ()));
+    assert!(result.is_ok());
 }
 
 #[test]
@@ -407,4 +438,157 @@ fn stream_in_needs_chunks_that_divide_the_source() {
     assert!(matches!(stream_kernel([2, 24, 128], 2), Err(KernelError::Shape(_))));
     assert!(matches!(stream_kernel([3, 8, 128], 2), Err(KernelError::Shape(_))));
     assert!(matches!(stream_kernel([2, 8, 128], 3), Err(KernelError::Shape(_))));
+}
+
+/// Builds a kernel loading an `f32[8, 128]` and an `s32[8, 128]` tile.
+fn tile_kernel(
+    body: impl FnOnce(
+        &mut tpu_kernel::KernelBuilder<'_>,
+        tpu_kernel::Tile,
+        tpu_kernel::Tile,
+    ) -> Result<(), KernelError>,
+) -> Result<Kernel, KernelError> {
+    Kernel::builder("tiles")
+        .input(OperandSpec::vmem(spec::f32([8, 128])))
+        .input(OperandSpec::vmem(spec::s32([8, 128])))
+        .build(|k, args| {
+            let x = k.load(&args.input(0)?)?;
+            let indices = k.load(&args.input(1)?)?;
+            body(k, x, indices)
+        })
+}
+
+#[test]
+fn tile_shape_helpers_accept_valid_shapes() {
+    let result = tile_kernel(|k, x, indices| {
+        let wide = k.lanes(x, 384)?;
+        let narrow = k.lanes(wide, 128)?;
+        let rows = k.concatenate(&[narrow, x], 0)?;
+        let cube = k.reshape(rows, &[1, 16, 128])?;
+        k.squeeze(cube)?;
+        k.gather(x, indices, &[0, 1])?;
+        k.neg_inf(&[8, 128], DType::BF16)?;
+        Ok(())
+    });
+    assert!(result.is_ok(), "{:?}", result.err());
+}
+
+/// A body for [`tile_kernel`].
+type TileCase = fn(
+    &mut tpu_kernel::KernelBuilder<'_>,
+    tpu_kernel::Tile,
+    tpu_kernel::Tile,
+) -> Result<(), KernelError>;
+
+#[test]
+fn tile_shape_helpers_reject_invalid_shapes() {
+    let cases: [TileCase; 6] = [
+        // 128 lanes do not repeat to 200.
+        |k, x, _| k.lanes(x, 200).map(|_| ()),
+        // The other dimension differs.
+        |k, x, _| {
+            let narrow = k.slice(x, &[0, 0], &[8, 64])?;
+            k.concatenate(&[x, narrow], 0).map(|_| ())
+        },
+        |k, _, _| k.concatenate(&[], 0).map(|_| ()),
+        // Floating-point indices.
+        |k, x, _| k.gather(x, x, &[1]).map(|_| ()),
+        // Unsorted dimensions.
+        |k, x, indices| k.gather(x, indices, &[1, 0]).map(|_| ()),
+        |k, _, _| k.neg_inf(&[8, 128], DType::S32).map(|_| ()),
+    ];
+    for (index, case) in cases.into_iter().enumerate() {
+        let result = tile_kernel(case);
+        assert!(
+            matches!(result, Err(KernelError::Shape(_) | KernelError::UnsupportedDType { .. })),
+            "case {index}: {:?}",
+            result.err()
+        );
+    }
+}
+
+#[test]
+fn dynamic_windows_cannot_be_loaded_from_vmem() {
+    let result = Kernel::builder("dynamic_load")
+        .input(OperandSpec::smem(spec::s32([1])))
+        .input(OperandSpec::vmem(spec::f32([64, 128])))
+        .build(|k, args| {
+            let rows = k.smem_load(&args.smem_input(0)?, &[0.into()])?;
+            let x = args.input(1)?;
+            k.load(&x.at([Ix::ds_dynamic(0, rows), Ix::All])).map(|_| ())
+        });
+    assert!(matches!(result, Err(KernelError::Index(_))), "{:?}", result.err());
+}
+
+#[test]
+fn dynamic_views_report_their_sizes() {
+    let result = Kernel::builder("dynamic_dims")
+        .input(OperandSpec::smem(spec::s32([1])))
+        .input(OperandSpec::hbm(spec::f32([64, 128])))
+        .build(|k, args| {
+            let rows = k.smem_load(&args.smem_input(0)?, &[0.into()])?;
+            let x = args.hbm_input(1)?;
+            let fixed = x.at([Ix::ds(0, 8), Ix::All]);
+            assert!(k.has_static_shape(&fixed)?);
+            assert!(!k.is_dynamic_dim(&fixed, 0)?);
+            let view = x.at([Ix::ds_dynamic(0, rows), Ix::All]);
+            assert!(!k.has_static_shape(&view)?);
+            assert!(k.is_dynamic_dim(&view, 0)?);
+            assert!(!k.is_dynamic_dim(&view, 1)?);
+            assert!(matches!(k.dim(&view, 2), Err(KernelError::Index(_))));
+            k.dim(&view, 1).map(|_| ())
+        });
+    assert!(result.is_ok(), "{:?}", result.err());
+}
+
+#[test]
+fn dma_priority_must_be_zero_or_one() {
+    for (priority, valid) in [(0, true), (1, true), (2, false), (-1, false)] {
+        let result = dma_kernel().build(|k, args| {
+            let (src, buf, sem) = (args.hbm_input(0)?, args.take_vmem(0)?, args.take_semaphore(1)?);
+            let dma = k.copy_in_with(src, buf, sem, tpu_kernel::DmaOptions { priority })?;
+            let _ = k.wait(dma);
+            Ok(())
+        });
+        assert_eq!(result.is_ok(), valid, "priority {priority}: {:?}", result.err());
+    }
+}
+
+#[test]
+fn semaphore_grids_check_their_rank() {
+    let build = |indices: Vec<tpu_kernel::ScalarArg>| {
+        Kernel::builder("grid").scratch(ScratchSpec::DmaSemaphoreGrid(vec![2, 3])).build(
+            move |k, args| {
+                let grid = args.take_dma_semaphore_grid(0)?;
+                k.dma_semaphore_grid_at(&grid, &indices).map(|_| ())
+            },
+        )
+    };
+    assert!(build(vec![0.into(), 2.into()]).is_ok());
+    assert!(matches!(build(vec![0.into()]), Err(KernelError::Index(_))));
+    assert!(matches!(build(vec![0.into(), 3.into()]), Err(KernelError::Index(_))));
+}
+
+#[test]
+fn dynamic_dimensions_need_hbm_or_whole_vmem_operands() {
+    let dynamic = TensorSpec::new(DType::F32, [tpu_types::DYNAMIC, 128]);
+    let ok = Kernel::builder("dyn")
+        .input(OperandSpec::hbm(dynamic.clone()))
+        .output(OperandSpec::hbm(dynamic.clone()))
+        .build(|k, args| {
+            let x = args.hbm_input(0)?;
+            let rows = k.dim(&x.at([]), 0)?;
+            assert!(k.is_dynamic_dim(&x.at([]), 0)?);
+            assert!(!k.is_dynamic_dim(&x.at([]), 1)?);
+            k.fori_loop_dynamic(0, rows, 8, (), |_, _, ()| Ok(()))
+        });
+    assert!(ok.is_ok(), "{:?}", ok.err());
+    let smem = Kernel::builder("dyn_smem").input(OperandSpec::smem(dynamic)).build(|_, _| Ok(()));
+    assert!(matches!(smem, Err(KernelError::Operand(_))));
+}
+
+#[test]
+fn loop_steps_must_be_positive() {
+    let result = with_refs(|k, _, _| k.fori_loop_dynamic(0, 8, 0, (), |_, _, ()| Ok(())));
+    assert!(matches!(result, Err(KernelError::Grid(_))));
 }

@@ -168,6 +168,24 @@ impl Args {
         self.scratch.take_signal_semaphores(index)
     }
 
+    /// Takes scratch semaphore grid `index`, declared as
+    /// [`ScratchSpec::DmaSemaphoreGrid`].
+    pub fn take_dma_semaphore_grid(
+        &mut self,
+        index: usize,
+    ) -> Result<crate::DmaSemaphoreGrid, KernelError> {
+        self.scratch.take_dma_semaphore_grid(index)
+    }
+
+    /// Takes scratch semaphore grid `index`, declared as
+    /// [`ScratchSpec::SemaphoreGrid`].
+    pub fn take_semaphore_grid(
+        &mut self,
+        index: usize,
+    ) -> Result<crate::SemaphoreGrid, KernelError> {
+        self.scratch.take_semaphore_grid(index)
+    }
+
     /// Takes SMEM scratch `index`, declared as [`ScratchSpec::Smem`].
     pub fn take_smem(&mut self, index: usize) -> Result<SmemRef, KernelError> {
         self.scratch.take_smem(index)
@@ -285,6 +303,10 @@ impl KernelDef {
         }
         for spec in &operands {
             let space = match spec.placement {
+                // `memref.dim` only survives libtpu's memory-space propagation
+                // on `hbm` refs (Kiln's choice); Pallas's `any` stays for
+                // static arrays.
+                Placement::Hbm if !spec.array.is_static() => MemorySpace::Hbm,
                 Placement::Hbm => MemorySpace::Any,
                 Placement::Smem => MemorySpace::Smem,
                 Placement::Whole | Placement::Blocked { .. } => MemorySpace::Vmem,
@@ -319,8 +341,9 @@ impl KernelDef {
             next_arg += 1;
             handles.push(match spec.placement {
                 Placement::Hbm => {
-                    let memref_ty =
-                        memref_type(&ctx, &spec.array, &spec.array.dims, MemorySpace::Any);
+                    let space =
+                        if spec.array.is_static() { MemorySpace::Any } else { MemorySpace::Hbm };
+                    let memref_ty = memref_type(&ctx, &spec.array, &spec.array.dims, space);
                     Operand::Hbm(HbmRef { value, memref_ty })
                 }
                 Placement::Smem => Operand::Smem(smem_ref(&ctx, value, &spec.array)),
@@ -377,7 +400,17 @@ impl KernelDef {
         if self.prefetch.iter().any(|a| a.dtype != tpu_types::DType::S32) {
             return Err(KernelError::Operand("scalar-prefetch arrays must be s32".to_owned()));
         }
+        if self.prefetch.iter().any(|a| !a.is_static()) {
+            return Err(KernelError::Operand("scalar-prefetch arrays must be static".to_owned()));
+        }
         for spec in self.inputs.iter().chain(&self.outputs) {
+            if !spec.array.is_static()
+                && !matches!(spec.placement, Placement::Hbm | Placement::Whole)
+            {
+                return Err(KernelError::Operand(
+                    "only operands in HBM or whole in VMEM can have dynamic dimensions".to_owned(),
+                ));
+            }
             if matches!(spec.placement, Placement::Smem) && self.grid.rank() > 0 {
                 return Err(KernelError::Operand(
                     "SMEM operands are only supported without a grid".to_owned(),

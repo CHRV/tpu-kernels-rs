@@ -3,8 +3,8 @@
 
 use mosaic_ir::attributes::CombiningKind;
 use mosaic_ir::dialects::arith::{
-    AndIOp, CmpFOp, CmpFPredicate, CmpIOp, CmpIPredicate, ConstantOp, ExtFOp, FPToSIOp, OrIOp,
-    SIToFPOp, SelectOp, TruncFOp,
+    AndIOp, CmpFOp, CmpFPredicate, CmpIOp, CmpIPredicate, ConstantOp, ExtFOp, ExtSIOp, ExtUIOp,
+    FPToSIOp, FPToUIOp, OrIOp, SIToFPOp, SelectOp, TruncFOp, TruncIOp, UIToFPOp,
 };
 use mosaic_ir::dialects::math::{AbsFOp, ExpOp, LogOp, RsqrtOp, SqrtOp, TanhOp};
 use mosaic_ir::dialects::tpu::IotaOp;
@@ -18,7 +18,7 @@ use tpu_types::DType;
 
 use crate::KernelError;
 use crate::builder::KernelBuilder;
-use crate::values::{Mask, Tile};
+use crate::values::{Mask, Scalar, Tile};
 
 /// An elementwise comparison of [`KernelBuilder::compare_tiles`].
 ///
@@ -41,7 +41,7 @@ pub enum Comparison {
 }
 
 impl Comparison {
-    fn float(self) -> CmpFPredicate {
+    pub(crate) fn float(self) -> CmpFPredicate {
         match self {
             Comparison::Eq => CmpFPredicate::Oeq,
             Comparison::Ne => CmpFPredicate::Une,
@@ -52,7 +52,7 @@ impl Comparison {
         }
     }
 
-    fn integer(self, signed: bool) -> CmpIPredicate {
+    pub(crate) fn integer(self, signed: bool) -> CmpIPredicate {
         match (self, signed) {
             (Comparison::Eq, _) => CmpIPredicate::Eq,
             (Comparison::Ne, _) => CmpIPredicate::Ne,
@@ -91,22 +91,30 @@ impl KernelBuilder<'_> {
 
     /// A `dtype` tile of shape `dims` filled with `value` (`jnp.full`).
     ///
-    /// Integer tiles (`s32`, `u32`) need an integral `value` in range.
+    /// Integer tiles need an integral `value` in the range of the type.
+    /// 64-bit tiles do not exist (Mosaic TPU has no 64-bit types).
     pub fn full(&mut self, dims: &[i64], dtype: DType, value: f64) -> Result<Tile, KernelError> {
         let elem = scalar_type(self.ctx, dtype);
-        let scalar = if dtype == DType::F32 || dtype == DType::BF16 {
+        let scalar = if dtype.is_float() {
             ConstantOp::float(self.ctx, value, elem)
-        } else if dtype == DType::S32 {
-            if value.fract() != 0.0 || value < f64::from(i32::MIN) || value > f64::from(i32::MAX) {
-                return Err(KernelError::Shape(format!("{value} is not an s32 value")));
+        } else if dtype.is_integer() && dtype.bit_width() < 64 {
+            let bits = dtype.bit_width();
+            let (low, high) = if dtype.is_signed_integer() {
+                (-(2f64.powi(bits as i32 - 1)), 2f64.powi(bits as i32 - 1) - 1.0)
+            } else {
+                (0.0, 2f64.powi(bits as i32) - 1.0)
+            };
+            if value.fract() != 0.0 || value < low || value > high {
+                return Err(KernelError::Shape(format!("{value} is not a {dtype} value")));
             }
-            ConstantOp::int(self.ctx, value as i64, elem)
-        } else if dtype == DType::U32 {
-            if value.fract() != 0.0 || value < 0.0 || value > f64::from(u32::MAX) {
-                return Err(KernelError::Shape(format!("{value} is not a u32 value")));
-            }
-            // Signless in MLIR: the bits of the unsigned value.
-            ConstantOp::int(self.ctx, i64::from(value as u32 as i32), elem)
+            // Signless in MLIR: the bits of the value, as a signed integer
+            // of the same width.
+            let signed = match bits {
+                8 => i64::from(value as i64 as i8),
+                16 => i64::from(value as i64 as i16),
+                _ => i64::from(value as i64 as i32),
+            };
+            ConstantOp::int(self.ctx, signed, elem)
         } else {
             return Err(KernelError::UnsupportedDType { op: "full", dtype });
         };
@@ -121,6 +129,15 @@ impl KernelBuilder<'_> {
     pub fn splat(&mut self, value: f64, like: Tile) -> Result<Tile, KernelError> {
         let dims = self.dims_of(like.ty);
         self.full(&dims, like.dtype, value)
+    }
+
+    /// A float tile of shape `dims` filled with negative infinity, the
+    /// identity of a maximum (Kiln's `NInf`).
+    pub fn neg_inf(&mut self, dims: &[i64], dtype: DType) -> Result<Tile, KernelError> {
+        if !dtype.is_float() {
+            return Err(KernelError::UnsupportedDType { op: "neg_inf", dtype });
+        }
+        self.full(dims, dtype, f64::NEG_INFINITY)
     }
 
     /// An `s32` tile of shape `dims` whose elements are their index along
@@ -203,6 +220,44 @@ impl KernelBuilder<'_> {
         Ok(Tile { value, ..on_true })
     }
 
+    /// `mask ? on_true : literal`, with the literal in `on_true`'s type
+    /// (`jnp.where(mask, x, 0.0)`).
+    pub fn select_or_literal(
+        &mut self,
+        mask: Mask,
+        on_true: Tile,
+        on_false: f64,
+    ) -> Result<Tile, KernelError> {
+        let literal = self.splat(on_false, on_true)?;
+        self.select_tiles(mask, on_true, literal)
+    }
+
+    /// `mask ? literal : on_false`, with the literal in `on_false`'s type.
+    pub fn select_literal_or(
+        &mut self,
+        mask: Mask,
+        on_true: f64,
+        on_false: Tile,
+    ) -> Result<Tile, KernelError> {
+        let literal = self.splat(on_true, on_false)?;
+        self.select_tiles(mask, literal, on_false)
+    }
+
+    /// `mask ? on_true : on_false` with two `i32` scalars: an `s32` tile of
+    /// the shape of `mask`.
+    pub fn select_scalars(
+        &mut self,
+        mask: Mask,
+        on_true: Scalar,
+        on_false: Scalar,
+    ) -> Result<Tile, KernelError> {
+        let dims = self.dims_of(mask.ty);
+        let like = self.full(&dims, DType::S32, 0.0)?;
+        let on_true = self.broadcast(on_true, like)?;
+        let on_false = self.broadcast(on_false, like)?;
+        self.select_tiles(mask, on_true, on_false)
+    }
+
     fn check_masks(&self, lhs: Mask, rhs: Mask) -> Result<(), KernelError> {
         if lhs.ty == rhs.ty {
             return Ok(());
@@ -230,31 +285,46 @@ impl KernelBuilder<'_> {
 
     // Conversions.
 
-    /// Converts `tile` to `dtype` (`x.astype(dtype)`): `f32` <-> `bf16`
-    /// rounds to nearest even, float -> `s32` rounds toward zero.
+    /// Converts `tile` to `dtype` (`x.astype(dtype)`), with the operation
+    /// Pallas picks: `extf` / `truncf` between floats of different widths,
+    /// `extsi` / `extui` / `trunci` between integers (a no-op between
+    /// signed and unsigned of one width), `sitofp` / `uitofp` /
+    /// `fptosi` / `fptoui` between integers and floats. Conversions to
+    /// integers round toward zero, to floats to nearest even.
+    ///
+    /// Unsupported, as in Pallas: 64-bit types, and conversions between the
+    /// two 16-bit floats.
     pub fn cast(&mut self, tile: Tile, dtype: DType) -> Result<Tile, KernelError> {
-        let float = |d: DType| d == DType::F32 || d == DType::BF16;
-        let unsupported = KernelError::UnsupportedDType { op: "cast", dtype };
-        if tile.dtype == dtype {
+        let from = tile.dtype;
+        if from == dtype {
             return Ok(tile);
         }
-        if !(float(tile.dtype) || tile.dtype == DType::S32)
-            || !(float(dtype) || dtype == DType::S32)
-        {
-            return Err(unsupported);
+        if from.bit_width() == 64 || dtype.bit_width() == 64 {
+            return Err(KernelError::UnsupportedDType { op: "cast (no 64-bit types)", dtype });
         }
-        // Every supported conversion goes through f32.
-        let mut current = tile;
-        if current.dtype == DType::BF16 {
-            current = self.convert(current, DType::F32, ExtFOp::new)?;
-        }
-        if current.dtype == DType::S32 {
-            current = self.convert(current, DType::F32, SIToFPOp::new)?;
-        }
-        match dtype {
-            DType::F32 => Ok(current),
-            DType::BF16 => self.convert(current, DType::BF16, TruncFOp::new),
-            DType::S32 => self.convert(current, DType::S32, FPToSIOp::new),
+        let unsupported = KernelError::UnsupportedDType { op: "cast", dtype };
+        let (from_bits, to_bits) = (from.bit_width(), dtype.bit_width());
+        match (from.is_float(), from.is_integer(), dtype.is_float(), dtype.is_integer()) {
+            (true, _, true, _) if from_bits < to_bits => self.convert(tile, dtype, ExtFOp::new),
+            (true, _, true, _) if from_bits > to_bits => self.convert(tile, dtype, TruncFOp::new),
+            (_, true, _, true) if from_bits < to_bits => {
+                if from.is_unsigned_integer() {
+                    self.convert(tile, dtype, ExtUIOp::new)
+                } else {
+                    self.convert(tile, dtype, ExtSIOp::new)
+                }
+            }
+            (_, true, _, true) if from_bits > to_bits => self.convert(tile, dtype, TruncIOp::new),
+            // Signed to unsigned of one width, or back: same bits.
+            (_, true, _, true) => Ok(Tile { dtype, ..tile }),
+            (true, _, _, true) if dtype.is_signed_integer() => {
+                self.convert(tile, dtype, FPToSIOp::new)
+            }
+            (true, _, _, true) => self.convert(tile, dtype, FPToUIOp::new),
+            (_, true, true, _) if from.is_signed_integer() => {
+                self.convert(tile, dtype, SIToFPOp::new)
+            }
+            (_, true, true, _) => self.convert(tile, dtype, UIToFPOp::new),
             _ => Err(unsupported),
         }
     }

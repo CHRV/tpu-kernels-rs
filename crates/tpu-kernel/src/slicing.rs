@@ -9,6 +9,7 @@
 //! `tpu.memref_squeeze` for those dimensions.
 
 use mosaic_ir::dialects::arith::{ConstantOp, IndexCastOp};
+use mosaic_ir::dialects::memref::DimOp;
 use mosaic_ir::dialects::tpu::{
     AssumeMultipleOp, EnqueueDmaOp, MemRefSliceOp, MemRefSqueezeOp, VectorStoreOp, WaitDma2Op,
 };
@@ -17,21 +18,34 @@ use mosaic_ir::pliron::r#type::TypeHandle;
 use mosaic_ir::pliron::value::Value;
 use mosaic_ir::types::scalar_type;
 use mosaic_ir::types::{
-    DmaSemaphoreType, IndexType, MemRefType, MemorySpace, SemaphoreType, VectorType,
+    DYNAMIC, DmaSemaphoreType, IndexType, MemRefType, MemorySpace, SemaphoreType, VectorType,
 };
 
 use crate::KernelError;
 use crate::builder::KernelBuilder;
 use crate::values::{
-    Carry, DmaSemaphores, HbmView, Ix, Mask, Scalar, ScalarArg, Semaphore, Semaphores, Tile, Vmem,
-    VmemBuffer, VmemSlice,
+    Carry, DmaSemaphore, DmaSemaphoreGrid, DmaSemaphores, HbmView, Ix, Mask, Scalar, ScalarArg,
+    Semaphore, SemaphoreGrid, Semaphores, Tile, Vmem, VmemBuffer, VmemSlice,
 };
+
+/// The source of a run-time size.
+#[derive(Clone, Copy)]
+enum DynSize {
+    /// A value of the kernel (`Ix::Dynamic`).
+    Value(Scalar),
+    /// The whole of dimension `axis` of the sliced memref, which is itself
+    /// dynamic: read with `memref.dim`.
+    Base(usize),
+}
 
 /// An index resolved against a shape.
 struct Window {
     offsets: Vec<ScalarArg>,
-    /// Size along every dimension, 1 for single positions.
+    /// Size along every dimension, 1 for single positions, [`DYNAMIC`] for
+    /// run-time sizes.
     sizes: Vec<i64>,
+    /// Where the size of every [`DYNAMIC`] dimension comes from, in order.
+    dynamic_sizes: Vec<DynSize>,
     /// Whether each dimension remains in the result (false for single
     /// positions).
     kept: Vec<bool>,
@@ -63,22 +77,36 @@ fn resolve(dims: &[i64], index: &[Ix]) -> Result<Window, KernelError> {
             dims.len()
         )));
     }
-    let mut window = Window { offsets: Vec::new(), sizes: Vec::new(), kept: Vec::new() };
+    let mut window = Window {
+        offsets: Vec::new(),
+        sizes: Vec::new(),
+        dynamic_sizes: Vec::new(),
+        kept: Vec::new(),
+    };
     for (axis, &dim) in dims.iter().enumerate() {
         let (offset, size, kept) = match index.get(axis).copied().unwrap_or(Ix::All) {
-            Ix::All => (ScalarArg::Const(0), dim, true),
+            Ix::All => {
+                if dim == DYNAMIC {
+                    window.dynamic_sizes.push(DynSize::Base(axis));
+                }
+                (ScalarArg::Const(0), dim, true)
+            }
             Ix::At(position) => (position, 1, false),
             Ix::Range { start, len } => {
-                if len <= 0 || len > dim {
+                if len <= 0 || (dim != DYNAMIC && len > dim) {
                     return Err(KernelError::Index(format!(
                         "range of {len} along axis {axis} of size {dim}"
                     )));
                 }
                 (start, len, true)
             }
+            Ix::Dynamic { start, len } => {
+                window.dynamic_sizes.push(DynSize::Value(len));
+                (start, DYNAMIC, true)
+            }
         };
         if let ScalarArg::Const(start) = offset
-            && (start < 0 || i64::from(start) + size > dim)
+            && (start < 0 || (size != DYNAMIC && dim != DYNAMIC && i64::from(start) + size > dim))
         {
             return Err(KernelError::Index(format!(
                 "[{start}, {}) is out of bounds along axis {axis} of size {dim}",
@@ -107,6 +135,13 @@ impl KernelBuilder<'_> {
     fn window_of(&self, src: &impl Vmem) -> Result<(Window, TypeHandle), KernelError> {
         let access = src.access();
         let window = resolve(&self.dims_of(access.tile_ty), src.index())?;
+        if window.sizes.contains(&DYNAMIC) {
+            return Err(KernelError::Index(
+                "a window of run-time size only exists in DMA views; cut the ref to a static \
+                 size to load or store it"
+                    .to_owned(),
+            ));
+        }
         let elem = scalar_type(self.ctx, access.dtype);
         let ty = VectorType::get(self.ctx, window.visible(), elem).into();
         Ok((window, ty))
@@ -210,6 +245,18 @@ impl KernelBuilder<'_> {
         memref_ty: TypeHandle,
         index: &[Ix],
     ) -> Result<(Value, TypeHandle), KernelError> {
+        let (value, ty, _) = self.memref_view_sized(source, memref_ty, index)?;
+        Ok((value, ty))
+    }
+
+    /// Like [`Self::memref_view`], also returning the run-time size of
+    /// each dynamic dimension of the view, in order.
+    fn memref_view_sized(
+        &mut self,
+        source: Value,
+        memref_ty: TypeHandle,
+        index: &[Ix],
+    ) -> Result<(Value, TypeHandle, Vec<Scalar>), KernelError> {
         let (dims, elem, space) = {
             let ty = memref_ty.deref(self.ctx);
             let Some(memref) = ty.downcast_ref::<MemRefType>() else {
@@ -218,32 +265,154 @@ impl KernelBuilder<'_> {
             (memref.shape().to_vec(), memref.elem(), memref.memory_space())
         };
         let window = resolve(&dims, index)?;
+        let sizes = self.dynamic_scalars(source, &window);
         if window.is_whole(&dims) {
-            return Ok((source, memref_ty));
+            return Ok((source, memref_ty, sizes));
         }
         let offsets: Vec<Value> =
             window.offsets.iter().map(|&offset| self.scalar_value(offset)).collect();
         let sliced: TypeHandle =
             MemRefType::get(self.ctx, window.sizes.clone(), elem, space).into();
-        let op = MemRefSliceOp::new(self.ctx, source, offsets, sliced);
+        let operands = sizes.iter().map(|size| size.value).collect();
+        let op = MemRefSliceOp::with_dynamic_sizes(self.ctx, source, offsets, operands, sliced);
         let value = self.push(op).result(self.ctx);
         if !window.squeezes() {
-            return Ok((value, sliced));
+            return Ok((value, sliced, sizes));
         }
         let squeezed: TypeHandle = MemRefType::get(self.ctx, window.visible(), elem, space).into();
         let op = MemRefSqueezeOp::new(self.ctx, value, squeezed);
-        Ok((self.push(op).result(self.ctx), squeezed))
+        Ok((self.push(op).result(self.ctx), squeezed, sizes))
     }
 
-    /// The HBM side of a DMA, checked against the VMEM buffer it pairs with.
+    /// The run-time sizes of `window`, reading `memref.dim` of `source`
+    /// where a dimension is dynamic in `source` itself.
+    fn dynamic_scalars(&mut self, source: Value, window: &Window) -> Vec<Scalar> {
+        window
+            .dynamic_sizes
+            .iter()
+            .map(|size| match *size {
+                DynSize::Value(size) => size,
+                DynSize::Base(axis) => self.memref_dim(source, axis),
+            })
+            .collect()
+    }
+
+    /// `memref.dim` of dimension `axis` of `memref`, as an `i32`.
+    fn memref_dim(&mut self, memref: Value, axis: usize) -> Scalar {
+        let index_ty: TypeHandle = IndexType::get(self.ctx).into();
+        let position = ConstantOp::index(self.ctx, axis as i64);
+        let position = self.push(position).result(self.ctx);
+        let op = DimOp::new(self.ctx, memref, position, index_ty);
+        let size = self.push(op).result(self.ctx);
+        let i32_ty = scalar_type(self.ctx, tpu_types::DType::S32);
+        let op = IndexCastOp::new(self.ctx, size, i32_ty);
+        Scalar { value: self.push(op).result(self.ctx) }
+    }
+
+    /// The two sides of a DMA between `hbm` and `buffer`, checked against
+    /// each other. Where `hbm` has a dimension of run-time size, the buffer
+    /// is cut to the same size from its start.
     pub(crate) fn hbm_operand(
         &mut self,
         hbm: &HbmView,
         buffer: &VmemBuffer,
-    ) -> Result<Value, KernelError> {
-        let (value, ty) = self.memref_view(hbm.base.value, hbm.base.memref_ty, &hbm.index)?;
-        self.check_dma_shapes(ty, buffer.memref_ty)?;
-        Ok(value)
+    ) -> Result<(Value, Value), KernelError> {
+        let (value, ty, sizes) =
+            self.memref_view_sized(hbm.base.value, hbm.base.memref_ty, &hbm.index)?;
+        let visible = self.view_sizes(hbm)?;
+        let (vmem, vmem_ty) = if visible.contains(&DYNAMIC) {
+            // The buffer is cut to the sizes of the view, from its start.
+            let mut runtime = sizes.into_iter();
+            let cut: Vec<Ix> = visible
+                .iter()
+                .map(|&size| match (size == DYNAMIC).then(|| runtime.next()).flatten() {
+                    Some(len) => Ix::Dynamic { start: ScalarArg::Const(0), len },
+                    None => Ix::All,
+                })
+                .collect();
+            self.memref_view(buffer.access.value, buffer.memref_ty, &cut)?
+        } else {
+            (buffer.access.value, buffer.memref_ty)
+        };
+        self.check_dma_shapes(ty, vmem_ty)?;
+        Ok((value, vmem))
+    }
+
+    /// Whether every dimension of `view` has a size known at build time.
+    pub fn has_static_shape(&self, view: &HbmView) -> Result<bool, KernelError> {
+        Ok(!self.view_sizes(view)?.contains(&DYNAMIC))
+    }
+
+    /// Whether dimension `axis` of `view` (after dropping the dimensions
+    /// indexed by [`Ix::At`]) has a run-time size.
+    pub fn is_dynamic_dim(&self, view: &HbmView, axis: usize) -> Result<bool, KernelError> {
+        Ok(self.view_sizes(view)?.get(axis).ok_or_else(|| axis_error(axis))? == &DYNAMIC)
+    }
+
+    /// The size of dimension `axis` of `view` as an `i32`: a constant, or
+    /// the run-time size (`memref.dim`, or the size the view was cut to).
+    pub fn dim(&mut self, view: &HbmView, axis: usize) -> Result<Scalar, KernelError> {
+        let dims = self.memref_dims(view.base.memref_ty)?;
+        self.dim_of(view.base.value, &dims, &view.index, axis)
+    }
+
+    /// Whether every dimension of what `src` covers has a size known at
+    /// build time.
+    pub fn vmem_has_static_shape(&self, src: &impl Vmem) -> Result<bool, KernelError> {
+        Ok(!self.vmem_sizes(src)?.contains(&DYNAMIC))
+    }
+
+    /// Whether dimension `axis` of what `src` covers has a run-time size.
+    pub fn vmem_is_dynamic_dim(&self, src: &impl Vmem, axis: usize) -> Result<bool, KernelError> {
+        Ok(self.vmem_sizes(src)?.get(axis).ok_or_else(|| axis_error(axis))? == &DYNAMIC)
+    }
+
+    /// The size of dimension `axis` of what `src` covers, as an `i32`.
+    pub fn vmem_dim(&mut self, src: &impl Vmem, axis: usize) -> Result<Scalar, KernelError> {
+        let access = src.access();
+        let dims = self.dims_of(access.tile_ty);
+        self.dim_of(access.value, &dims, src.index(), axis)
+    }
+
+    fn vmem_sizes(&self, src: &impl Vmem) -> Result<Vec<i64>, KernelError> {
+        let dims = self.dims_of(src.access().tile_ty);
+        Ok(resolve(&dims, src.index())?.visible())
+    }
+
+    fn memref_dims(&self, memref_ty: TypeHandle) -> Result<Vec<i64>, KernelError> {
+        let ty = memref_ty.deref(self.ctx);
+        let Some(memref) = ty.downcast_ref::<MemRefType>() else {
+            return Err(KernelError::Index("only memrefs can be sliced".to_owned()));
+        };
+        Ok(memref.shape().to_vec())
+    }
+
+    fn dim_of(
+        &mut self,
+        source: Value,
+        dims: &[i64],
+        index: &[Ix],
+        axis: usize,
+    ) -> Result<Scalar, KernelError> {
+        let window = resolve(dims, index)?;
+        let visible = window.visible();
+        let size = *visible.get(axis).ok_or_else(|| axis_error(axis))?;
+        if size != DYNAMIC {
+            return Ok(self.constant(size as i32));
+        }
+        // The run-time sizes in order, matching the dynamic dimensions.
+        let position = visible[..axis].iter().filter(|&&size| size == DYNAMIC).count();
+        match window.dynamic_sizes.get(position).copied() {
+            Some(DynSize::Value(size)) => Ok(size),
+            Some(DynSize::Base(base_axis)) => Ok(self.memref_dim(source, base_axis)),
+            None => Err(axis_error(axis)),
+        }
+    }
+
+    /// Sizes of the dimensions `view` shows, [`DYNAMIC`] for run-time ones.
+    fn view_sizes(&self, view: &HbmView) -> Result<Vec<i64>, KernelError> {
+        let dims = self.memref_dims(view.base.memref_ty)?;
+        Ok(resolve(&dims, &view.index)?.visible())
     }
 
     pub(crate) fn check_dma_shapes(
@@ -489,9 +658,59 @@ impl KernelBuilder<'_> {
     }
 }
 
+impl KernelBuilder<'_> {
+    /// Semaphore `indices` of the grid, as a 0-d memref value.
+    fn grid_element(
+        &mut self,
+        value: Value,
+        dims: &[i64],
+        elem: TypeHandle,
+        indices: &[ScalarArg],
+    ) -> Result<Value, KernelError> {
+        if indices.len() != dims.len() {
+            return Err(KernelError::Index(format!(
+                "{} indices for a rank {} semaphore grid",
+                indices.len(),
+                dims.len()
+            )));
+        }
+        let ty: TypeHandle =
+            MemRefType::get(self.ctx, dims.to_vec(), elem, MemorySpace::SemaphoreMem).into();
+        let index: Vec<Ix> = indices.iter().map(|&i| Ix::At(i)).collect();
+        Ok(self.memref_view(value, ty, &index)?.0)
+    }
+
+    /// DMA semaphore `indices` of `grid`. Using two copies of the same
+    /// semaphore at once is the kernel's responsibility.
+    pub fn dma_semaphore_grid_at(
+        &mut self,
+        grid: &DmaSemaphoreGrid,
+        indices: &[ScalarArg],
+    ) -> Result<DmaSemaphore, KernelError> {
+        let elem: TypeHandle = DmaSemaphoreType::get(self.ctx).into();
+        let value = self.grid_element(grid.value, &grid.dims, elem, indices)?;
+        Ok(DmaSemaphore { value })
+    }
+
+    /// Signalling semaphore `indices` of `grid`.
+    pub fn semaphore_grid_at(
+        &mut self,
+        grid: &SemaphoreGrid,
+        indices: &[ScalarArg],
+    ) -> Result<Semaphore, KernelError> {
+        let elem: TypeHandle = SemaphoreType::get(self.ctx).into();
+        let value = self.grid_element(grid.value, &grid.dims, elem, indices)?;
+        Ok(Semaphore { value })
+    }
+}
+
 /// The source of [`KernelBuilder::stream_in`], cut in chunks of `rows`.
 struct HbmChunks {
     value: Value,
     ty: TypeHandle,
     rows: i32,
+}
+
+fn axis_error(axis: usize) -> KernelError {
+    KernelError::Index(format!("dimension {axis} is out of range"))
 }

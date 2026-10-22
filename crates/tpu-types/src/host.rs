@@ -1,6 +1,6 @@
 //! Dense arrays on the host, of any element type.
 
-use crate::{Bf16, DType, TensorSpec};
+use crate::{Bf16, DType, F16, TensorSpec};
 
 /// Error building a [`HostArray`] or reading it back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +57,12 @@ impl HostArray {
         Self::from_bytes(TensorSpec::new(DType::S32, dims), bytes)
     }
 
+    /// An `f16` array, rounding each `f32` to nearest even.
+    pub fn f16(dims: impl Into<Vec<i64>>, values: &[f32]) -> Result<Self, HostArrayError> {
+        let bytes = values.iter().flat_map(|&v| F16::from_f32(v).0.to_ne_bytes()).collect();
+        Self::from_bytes(TensorSpec::new(DType::F16, dims), bytes)
+    }
+
     /// Element type and dimensions.
     pub fn spec(&self) -> &TensorSpec {
         &self.spec
@@ -67,16 +73,25 @@ impl HostArray {
         &self.bytes
     }
 
-    /// Values as `f32`; exact for `f32`, `bf16`, and `s32` values within
-    /// ±2^24.
+    /// Values as `f32`; exact for floats and for integers within ±2^24.
     pub fn to_f32(&self) -> Result<Vec<f32>, HostArrayError> {
         match self.spec.dtype {
             DType::F32 => Ok(self.chunks::<4>().map(f32::from_ne_bytes).collect()),
             DType::BF16 => {
                 Ok(self.chunks::<2>().map(|b| Bf16(u16::from_ne_bytes(b)).to_f32()).collect())
             }
+            DType::F16 => {
+                Ok(self.chunks::<2>().map(|b| F16(u16::from_ne_bytes(b)).to_f32()).collect())
+            }
+            DType::S8 => Ok(self.chunks::<1>().map(|b| i8::from_ne_bytes(b) as f32).collect()),
+            DType::U8 => Ok(self.chunks::<1>().map(|b| b[0] as f32).collect()),
+            DType::S16 => Ok(self.chunks::<2>().map(|b| i16::from_ne_bytes(b) as f32).collect()),
+            DType::U16 => Ok(self.chunks::<2>().map(|b| u16::from_ne_bytes(b) as f32).collect()),
             DType::S32 => Ok(self.chunks::<4>().map(|b| i32::from_ne_bytes(b) as f32).collect()),
-            other => Err(HostArrayError(format!("cannot read {other} as f32 yet"))),
+            DType::U32 => Ok(self.chunks::<4>().map(|b| u32::from_ne_bytes(b) as f32).collect()),
+            DType::S64 => Ok(self.chunks::<8>().map(|b| i64::from_ne_bytes(b) as f32).collect()),
+            DType::U64 => Ok(self.chunks::<8>().map(|b| u64::from_ne_bytes(b) as f32).collect()),
+            DType::Pred => Ok(self.chunks::<1>().map(|b| f32::from(b[0] != 0)).collect()),
         }
     }
 
@@ -97,9 +112,66 @@ impl HostArray {
     }
 }
 
+/// Defines the constructor of an integer array type.
+macro_rules! integer_constructor {
+    ($(#[$doc:meta])* $name:ident, $rust:ty, $dtype:ident) => {
+        impl HostArray {
+            $(#[$doc])*
+            pub fn $name(
+                dims: impl Into<Vec<i64>>,
+                values: &[$rust],
+            ) -> Result<Self, HostArrayError> {
+                let bytes = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+                Self::from_bytes(TensorSpec::new(DType::$dtype, dims), bytes)
+            }
+        }
+    };
+}
+
+integer_constructor!(
+    /// An `s8` array.
+    s8, i8, S8
+);
+integer_constructor!(
+    /// An `s16` array.
+    s16, i16, S16
+);
+integer_constructor!(
+    /// A `u8` array.
+    u8, u8, U8
+);
+integer_constructor!(
+    /// A `u16` array.
+    u16, u16, U16
+);
+integer_constructor!(
+    /// A `u32` array.
+    u32, u32, U32
+);
+integer_constructor!(
+    /// An `s64` array.
+    s64, i64, S64
+);
+integer_constructor!(
+    /// A `u64` array.
+    u64, u64, U64
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_types_round_trip() {
+        let a = HostArray::s8([3], &[-128, 0, 127]).unwrap();
+        assert_eq!(a.to_f32().unwrap(), [-128.0, 0.0, 127.0]);
+        let b = HostArray::u16([2], &[0, 65535]).unwrap();
+        assert_eq!(b.to_f32().unwrap(), [0.0, 65535.0]);
+        let c = HostArray::f16([3], &[1.0, -0.5, 65504.0]).unwrap();
+        assert_eq!(c.bytes().len(), 6);
+        assert_eq!(c.to_f32().unwrap(), [1.0, -0.5, 65504.0]);
+        assert_eq!(HostArray::u64([1], &[7]).unwrap().to_f32().unwrap(), [7.0]);
+    }
 
     #[test]
     fn round_trips() {

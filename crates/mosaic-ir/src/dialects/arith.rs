@@ -431,6 +431,49 @@ conversion_op!(
     ExtUIOp, "arith.extui"
 );
 conversion_op!(
+    /// `arith.extsi`: sign-extends an integer to a wider integer type.
+    ExtSIOp, "arith.extsi"
+);
+/// `arith.trunci`: drops the high bits of an integer, narrowing it.
+///
+/// Pallas sets `overflowFlags = #arith.overflow<none>` on it.
+#[pliron_op(
+    name = "arith.trunci",
+    format,
+    interfaces = [NOpdsInterface<1>, OneResultInterface],
+    verifier = "succ"
+)]
+pub struct TruncIOp;
+
+impl TruncIOp {
+    /// Narrows `value` to the integer type `result_ty`.
+    pub fn new(ctx: &mut Context, value: Value, result_ty: TypeHandle) -> Self {
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![result_ty],
+            vec![value],
+            vec![],
+            0,
+        );
+        set_attr(op, ctx, &attr_names::OVERFLOW_FLAGS, OverflowFlagsAttr(OverflowFlags::None));
+        Self { op }
+    }
+
+    /// The narrowed value.
+    pub fn result(&self, ctx: &Context) -> Value {
+        self.op.deref(ctx).get_result(0)
+    }
+}
+conversion_op!(
+    /// `arith.uitofp`: unsigned integer to float.
+    UIToFPOp, "arith.uitofp"
+);
+conversion_op!(
+    /// `arith.fptoui`: float to unsigned integer, rounding toward zero.
+    FPToUIOp, "arith.fptoui"
+);
+conversion_op!(
     /// `arith.index_cast`: between `index` and a fixed-width integer.
     IndexCastOp, "arith.index_cast"
 );

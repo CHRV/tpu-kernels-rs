@@ -4,7 +4,7 @@ use std::ptr;
 use std::rc::Rc;
 
 use tpu_pjrt_sys as sys;
-use tpu_types::{Bf16, DType};
+use tpu_types::{Bf16, DType, F16};
 
 use crate::client::ClientInner;
 use crate::error::{Error, Result};
@@ -36,8 +36,12 @@ native_type!(f32, F32);
 native_type!(i8, S8);
 native_type!(i16, S16);
 native_type!(i32, S32);
+native_type!(i64, S64);
 native_type!(u8, U8);
+native_type!(u16, U16);
 native_type!(u32, U32);
+native_type!(u64, U64);
+native_type!(F16, F16);
 native_type!(Bf16, BF16);
 
 /// The `PJRT_Buffer_Type` of an element type.
@@ -48,8 +52,11 @@ pub(crate) fn pjrt_type(dtype: DType) -> sys::PJRT_Buffer_Type {
         DType::S8 => T::PJRT_Buffer_Type_S8,
         DType::S16 => T::PJRT_Buffer_Type_S16,
         DType::S32 => T::PJRT_Buffer_Type_S32,
+        DType::S64 => T::PJRT_Buffer_Type_S64,
         DType::U8 => T::PJRT_Buffer_Type_U8,
+        DType::U16 => T::PJRT_Buffer_Type_U16,
         DType::U32 => T::PJRT_Buffer_Type_U32,
+        DType::U64 => T::PJRT_Buffer_Type_U64,
         DType::F16 => T::PJRT_Buffer_Type_F16,
         DType::BF16 => T::PJRT_Buffer_Type_BF16,
         DType::F32 => T::PJRT_Buffer_Type_F32,

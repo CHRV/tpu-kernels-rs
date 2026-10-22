@@ -76,3 +76,28 @@ impl StoreOp {
         Self { op }
     }
 }
+
+/// `memref.dim`: the size of dimension `index` of a memref, as an `index`.
+#[pliron_op(name = "memref.dim", format, interfaces = [OneResultInterface], verifier = "succ")]
+pub struct DimOp;
+
+impl DimOp {
+    /// Reads the size of the dimension `index` (an `index` value) of
+    /// `memref`.
+    pub fn new(ctx: &mut Context, memref: Value, index: Value, result_ty: TypeHandle) -> Self {
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![result_ty],
+            vec![memref, index],
+            vec![],
+            0,
+        );
+        Self { op }
+    }
+
+    /// The size.
+    pub fn result(&self, ctx: &Context) -> Value {
+        self.op.deref(ctx).get_result(0)
+    }
+}

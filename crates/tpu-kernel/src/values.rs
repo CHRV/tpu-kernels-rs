@@ -64,6 +64,17 @@ pub enum Ix {
         /// Number of positions.
         len: i64,
     },
+    /// `len` positions from `start`, where `len` is only known at run time
+    /// (Kiln's `Slice(offset, Scalar)`). Only DMA views of HBM arrays accept
+    /// it; the matching VMEM buffer is cut to the same size. Along the last
+    /// two dimensions, `start` and `len` must be provable multiples of the
+    /// tile size ([`crate::KernelBuilder::multiple_of`]).
+    Dynamic {
+        /// First position.
+        start: ScalarArg,
+        /// Number of positions.
+        len: Scalar,
+    },
 }
 
 impl Ix {
@@ -75,6 +86,11 @@ impl Ix {
     /// `len` positions from `start` (`pl.ds(start, len)`).
     pub fn ds(start: impl Into<ScalarArg>, len: i64) -> Self {
         Ix::Range { start: start.into(), len }
+    }
+
+    /// `len` positions from `start`, `len` being a run-time value.
+    pub fn ds_dynamic(start: impl Into<ScalarArg>, len: Scalar) -> Self {
+        Ix::Dynamic { start: start.into(), len }
     }
 }
 
@@ -198,6 +214,36 @@ pub struct Semaphore {
     pub(crate) value: Value,
 }
 
+/// A multi-dimensional array of scratch DMA semaphores; see
+/// [`crate::KernelBuilder::dma_semaphore_grid_at`].
+#[derive(Clone, Debug)]
+pub struct DmaSemaphoreGrid {
+    pub(crate) value: Value,
+    pub(crate) dims: Vec<i64>,
+}
+
+impl DmaSemaphoreGrid {
+    /// Size of each dimension.
+    pub fn dims(&self) -> &[i64] {
+        &self.dims
+    }
+}
+
+/// A multi-dimensional array of scratch [`Semaphore`]s; see
+/// [`crate::KernelBuilder::semaphore_grid_at`].
+#[derive(Clone, Debug)]
+pub struct SemaphoreGrid {
+    pub(crate) value: Value,
+    pub(crate) dims: Vec<i64>,
+}
+
+impl SemaphoreGrid {
+    /// Size of each dimension.
+    pub fn dims(&self) -> &[i64] {
+        &self.dims
+    }
+}
+
 /// An array of scratch [`Semaphore`]s; see [`crate::KernelBuilder::semaphore_at`].
 #[derive(Clone, Copy, Debug)]
 pub struct Semaphores {
@@ -270,7 +316,27 @@ pub struct Dma {
     pub(crate) semaphore: DmaSemaphore,
     // The HBM memref or slice of it, as passed to `tpu.enqueue_dma`.
     pub(crate) hbm: Value,
+    // The VMEM memref as passed to `tpu.enqueue_dma`: the buffer itself, or
+    // a view of it cut to the size of a dynamic HBM view.
+    pub(crate) vmem: Value,
     pub(crate) direction: Direction,
+}
+
+/// An HBM-to-HBM DMA in flight. It owns the semaphore until
+/// [`crate::KernelBuilder::wait_hbm`] returns it.
+#[must_use = "a DMA must be waited for with KernelBuilder::wait_hbm"]
+#[derive(Debug)]
+pub struct HbmDma {
+    pub(crate) semaphore: DmaSemaphore,
+    pub(crate) src: Value,
+    pub(crate) dst: Value,
+}
+
+/// Options of a DMA (Kiln's `AsyncCopyOptions`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DmaOptions {
+    /// Queue the DMA is issued on: 0 (default) or 1.
+    pub priority: i32,
 }
 
 /// A vector value (Kiln's `Tile`, a `jax.Array` inside a Pallas kernel).
@@ -310,6 +376,13 @@ pub struct FloatScalar {
     pub(crate) value: Value,
 }
 
+/// A `u32` scalar: the same 32 bits as an `i32`, read as unsigned by division,
+/// remainder, shifts, comparisons, minimum and maximum.
+#[derive(Clone, Copy, Debug)]
+pub struct UScalar {
+    pub(crate) value: Value,
+}
+
 /// A boolean (`i1`) scalar, the condition of [`crate::KernelBuilder::when`].
 #[derive(Clone, Copy, Debug)]
 pub struct Pred {
@@ -338,7 +411,7 @@ impl From<i32> for ScalarArg {
 }
 
 /// Values carried across iterations of [`crate::KernelBuilder::fori_loop`]:
-/// a [`Tile`], a [`Scalar`], `()`, or a tuple of up to three of them.
+/// a [`Tile`], a [`Scalar`], a [`FloatScalar`], a [`UScalar`], `()`, or a tuple of up to three of them.
 pub trait Carry: Sized + private_carry::Sealed {
     #[doc(hidden)]
     fn values(&self) -> Vec<Value>;
@@ -350,6 +423,8 @@ mod private_carry {
     pub trait Sealed {}
     impl Sealed for super::Tile {}
     impl Sealed for super::Scalar {}
+    impl Sealed for super::FloatScalar {}
+    impl Sealed for super::UScalar {}
     impl Sealed for () {}
     impl<A: Sealed, B: Sealed> Sealed for (A, B) {}
     impl<A: Sealed, B: Sealed, C: Sealed> Sealed for (A, B, C) {}
@@ -372,6 +447,26 @@ impl Carry for Scalar {
 
     fn rebuild(&self, values: &mut dyn Iterator<Item = Value>) -> Self {
         Scalar { value: values.next().unwrap_or(self.value) }
+    }
+}
+
+impl Carry for FloatScalar {
+    fn values(&self) -> Vec<Value> {
+        vec![self.value]
+    }
+
+    fn rebuild(&self, values: &mut dyn Iterator<Item = Value>) -> Self {
+        FloatScalar { value: values.next().unwrap_or(self.value) }
+    }
+}
+
+impl Carry for UScalar {
+    fn values(&self) -> Vec<Value> {
+        vec![self.value]
+    }
+
+    fn rebuild(&self, values: &mut dyn Iterator<Item = Value>) -> Self {
+        UScalar { value: values.next().unwrap_or(self.value) }
     }
 }
 
