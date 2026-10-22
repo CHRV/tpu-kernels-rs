@@ -165,7 +165,7 @@ each layer is a dozen PJRT calls.
   - math: `exp2`, `log2`, `reciprocal(approx)`;
   - control flow: `when_else`, `cond` (branches return a `Carry`, typed by
     `like`), `fori_loop_step`, `run_scoped` (scratch that lives in a scope);
-  - memory: `store_masked`, SMEM (`OperandSpec::smem` without a grid,
+  - memory: `store_masked`, SMEM (`OperandSpec::smem`,
     `ScratchSpec::Smem`, `smem_load` / `smem_store` / `_f32`), scalar
     prefetch (`KernelDef::scalar_prefetch`, read by the body through
     `args.prefetch(i)` and by index maps through `IndexBuilder::prefetch`),
@@ -224,7 +224,7 @@ each layer is a dozen PJRT calls.
   done: Kiln's `Canonicalize` pass, which folds
   `memref_slice`/`memref_squeeze` chains into SMEM loads: our `smem_load` /
   `smem_store` already index the array directly, so there is nothing to fold.
-- Known limits: SMEM operands need a grid-less kernel; `tpu-runtime` compiles
+- Known limits: `tpu-runtime` compiles
   for one device, so a remote peer other than the device itself can be
   lowered and verified (`--emit-mosaic`) but not run; unsigned `max`/`min`
   go through the sign bit. libtpu 0.0.50 cannot legalize `maxui`/`minui`, and

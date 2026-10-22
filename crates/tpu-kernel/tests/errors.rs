@@ -172,12 +172,12 @@ fn loop_step_must_be_positive() {
 }
 
 #[test]
-fn smem_operands_need_a_gridless_kernel() {
-    let result = Kernel::builder("bad_smem")
+fn smem_operands_are_allowed_with_a_grid() {
+    let result = Kernel::builder("smem_with_grid")
         .grid(Grid::new([2]))
         .output(OperandSpec::smem(spec::s32([4])))
         .build(|_, _| Ok(()));
-    assert!(matches!(result, Err(KernelError::Operand(_))));
+    assert!(result.is_ok());
 }
 
 #[test]

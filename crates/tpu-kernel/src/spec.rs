@@ -112,7 +112,7 @@ pub enum Placement {
     /// [`crate::HbmRef`].
     Hbm,
     /// The whole array is in SMEM, the scalar memory; the body sees an
-    /// [`crate::SmemRef`]. Only kernels without a grid support it.
+    /// [`crate::SmemRef`]. With a grid, the window never moves.
     Smem,
 }
 

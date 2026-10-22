@@ -596,6 +596,27 @@ def scalar_prefetch():
     return fn, (jax.ShapeDtypeStruct((4,), jnp.int32), f32(32, 128))
 
 
+def smem_grid():
+    """A whole-array SMEM operand in a kernel with a grid, next to a blocked one."""
+
+    def smem_grid_kernel(s_ref, x_ref, o_ref):
+        o_ref[...] = x_ref[...] * s_ref[pl.program_id(0)].astype(jnp.float32)
+
+    def fn(s, x):
+        return pl.pallas_call(
+            smem_grid_kernel,
+            out_shape=f32(16, 128),
+            grid=(2,),
+            in_specs=[
+                pl.BlockSpec(memory_space=pltpu.SMEM),
+                pl.BlockSpec((8, 128), lambda i: (i, 0)),
+            ],
+            out_specs=pl.BlockSpec((8, 128), lambda i: (i, 0)),
+        )(s, x)
+
+    return fn, (jax.ShapeDtypeStruct((2,), jnp.int32), f32(16, 128))
+
+
 def semaphores():
     """A regular semaphore: signal, read and wait inside a kernel."""
 
@@ -832,6 +853,7 @@ KERNELS = {
     "double_buffer": double_buffer,
     "dot_options": dot_options,
     "dot_high": dot_high,
+    "smem_grid": smem_grid,
     "remote_copy": remote_copy,
     "flash_attention": flash_attention,
     "tile_shapes": tile_shapes,

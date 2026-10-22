@@ -411,11 +411,6 @@ impl KernelDef {
                     "only operands in HBM or whole in VMEM can have dynamic dimensions".to_owned(),
                 ));
             }
-            if matches!(spec.placement, Placement::Smem) && self.grid.rank() > 0 {
-                return Err(KernelError::Operand(
-                    "SMEM operands are only supported without a grid".to_owned(),
-                ));
-            }
             if let Placement::Blocked { block, .. } = &spec.placement {
                 if self.grid.rank() == 0 {
                     return Err(KernelError::Grid("blocked operands need a grid".to_owned()));
@@ -474,10 +469,13 @@ impl KernelDef {
         for spec in self.inputs.iter().chain(&self.outputs) {
             let mut window = DictAttr::new(vec![]);
             let (block, index_map) = match &spec.placement {
-                Placement::Hbm | Placement::Smem => {
+                Placement::Hbm => {
                     windows.push(Box::new(window));
                     continue;
                 }
+                // The whole array stays in SMEM; unlike a whole VMEM window
+                // it carries no pipeline mode.
+                Placement::Smem => (spec.array.dims.clone(), None),
                 Placement::Blocked { block, index_map } => (block.clone(), Some(index_map)),
                 Placement::Whole => {
                     // A window that never moves needs one buffer, not two;
