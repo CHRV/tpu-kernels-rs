@@ -111,10 +111,11 @@ fn check_shapes(role: &str, declared: &[OperandSpec], given: &[TensorSpec]) -> R
     Ok(())
 }
 
-/// A PJRT client bound to the first TPU core.
+/// A PJRT client. Arrays and single-device kernels use the first TPU core;
+/// replicated kernels use the first `n`.
 pub struct Runtime {
     client: Client,
-    device: Device,
+    devices: Vec<Device>,
     export_options: ExportOptions,
 }
 
@@ -123,12 +124,11 @@ impl Runtime {
     pub fn new(libtpu: impl AsRef<OsStr>) -> Result<Self> {
         let plugin = Plugin::load(libtpu)?;
         let client = plugin.create_client()?;
-        let device = client
-            .addressable_devices()?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::Arguments("the plugin exposes no device".to_owned()))?;
-        Ok(Self { client, device, export_options: ExportOptions::default() })
+        let devices = client.addressable_devices()?;
+        if devices.is_empty() {
+            return Err(Error::Arguments("the plugin exposes no device".to_owned()));
+        }
+        Ok(Self { client, devices, export_options: ExportOptions::default() })
     }
 
     /// Like [`Runtime::new`], with the path taken from `TPU_LIBRARY_PATH`.
@@ -148,13 +148,22 @@ impl Runtime {
         self.client.plugin()
     }
 
-    /// Copies `array` to the TPU. The result stays in device memory until it
-    /// is dropped or read with [`DeviceArray::to_host`].
+    /// Number of TPU cores the client can use.
+    pub fn num_devices(&self) -> usize {
+        self.devices.len()
+    }
+
+    /// Copies `array` to the first TPU core. The result stays in device
+    /// memory until it is dropped or read with [`DeviceArray::to_host`].
     pub fn upload(&self, array: &HostArray) -> Result<DeviceArray> {
-        let spec = array.spec();
-        let buffer =
-            self.client.buffer_from_bytes(spec.dtype, array.bytes(), &spec.dims, &self.device)?;
-        Ok(DeviceArray { buffer, spec: spec.clone() })
+        self.upload_to(0, array)
+    }
+
+    /// Copies `array` to core number `device`.
+    pub fn upload_to(&self, device: usize, array: &HostArray) -> Result<DeviceArray> {
+        let device =
+            self.devices.get(device).ok_or_else(|| no_such_device(device, &self.devices))?;
+        upload(&self.client, device, array)
     }
 
     /// Lowers and compiles `kernel`. A kernel with dynamic dimensions needs
@@ -174,12 +183,42 @@ impl Runtime {
         inputs: &[TensorSpec],
         outputs: &[TensorSpec],
     ) -> Result<CompiledKernel> {
+        self.compile_on(kernel, 1, inputs, outputs)
+    }
+
+    /// Lowers and compiles `kernel` to run on the first `devices` cores at
+    /// once, the same program on each (SPMD). A kernel with remote DMAs
+    /// addresses its peers by index among these cores. Run it with
+    /// [`CompiledKernel::run_replicated`].
+    pub fn compile_replicated(&self, kernel: &Kernel, devices: usize) -> Result<CompiledKernel> {
+        let inputs: Vec<TensorSpec> = kernel.inputs().iter().map(|s| s.array.clone()).collect();
+        let outputs: Vec<TensorSpec> = kernel.outputs().iter().map(|s| s.array.clone()).collect();
+        self.compile_on(kernel, devices, &inputs, &outputs)
+    }
+
+    fn compile_on(
+        &self,
+        kernel: &Kernel,
+        devices: usize,
+        inputs: &[TensorSpec],
+        outputs: &[TensorSpec],
+    ) -> Result<CompiledKernel> {
+        if devices == 0 || devices > self.devices.len() {
+            return Err(Error::Arguments(format!(
+                "a program on {devices} devices needs that many cores; the client has {}",
+                self.devices.len()
+            )));
+        }
         let lowered = lower_for(kernel, self.export_options, inputs, outputs)?;
-        let executable =
-            self.client.compile_mlir(&lowered.stablehlo, &CompileOptions::single_device())?;
+        let options = if devices == 1 {
+            CompileOptions::single_device()
+        } else {
+            CompileOptions::replicated(devices as i64)
+        };
+        let executable = self.client.compile_mlir(&lowered.stablehlo, &options)?;
         Ok(CompiledKernel {
             client: self.client.clone(),
-            device: self.device.clone(),
+            devices: self.devices[..devices].to_vec(),
             executable,
             inputs: inputs.to_vec(),
             outputs: outputs.to_vec(),
@@ -188,10 +227,10 @@ impl Runtime {
     }
 }
 
-/// A kernel compiled for one TPU core.
+/// A kernel compiled for one TPU core, or for several (replicated).
 pub struct CompiledKernel {
     client: Client,
-    device: Device,
+    devices: Vec<Device>,
     executable: LoadedExecutable,
     inputs: Vec<TensorSpec>,
     outputs: Vec<TensorSpec>,
@@ -204,30 +243,74 @@ impl CompiledKernel {
         &self.lowered
     }
 
+    /// Number of cores the kernel runs on.
+    pub fn num_devices(&self) -> usize {
+        self.devices.len()
+    }
+
     /// Runs the kernel and returns its outputs. Each input must match the
     /// element type and dimensions the kernel declares.
     pub fn run(&self, inputs: &[HostArray]) -> Result<Vec<HostArray>> {
+        let mut outputs = self.run_replicated(&[inputs.to_vec()])?;
+        Ok(outputs.remove(0))
+    }
+
+    /// Runs a replicated kernel: `inputs[r]` are the arguments of core `r`,
+    /// and the result holds the outputs of every core. There must be one list
+    /// per core the kernel was compiled for.
+    pub fn run_replicated(&self, inputs: &[Vec<HostArray>]) -> Result<Vec<Vec<HostArray>>> {
         let uploaded = inputs
             .iter()
-            .map(|a| {
-                let spec = a.spec();
-                let buffer = self.client.buffer_from_bytes(
-                    spec.dtype,
-                    a.bytes(),
-                    &spec.dims,
-                    &self.device,
-                )?;
-                Ok(DeviceArray { buffer, spec: spec.clone() })
+            .enumerate()
+            .map(|(r, list)| {
+                let device = self.devices.get(r).ok_or_else(|| no_such_device(r, &self.devices))?;
+                list.iter().map(|a| upload(&self.client, device, a)).collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?;
-        let arguments: Vec<&DeviceArray> = uploaded.iter().collect();
-        self.run_device(&arguments)?.iter().map(DeviceArray::to_host).collect()
+        let arguments: Vec<Vec<&DeviceArray>> =
+            uploaded.iter().map(|l| l.iter().collect()).collect();
+        self.run_devices(&arguments)?
+            .iter()
+            .map(|list| list.iter().map(DeviceArray::to_host).collect())
+            .collect()
     }
 
     /// Runs the kernel on arrays that already live on the TPU, and leaves
     /// the outputs there. Each input must match the element type and
     /// dimensions the kernel declares.
     pub fn run_device(&self, inputs: &[&DeviceArray]) -> Result<Vec<DeviceArray>> {
+        let mut outputs = self.run_devices(&[inputs.to_vec()])?;
+        Ok(outputs.remove(0))
+    }
+
+    /// [`Self::run_replicated`] on arrays that already live on the TPU:
+    /// `inputs[r]` must have been uploaded to core `r`.
+    pub fn run_devices(&self, inputs: &[Vec<&DeviceArray>]) -> Result<Vec<Vec<DeviceArray>>> {
+        if inputs.len() != self.devices.len() {
+            return Err(Error::Arguments(format!(
+                "the kernel runs on {} devices but {} argument lists were given",
+                self.devices.len(),
+                inputs.len()
+            )));
+        }
+        for list in inputs {
+            self.check_inputs(list)?;
+        }
+        let arguments: Vec<Vec<&tpu_pjrt::Buffer>> =
+            inputs.iter().map(|l| l.iter().map(|a| &a.buffer).collect()).collect();
+        let outputs = self.executable.execute_replicated(&arguments)?;
+        Ok(outputs
+            .into_iter()
+            .map(|list| {
+                list.into_iter()
+                    .zip(&self.outputs)
+                    .map(|(buffer, spec)| DeviceArray { buffer, spec: spec.clone() })
+                    .collect()
+            })
+            .collect())
+    }
+
+    fn check_inputs(&self, inputs: &[&DeviceArray]) -> Result<()> {
         if inputs.len() != self.inputs.len() {
             return Err(Error::Arguments(format!(
                 "expected {} inputs, got {}",
@@ -246,14 +329,18 @@ impl CompiledKernel {
                 )));
             }
         }
-        let arguments: Vec<&tpu_pjrt::Buffer> = inputs.iter().map(|a| &a.buffer).collect();
-        let outputs = self.executable.execute(&arguments)?;
-        Ok(outputs
-            .into_iter()
-            .zip(&self.outputs)
-            .map(|(buffer, spec)| DeviceArray { buffer, spec: spec.clone() })
-            .collect())
+        Ok(())
     }
+}
+
+fn upload(client: &Client, device: &Device, array: &HostArray) -> Result<DeviceArray> {
+    let spec = array.spec();
+    let buffer = client.buffer_from_bytes(spec.dtype, array.bytes(), &spec.dims, device)?;
+    Ok(DeviceArray { buffer, spec: spec.clone() })
+}
+
+fn no_such_device(index: usize, devices: &[Device]) -> Error {
+    Error::Arguments(format!("core {index} does not exist: the client has {}", devices.len()))
 }
 
 /// An array in TPU memory: the weights of a model, or the activations

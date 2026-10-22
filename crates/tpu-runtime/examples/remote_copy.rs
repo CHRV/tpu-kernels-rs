@@ -3,8 +3,8 @@
 //!
 //! The peer is device 0 by default, this device itself, which a single chip
 //! can run: the barrier and the DMA then loop back. `--peer=N` names another
-//! logical device; that needs a multi-device program, which the runtime does
-//! not run yet, so use it with `--emit-mosaic`.
+//! logical device; running that needs several cores (see `ring_copy`), so use
+//! it with `--emit-mosaic` on a single chip.
 
 mod common;
 

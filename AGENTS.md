@@ -22,7 +22,7 @@ tpu-kernel ──► mosaic-ir ──► mosaic-export ──► tpu-hlo ──�
 | `mosaic-ir` | pliron ops/types/attrs mirroring MLIR (`func`, `arith`, `math`, `scf`, `vector`, `tpu`) | tpu-types |
 | `mosaic-export` | pliron module → `stable_mosaic.`-prefixed generic MLIR | mosaic-ir |
 | `tpu-kernel` | Kiln-shaped authoring API (`Kernel`, `Ref`, `Tile`) | mosaic-ir, tpu-types |
-| `tpu-runtime` | `lower` (no TPU), `Runtime::compile` / `run`, and `DeviceArray` / `run_device` for arrays that stay in TPU memory | all of the above |
+| `tpu-runtime` | `lower` (no TPU), `Runtime::compile` / `run`, `compile_replicated` / `run_replicated` for several cores, and `DeviceArray` / `run_device` for arrays that stay in TPU memory | all of the above |
 | `qwen35` | Qwen3.5-2B text model: checkpoint, tokenizer, kernels, decoding loop | tpu-kernel, tpu-runtime, tpu-types |
 
 Two independent stacks meet only in `tpu-runtime`: the **IR stack**
@@ -224,9 +224,14 @@ each layer is a dozen PJRT calls.
   done: Kiln's `Canonicalize` pass, which folds
   `memref_slice`/`memref_squeeze` chains into SMEM loads: our `smem_load` /
   `smem_store` already index the array directly, so there is nothing to fold.
-- Known limits: `tpu-runtime` compiles
-  for one device, so a remote peer other than the device itself can be
-  lowered and verified (`--emit-mosaic`) but not run; unsigned `max`/`min`
+- Multi-device: `Runtime::compile_replicated(kernel, n)` compiles the same
+  program for the first `n` cores (`num_replicas = n`), `run_replicated` /
+  `run_devices` take one argument list per core, `upload_to(core, ..)` places
+  arrays; a kernel learns its peers through an SMEM input (`examples/ring_copy`).
+  Only run on a single-chip v5e (Colab offers nothing larger), where the ring
+  has one core: the `n > 1` path is written against the PJRT API but never
+  executed on hardware.
+- Known limits: unsigned `max`/`min`
   go through the sign bit. libtpu 0.0.50 cannot legalize `maxui`/`minui`, and
   0.0.51 compiles them but computes a signed max/min (`reference/README.md`).
 

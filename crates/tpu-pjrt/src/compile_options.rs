@@ -34,6 +34,13 @@ impl CompileOptions {
         Self { num_replicas: 1, num_partitions: 1, device_ordinal: -1 }
     }
 
+    /// Options for the same program running on `devices` devices, one
+    /// replica per device (SPMD). A kernel that talks to other devices
+    /// addresses them by replica index.
+    pub fn replicated(devices: i64) -> Self {
+        Self { num_replicas: devices, num_partitions: 1, device_ordinal: -1 }
+    }
+
     /// Serializes the options as a `CompileOptionsProto`.
     pub fn encode(&self) -> Vec<u8> {
         let mut build = Vec::new();
@@ -91,6 +98,18 @@ mod tests {
         ]
         .concat();
         assert_eq!(CompileOptions::single_device().encode(), expected);
+    }
+
+    #[test]
+    fn replicated_encoding_sets_the_replica_count() {
+        let single = CompileOptions::single_device().encode();
+        let four = CompileOptions::replicated(4).encode();
+        assert_eq!(single.len(), four.len());
+        // Fields: device ordinal (10 bytes), then replicas (tag 0x20), then
+        // partitions (tag 0x28).
+        let replicas = four.iter().position(|&b| b == 0x20).map(|i| four[i + 1]);
+        assert_eq!(replicas, Some(4));
+        assert_eq!(single[..single.len() - 4], four[..four.len() - 4].to_vec()[..single.len() - 4]);
     }
 
     #[test]

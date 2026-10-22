@@ -50,13 +50,28 @@ impl LoadedExecutable {
 
     /// Runs the program on its single device and waits for completion.
     pub fn execute(&self, arguments: &[&Buffer]) -> Result<Vec<Buffer>> {
+        let mut outputs = self.execute_replicated(&[arguments.to_vec()])?;
+        Ok(outputs.remove(0))
+    }
+
+    /// Runs the program on `arguments.len()` devices, one replica each:
+    /// `arguments[r]` are the buffers of replica `r`, which must live on that
+    /// replica's device. Returns the outputs of every replica, after all of
+    /// them completed.
+    pub fn execute_replicated(&self, arguments: &[Vec<&Buffer>]) -> Result<Vec<Vec<Buffer>>> {
         let plugin = &self.client.plugin.inner;
         let num_outputs = self.num_outputs()?;
-        let argument_ptrs: Vec<*mut sys::PJRT_Buffer> = arguments.iter().map(|b| b.raw).collect();
-        let argument_lists: [*const *mut sys::PJRT_Buffer; 1] = [argument_ptrs.as_ptr()];
-        let mut outputs: Vec<*mut sys::PJRT_Buffer> = vec![ptr::null_mut(); num_outputs];
-        let output_lists: [*mut *mut sys::PJRT_Buffer; 1] = [outputs.as_mut_ptr()];
-        let mut complete_events: [*mut sys::PJRT_Event; 1] = [ptr::null_mut()];
+        let devices = arguments.len();
+        let num_args = arguments.first().map_or(0, Vec::len);
+        let argument_ptrs: Vec<Vec<*mut sys::PJRT_Buffer>> =
+            arguments.iter().map(|list| list.iter().map(|b| b.raw).collect()).collect();
+        let argument_lists: Vec<*const *mut sys::PJRT_Buffer> =
+            argument_ptrs.iter().map(|list| list.as_ptr()).collect();
+        let mut outputs: Vec<Vec<*mut sys::PJRT_Buffer>> =
+            vec![vec![ptr::null_mut(); num_outputs]; devices];
+        let output_lists: Vec<*mut *mut sys::PJRT_Buffer> =
+            outputs.iter_mut().map(|list| list.as_mut_ptr()).collect();
+        let mut complete_events: Vec<*mut sys::PJRT_Event> = vec![ptr::null_mut(); devices];
         let mut options = sys::PJRT_ExecuteOptions {
             struct_size: sys::PJRT_ExecuteOptions_STRUCT_SIZE as usize,
             ..Default::default()
@@ -66,8 +81,8 @@ impl LoadedExecutable {
             executable: self.raw,
             options: &mut options,
             argument_lists: argument_lists.as_ptr(),
-            num_devices: 1,
-            num_args: arguments.len(),
+            num_devices: devices,
+            num_args,
             output_lists: output_lists.as_ptr(),
             device_complete_events: complete_events.as_mut_ptr(),
             ..Default::default()
@@ -75,9 +90,17 @@ impl LoadedExecutable {
         pjrt_call!(plugin, PJRT_LoadedExecutable_Execute, &mut args)?;
         // Take ownership of the outputs first so they are freed even if the
         // execution reports an error.
-        let outputs: Vec<Buffer> =
-            outputs.into_iter().map(|raw| Buffer::new(self.client.clone(), raw)).collect();
-        plugin.await_event(complete_events[0])?;
+        let outputs: Vec<Vec<Buffer>> = outputs
+            .into_iter()
+            .map(|list| list.into_iter().map(|raw| Buffer::new(self.client.clone(), raw)).collect())
+            .collect();
+        let mut result = Ok(());
+        for event in complete_events {
+            // Wait for every replica, even after a failure.
+            let waited = plugin.await_event(event);
+            result = result.and(waited);
+        }
+        result?;
         Ok(outputs)
     }
 }
