@@ -13,6 +13,7 @@ publish = false
 # Internal crates. Keep this list in sync with `crates/` and AGENTS.md.
 mosaic-export = { path = "crates/mosaic-export" }
 mosaic-ir = { path = "crates/mosaic-ir" }
+qwen35 = { path = "crates/qwen35" }
 tpu-hlo = { path = "crates/tpu-hlo" }
 tpu-kernel = { path = "crates/tpu-kernel" }
 tpu-pjrt = { path = "crates/tpu-pjrt" }
@@ -23,8 +24,13 @@ tpu-types = { path = "crates/tpu-types" }
 # External crates.
 base64 = "0.22"
 libloading = "0.8"
+memmap2 = "0.9"
 pliron = "=0.20.0"
+safetensors = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 
 [workspace.lints.rust]
 missing_docs = "warn"

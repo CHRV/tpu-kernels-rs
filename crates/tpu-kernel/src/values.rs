@@ -191,6 +191,49 @@ pub struct DmaSemaphore {
     pub(crate) value: Value,
 }
 
+/// A scratch semaphore for signalling (`pl.semaphore_signal`, `_wait`,
+/// `_read`): a counter, unlike [`DmaSemaphore`] which counts bytes of a DMA.
+#[derive(Clone, Copy, Debug)]
+pub struct Semaphore {
+    pub(crate) value: Value,
+}
+
+/// An array of scratch [`Semaphore`]s; see [`crate::KernelBuilder::semaphore_at`].
+#[derive(Clone, Copy, Debug)]
+pub struct Semaphores {
+    pub(crate) value: Value,
+    pub(crate) len: i64,
+}
+
+impl Semaphores {
+    /// Number of semaphores.
+    pub fn len(&self) -> i64 {
+        self.len
+    }
+
+    /// Whether the array is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// An array in SMEM, the scalar memory: scalar-prefetch operands, SMEM
+/// outputs and SMEM scratch. Read and written one element at a time with
+/// [`crate::KernelBuilder::smem_load`] and friends.
+#[derive(Clone, Copy, Debug)]
+pub struct SmemRef {
+    pub(crate) value: Value,
+    pub(crate) dtype: DType,
+    pub(crate) memref_ty: TypeHandle,
+}
+
+impl SmemRef {
+    /// Element type.
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+}
+
 /// An array of scratch DMA semaphores, owned by the body; see
 /// [`crate::KernelBuilder::stream_in`].
 #[derive(Debug)]
@@ -258,6 +301,12 @@ pub struct Mask {
 /// An `i32` scalar, such as a grid index.
 #[derive(Clone, Copy, Debug)]
 pub struct Scalar {
+    pub(crate) value: Value,
+}
+
+/// An `f32` scalar, such as an element read from SMEM.
+#[derive(Clone, Copy, Debug)]
+pub struct FloatScalar {
     pub(crate) value: Value,
 }
 

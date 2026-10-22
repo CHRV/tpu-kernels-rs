@@ -30,6 +30,12 @@ pub struct MosaicCall {
     /// Whether libtpu must run Mosaic layout inference on the kernel. Kernels
     /// written with high-level `vector` ops (all of ours) need it.
     pub needs_layout_passes: bool,
+    /// Whether the kernel talks to other devices (remote DMAs or semaphore
+    /// signals).
+    pub has_communication: bool,
+    /// Id of the barrier semaphore shared by the devices of a kernel that
+    /// uses one (Pallas' `collective_id`).
+    pub collective_id: Option<u32>,
 }
 
 impl MosaicCall {
@@ -46,17 +52,27 @@ impl MosaicCall {
             operands,
             results,
             needs_layout_passes: true,
+            has_communication: false,
+            collective_id: None,
         }
     }
 
     /// JSON `backend_config` understood by libtpu's `tpu_custom_call`.
     pub fn backend_config(&self) -> String {
+        let mut communication = String::new();
+        if self.has_communication {
+            communication.push_str(r#""has_communication": true, "#);
+        }
+        if let Some(id) = self.collective_id {
+            let _ = write!(communication, r#""collective_id": {id}, "#);
+        }
         format!(
             concat!(
-                r#"{{"custom_call_config": {{"body": "{}", "#,
+                r#"{{"custom_call_config": {{"body": "{}", {}"#,
                 r#""serialization_format": 1, "needs_layout_passes": {}}}}}"#
             ),
             BASE64.encode(&self.body),
+            communication,
             self.needs_layout_passes,
         )
     }
@@ -158,6 +174,20 @@ mod tests {
         assert_eq!(
             call.backend_config(),
             r#"{"custom_call_config": {"body": "aGk=", "serialization_format": 1, "needs_layout_passes": true}}"#
+        );
+    }
+
+    #[test]
+    fn backend_config_declares_communication() {
+        let mut call = MosaicCall::new("k", b"hi".to_vec(), vec![], vec![]);
+        call.has_communication = true;
+        call.collective_id = Some(3);
+        assert_eq!(
+            call.backend_config(),
+            concat!(
+                r#"{"custom_call_config": {"body": "aGk=", "has_communication": true, "#,
+                r#""collective_id": 3, "serialization_format": 1, "needs_layout_passes": true}}"#
+            )
         );
     }
 

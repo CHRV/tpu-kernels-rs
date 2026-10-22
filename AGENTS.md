@@ -22,7 +22,8 @@ tpu-kernel ──► mosaic-ir ──► mosaic-export ──► tpu-hlo ──�
 | `mosaic-ir` | pliron ops/types/attrs mirroring MLIR (`func`, `arith`, `math`, `scf`, `vector`, `tpu`) | tpu-types |
 | `mosaic-export` | pliron module → `stable_mosaic.`-prefixed generic MLIR | mosaic-ir |
 | `tpu-kernel` | Kiln-shaped authoring API (`Kernel`, `Ref`, `Tile`) | mosaic-ir, tpu-types |
-| `tpu-runtime` | `lower` (no TPU) and `Runtime::compile` / `run` | all of the above |
+| `tpu-runtime` | `lower` (no TPU), `Runtime::compile` / `run`, and `DeviceArray` / `run_device` for arrays that stay in TPU memory | all of the above |
+| `qwen35` | Qwen3.5-2B text model: checkpoint, tokenizer, kernels, decoding loop | tpu-kernel, tpu-runtime, tpu-types |
 
 Two independent stacks meet only in `tpu-runtime`: the **IR stack**
 (`mosaic-ir`, `mosaic-export`, `tpu-kernel`) and the **execution stack**
@@ -50,7 +51,7 @@ pliron, so it builds in seconds.
     `scripts/regen-pjrt-bindings.sh`; never edit `bindings.rs` by hand.
 - Golden files: `reference/mosaic/*.body.generic.mlir` are real JAX outputs.
   An exporter test must match them byte for byte
-  (`mosaic-export/tests/golden.rs`). Generate them with
+  (`mosaic-export/tests/golden.rs`, `golden_phase6.rs`). Generate them with
   `tools/mosaic/pallas_refs.py` (add the Pallas kernel to its `KERNELS`);
   never edit them by hand.
 - A new op is done when (1) a golden test reproduces the Pallas reference
@@ -78,6 +79,32 @@ TPU access goes through the Colab CLI: create a session with
 `colab new --tpu v5e1 -s tpu`, and **stop it when done** (`colab stop -s tpu`),
 because it consumes compute units. The TPU accepts one process at a time: do
 not import `jax` in the session's kernel before running a Rust binary.
+
+## Qwen3.5-2B (qwen35)
+
+The model runs end to end on a v5e: the 24 layers (18 Gated DeltaNet, 6 gated
+attention), greedy decoding, batch 1, text only, `bf16` weights and `f32`
+activations. Greedy tokens match Hugging Face transformers (float32, CPU)
+over 64 tokens, with logits within 0.02. About 43 ms per token: every token,
+prompt included, goes through the decoding step (no prefill kernel yet), and
+each layer is a dozen PJRT calls.
+
+- `kernels/`: `embed`, `rmsnorm`, `linear` (with residual), `swiglu`,
+  `attention_decode`, `delta_step`. Activations are `f32[16, width]` with the
+  token repeated on every row (16 is the `bf16` tile height).
+  `reference/` has no golden files for them: `examples/kernel_check.rs` checks
+  each against a host computation.
+- `Model::load(runtime, dir, max_len)`, `Model::step`, `Model::generate`.
+- Checks:
+  - `scripts/verify-examples.sh` also verifies the Mosaic of every kernel;
+  - `scripts/colab-run-example.sh tpu qwen35 kernel_check "run"` runs them;
+  - `generate DIR "prompt" --tokens N` against
+    `tools/qwen35/reference.py DIR "prompt" N` (run on the VM, which has
+    torch and transformers; the checkpoint is
+    `huggingface_hub.snapshot_download("Qwen/Qwen3.5-2B")`).
+- Not done: prefill of many tokens at once (chunked Gated DeltaNet), the
+  vision tower, multi-token prediction, sampling, `max_len` above the `f32`
+  cache budget, argmax on the device.
 
 ## Authoring API (tpu-kernel)
 
@@ -119,10 +146,31 @@ not import `jax` in the session's kernel before running a Rust binary.
   constructors) is what `CompiledKernel::run` takes and returns.
 - Whole-array operands of a grid kernel get `pipeline_mode = synchronous`
   (one buffer), like in Pallas.
-- Not yet: scalar prefetch and SMEM, masked stores, `when` with else, loops
-  with a step, reshape/transpose/rotate/gather, streaming out to HBM
-  (`stream_out`) and DMAs on semaphore arrays outside `stream_in`,
-  semaphores beyond DMAs, multiple cores and chips.
+- More body operations:
+  - tile shapes: `transpose`, `permute`, `reshape`, `slice` (static
+    window), `roll` (`pltpu.roll`), `take_along_axis` (lane gather);
+  - integers: `bit_and` / `bit_or` / `bit_xor`, `shift_left` /
+    `shift_right`, `rem`, `floor_mod`, `mask_not`, `mask_to_tile`, `bitcast`;
+    `u32` tiles work with `add`..`min`, comparisons and shifts;
+  - math: `exp2`, `log2`, `reciprocal(approx)`;
+  - control flow: `when_else`, `cond` (branches return a `Carry`, typed by
+    `like`), `fori_loop_step`, `run_scoped` (scratch that lives in a scope);
+  - memory: `store_masked`, SMEM (`OperandSpec::smem` without a grid,
+    `ScratchSpec::Smem`, `smem_load` / `smem_store` / `_f32`), scalar
+    prefetch (`KernelDef::scalar_prefetch`, read by the body through
+    `args.prefetch(i)` and by index maps through `IndexBuilder::prefetch`),
+    `extract_scalar` / `extract_int`, `to_float`, `broadcast_float`;
+  - semaphores: `ScratchSpec::Semaphore(s)` (`signal`, `wait_signal`,
+    `read_semaphore`, `semaphore_at`), `stream_out` (double-buffered writes
+    to HBM);
+  - devices: `KernelDef::collective_id`, `barrier_semaphore`,
+    `signal_remote`, `copy_remote` / `wait_remote`. Kiln's `DeviceId` is a
+    logical device id (`impl Into<ScalarArg>`).
+- Known limits: SMEM operands need a grid-less kernel; `tpu-runtime` compiles
+  for one device, so a remote peer other than the device itself can be
+  lowered and verified (`--emit-mosaic`) but not run; unsigned `max`/`min`
+  go through the sign bit. libtpu 0.0.50 cannot legalize `maxui`/`minui`, and
+  0.0.51 compiles them but computes a signed max/min (`reference/README.md`).
 
 ## Code style
 

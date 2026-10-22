@@ -18,7 +18,7 @@ macro_rules! scalar_methods {
                 $crate::Scalar { value: self.push(op).result(self.ctx) }
             }
 
-            fn scalar(&mut self, arg: impl Into<$crate::ScalarArg>) -> $crate::Scalar {
+            pub(crate) fn scalar(&mut self, arg: impl Into<$crate::ScalarArg>) -> $crate::Scalar {
                 match arg.into() {
                     $crate::ScalarArg::Value(scalar) => scalar,
                     $crate::ScalarArg::Const(value) => self.constant(value),
@@ -39,6 +39,52 @@ macro_rules! scalar_methods {
                 let op = make(self.ctx, lhs.value, rhs.value);
                 let op = self.push(op);
                 op.get_operation().deref(self.ctx).get_result(0)
+            }
+
+            /// Element `indices` of the `s32` SMEM array `src` (`s_ref[i]`).
+            pub fn smem_load(
+                &mut self,
+                src: &$crate::SmemRef,
+                indices: &[$crate::ScalarArg],
+            ) -> Result<$crate::Scalar, $crate::KernelError> {
+                if src.dtype != tpu_types::DType::S32 {
+                    return Err($crate::KernelError::UnsupportedDType {
+                        op: "smem_load",
+                        dtype: src.dtype,
+                    });
+                }
+                let rank = src
+                    .memref_ty
+                    .deref(self.ctx)
+                    .downcast_ref::<mosaic_ir::types::MemRefType>()
+                    .map_or(0, |memref| memref.shape().len());
+                if indices.len() != rank {
+                    return Err($crate::KernelError::Index(format!(
+                        "{} indices for a rank {rank} SMEM array",
+                        indices.len()
+                    )));
+                }
+                let index_ty: mosaic_ir::pliron::r#type::TypeHandle =
+                    mosaic_ir::types::IndexType::get(self.ctx).into();
+                let mut positions = Vec::with_capacity(rank);
+                for &index in indices {
+                    let index = self.scalar(index);
+                    let op = mosaic_ir::dialects::arith::IndexCastOp::new(
+                        self.ctx,
+                        index.value,
+                        index_ty,
+                    );
+                    positions.push(self.push(op).result(self.ctx));
+                }
+                let ty = mosaic_ir::pliron::builtin::types::IntegerType::get(
+                    self.ctx,
+                    32,
+                    mosaic_ir::pliron::builtin::types::Signedness::Signless,
+                )
+                .into();
+                let op =
+                    mosaic_ir::dialects::memref::LoadOp::new(self.ctx, src.value, positions, ty);
+                Ok($crate::Scalar { value: self.push(op).result(self.ctx) })
             }
 
             /// `lhs + rhs`, wrapping.

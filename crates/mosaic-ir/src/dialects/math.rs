@@ -54,6 +54,10 @@ unary_float_op!(
     ExpOp, "math.exp"
 );
 unary_float_op!(
+    /// `math.exp2`: `2^x`.
+    Exp2Op, "math.exp2"
+);
+unary_float_op!(
     /// `math.log`: natural logarithm.
     LogOp, "math.log"
 );

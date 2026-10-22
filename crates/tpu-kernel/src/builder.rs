@@ -2,11 +2,12 @@
 
 use mosaic_ir::attributes::{ContractPrecision, DotDimensionNumbersAttr};
 use mosaic_ir::dialects::arith::{
-    AddFOp, AddIOp, ConstantOp, DivFOp, DivSIOp, MaxSIOp, MaximumFOp, MinSIOp, MinimumFOp, MulFOp,
-    MulIOp, SIToFPOp, SubFOp, SubIOp,
+    AddFOp, AddIOp, ConstantOp, DivFOp, DivSIOp, DivUIOp, MaxSIOp, MaximumFOp, MinSIOp, MinimumFOp,
+    MulFOp, MulIOp, SIToFPOp, SubFOp, SubIOp,
 };
+use mosaic_ir::dialects::memref::AllocaOp;
 use mosaic_ir::dialects::scf::{ForOp, IfOp, YieldOp};
-use mosaic_ir::dialects::tpu::{EnqueueDmaOp, MatmulOp, WaitDma2Op};
+use mosaic_ir::dialects::tpu::{EnqueueDmaOp, MatmulOp, RegionOp, SemAllocOp, WaitDma2Op};
 use mosaic_ir::dialects::vector::BroadcastOp;
 use mosaic_ir::pliron::basic_block::BasicBlock;
 use mosaic_ir::pliron::context::{Context, Ptr};
@@ -19,9 +20,11 @@ use tpu_types::DType;
 
 use crate::KernelError;
 use crate::scalar::scalar_methods;
-use crate::spec::Grid;
+use crate::scratch::{Scratch, scratch_handle, scratch_type};
+use crate::spec::{Grid, ScratchSpec};
+use crate::tile_ops::Comparison;
 use crate::values::{
-    Carry, Direction, Dma, DmaSemaphore, HbmView, Pred, Scalar, Tile, Vmem, VmemBuffer,
+    Carry, Direction, Dma, DmaSemaphore, HbmView, Mask, Pred, Scalar, Tile, Vmem, VmemBuffer,
 };
 
 /// Options of [`KernelBuilder::dot_with`] (Kiln's `DotOptions`).
@@ -50,7 +53,9 @@ pub struct KernelBuilder<'a> {
     grid: Grid,
     grid_ids: Vec<Scalar>,
     zero_index: Option<Value>,
-    dmas_in_flight: usize,
+    pub(crate) dmas_in_flight: usize,
+    pub(crate) collective_id: Option<u32>,
+    pub(crate) communicates: bool,
 }
 
 impl<'a> KernelBuilder<'a> {
@@ -60,7 +65,17 @@ impl<'a> KernelBuilder<'a> {
         grid: Grid,
         grid_ids: Vec<Scalar>,
     ) -> Self {
-        Self { ctx, entry, at: At::End(entry), grid, grid_ids, zero_index: None, dmas_in_flight: 0 }
+        Self {
+            ctx,
+            entry,
+            at: At::End(entry),
+            grid,
+            grid_ids,
+            zero_index: None,
+            dmas_in_flight: 0,
+            collective_id: None,
+            communicates: false,
+        }
     }
 
     /// Checks the body left no DMA running.
@@ -69,6 +84,15 @@ impl<'a> KernelBuilder<'a> {
             0 => Ok(()),
             n => Err(KernelError::UnawaitedDma(n)),
         }
+    }
+
+    /// Inserts an already built operation; returns its first result.
+    fn push_operation(&mut self, op: Ptr<Operation>) -> Value {
+        match self.at {
+            At::End(block) => op.insert_at_back(block, self.ctx),
+            At::Before(mark) => op.insert_before(self.ctx, mark),
+        }
+        op.deref(self.ctx).get_result(0)
     }
 
     pub(crate) fn push<T: Op>(&mut self, op: T) -> T {
@@ -152,6 +176,122 @@ impl<'a> KernelBuilder<'a> {
         Ok(())
     }
 
+    /// Runs `then` when `condition` holds and `otherwise` when it does not
+    /// (`pl.when` twice, or `lax.cond` without results).
+    pub fn when_else(
+        &mut self,
+        condition: Pred,
+        then: impl FnOnce(&mut Self) -> Result<(), KernelError>,
+        otherwise: impl FnOnce(&mut Self) -> Result<(), KernelError>,
+    ) -> Result<(), KernelError> {
+        self.cond(
+            condition,
+            (),
+            |k| {
+                then(k)?;
+                Ok(())
+            },
+            |k| {
+                otherwise(k)?;
+                Ok(())
+            },
+        )
+    }
+
+    /// `then` when `condition` holds, `otherwise` when it does not
+    /// (`lax.cond`); both return values of the types of `like` (a `Tile`, a
+    /// `Scalar`, or tuples of them) and the result is the one that ran.
+    pub fn cond<C: Carry>(
+        &mut self,
+        condition: Pred,
+        like: C,
+        then: impl FnOnce(&mut Self) -> Result<C, KernelError>,
+        otherwise: impl FnOnce(&mut Self) -> Result<C, KernelError>,
+    ) -> Result<C, KernelError> {
+        let like_values = like.values();
+        let result_types: Vec<TypeHandle> =
+            like_values.iter().map(|v| v.get_type(self.ctx)).collect();
+        let if_op = IfOp::with_results(self.ctx, condition.value, result_types.clone());
+        let if_op = self.push(if_op);
+        let (then_block, else_block) = (if_op.then_block(self.ctx), if_op.else_block(self.ctx));
+        self.run_branch(then_block, &result_types, then)?;
+        self.run_branch(else_block, &result_types, otherwise)?;
+        let results: Vec<Value> =
+            (0..like_values.len()).map(|i| if_op.result(self.ctx, i)).collect();
+        Ok(like.rebuild(&mut results.into_iter()))
+    }
+
+    /// Runs `body` with scratch buffers that live only during it
+    /// (`pl.run_scoped`), allocated from `specs` in order.
+    ///
+    /// As with [`Self::when`], DMAs started in `body` must be waited for in it.
+    pub fn run_scoped(
+        &mut self,
+        specs: &[ScratchSpec],
+        body: impl FnOnce(&mut Self, &mut Scratch) -> Result<(), KernelError>,
+    ) -> Result<(), KernelError> {
+        let region = RegionOp::new(self.ctx);
+        let region = self.push(region);
+        let end = region.terminator(self.ctx);
+        let saved_at = std::mem::replace(&mut self.at, At::Before(end));
+        let mut items = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let ty = scratch_type(self.ctx, spec);
+            let value = match spec {
+                ScratchSpec::Vmem(_) | ScratchSpec::Smem(_) => {
+                    let op = AllocaOp::new(self.ctx, ty);
+                    self.push(op).result(self.ctx)
+                }
+                _ => {
+                    let op = SemAllocOp::new(self.ctx, ty);
+                    self.push(op).result(self.ctx)
+                }
+            };
+            items.push(Some(scratch_handle(self.ctx, spec, value)));
+        }
+        let saved_dmas = self.dmas_in_flight;
+        let result = body(self, &mut Scratch { items });
+        self.at = saved_at;
+        result?;
+        if self.dmas_in_flight != saved_dmas {
+            return Err(KernelError::DmaCrossesRegion);
+        }
+        Ok(())
+    }
+
+    /// Records one arm of [`Self::cond`] in `block`, ending with a yield of
+    /// the values `body` returns, which must have types `expected`.
+    fn run_branch<C: Carry>(
+        &mut self,
+        block: Ptr<BasicBlock>,
+        expected: &[TypeHandle],
+        body: impl FnOnce(&mut Self) -> Result<C, KernelError>,
+    ) -> Result<(), KernelError> {
+        let saved_at = std::mem::replace(&mut self.at, At::End(block));
+        let saved_dmas = self.dmas_in_flight;
+        let result = body(self);
+        let values = match result {
+            Ok(values) => values.values(),
+            Err(e) => {
+                self.at = saved_at;
+                return Err(e);
+            }
+        };
+        let types: Vec<TypeHandle> = values.iter().map(|v| v.get_type(self.ctx)).collect();
+        let yield_op = YieldOp::with_values(self.ctx, values);
+        self.push(yield_op);
+        self.at = saved_at;
+        if types != expected {
+            return Err(KernelError::Shape(
+                "both branches of `cond` must return values of the types of `like`".to_owned(),
+            ));
+        }
+        if self.dmas_in_flight != saved_dmas {
+            return Err(KernelError::DmaCrossesRegion);
+        }
+        Ok(())
+    }
+
     /// Runs `body` for `i` in `lower..upper` (`lax.fori_loop`), carrying
     /// `init` from one iteration to the next; returns the last carry.
     ///
@@ -164,7 +304,24 @@ impl<'a> KernelBuilder<'a> {
         init: C,
         body: impl FnOnce(&mut Self, Scalar, C) -> Result<C, KernelError>,
     ) -> Result<C, KernelError> {
-        let (lower, upper, step) = (self.constant(lower), self.constant(upper), self.constant(1));
+        self.fori_loop_step(lower, upper, 1, init, body)
+    }
+
+    /// Like [`Self::fori_loop`], with `i` advancing by `step`, which must be
+    /// positive.
+    pub fn fori_loop_step<C: Carry>(
+        &mut self,
+        lower: i32,
+        upper: i32,
+        step: i32,
+        init: C,
+        body: impl FnOnce(&mut Self, Scalar, C) -> Result<C, KernelError>,
+    ) -> Result<C, KernelError> {
+        if step <= 0 {
+            return Err(KernelError::Grid(format!("a loop step must be positive, got {step}")));
+        }
+        let (lower, upper, step) =
+            (self.constant(lower), self.constant(upper), self.constant(step));
         let init_values = init.values();
         let init_types: Vec<TypeHandle> =
             init_values.iter().map(|v| v.get_type(self.ctx)).collect();
@@ -217,7 +374,18 @@ impl<'a> KernelBuilder<'a> {
     /// Stores `tile` into a whole memref (`o_ref[...] = tile`), or into the
     /// part a [`crate::VmemSlice`] covers (`o_ref[index] = tile`).
     pub fn store(&mut self, dst: &impl Vmem, tile: Tile) -> Result<(), KernelError> {
-        self.store_window(dst, tile)
+        self.store_window(dst, tile, None)
+    }
+
+    /// Stores `tile` where `mask` holds and leaves the other elements of
+    /// `dst` as they were (`pltpu.store(o_ref, tile, mask=mask)`).
+    pub fn store_masked(
+        &mut self,
+        dst: &impl Vmem,
+        tile: Tile,
+        mask: Mask,
+    ) -> Result<(), KernelError> {
+        self.store_window(dst, tile, Some(mask))
     }
 
     /// A tile of the shape and type of `like`, filled with the scalar
@@ -355,9 +523,9 @@ impl<'a> KernelBuilder<'a> {
 scalar_methods!(KernelBuilder<'_>);
 
 /// Defines an elementwise tile op: `$float` on float tiles, `$int` on
-/// integer tiles (signed only when `$signed_only`).
+/// signed integer tiles and `$uint` on unsigned ones.
 macro_rules! tile_binary_method {
-    ($(#[$doc:meta])* $method:ident, $float:ident, $int:ident, $signed_only:literal) => {
+    ($(#[$doc:meta])* $method:ident, $float:ident, $int:ident, $uint:ident) => {
         impl KernelBuilder<'_> {
             $(#[$doc])*
             pub fn $method(&mut self, lhs: Tile, rhs: Tile) -> Result<Tile, KernelError> {
@@ -366,10 +534,11 @@ macro_rules! tile_binary_method {
                 let value = if lhs.dtype.is_float() {
                     let op = $float::new(self.ctx, a, b);
                     self.push(op).result(self.ctx)
-                } else if lhs.dtype.is_signed_integer()
-                    || (lhs.dtype.is_integer() && !$signed_only)
-                {
+                } else if lhs.dtype.is_signed_integer() {
                     let op = $int::new(self.ctx, a, b);
+                    self.push(op).result(self.ctx)
+                } else if lhs.dtype.is_integer() {
+                    let op = $uint::new(self.ctx, a, b);
                     self.push(op).result(self.ctx)
                 } else {
                     return Err(KernelError::UnsupportedDType {
@@ -385,25 +554,68 @@ macro_rules! tile_binary_method {
 
 tile_binary_method!(
     /// Elementwise `lhs + rhs` (wrapping for integers).
-    add, AddFOp, AddIOp, false
+    add, AddFOp, AddIOp, AddIOp
 );
 tile_binary_method!(
     /// Elementwise `lhs - rhs` (wrapping for integers).
-    sub, SubFOp, SubIOp, false
+    sub, SubFOp, SubIOp, SubIOp
 );
 tile_binary_method!(
     /// Elementwise `lhs * rhs` (wrapping for integers).
-    mul, MulFOp, MulIOp, false
+    mul, MulFOp, MulIOp, MulIOp
 );
 tile_binary_method!(
     /// Elementwise `lhs / rhs` (rounding toward zero for signed integers).
-    div, DivFOp, DivSIOp, true
+    div, DivFOp, DivSIOp, DivUIOp
 );
-tile_binary_method!(
+
+impl KernelBuilder<'_> {
     /// Elementwise maximum (NaN-propagating for floats).
-    max, MaximumFOp, MaxSIOp, true
-);
-tile_binary_method!(
+    pub fn max(&mut self, lhs: Tile, rhs: Tile) -> Result<Tile, KernelError> {
+        self.extremum("max", lhs, rhs, Comparison::Gt)
+    }
+
     /// Elementwise minimum (NaN-propagating for floats).
-    min, MinimumFOp, MinSIOp, true
-);
+    pub fn min(&mut self, lhs: Tile, rhs: Tile) -> Result<Tile, KernelError> {
+        self.extremum("min", lhs, rhs, Comparison::Lt)
+    }
+
+    fn extremum(
+        &mut self,
+        name: &'static str,
+        lhs: Tile,
+        rhs: Tile,
+        wins: Comparison,
+    ) -> Result<Tile, KernelError> {
+        self.check_same(name, lhs, rhs)?;
+        let (a, b) = (lhs.value, rhs.value);
+        let value = if lhs.dtype.is_float() {
+            let op = match wins {
+                Comparison::Gt => MaximumFOp::new(self.ctx, a, b).get_operation(),
+                _ => MinimumFOp::new(self.ctx, a, b).get_operation(),
+            };
+            self.push_operation(op)
+        } else if lhs.dtype.is_signed_integer() {
+            let op = match wins {
+                Comparison::Gt => MaxSIOp::new(self.ctx, a, b).get_operation(),
+                _ => MinSIOp::new(self.ctx, a, b).get_operation(),
+            };
+            self.push_operation(op)
+        } else if lhs.dtype.is_integer() {
+            // libtpu cannot legalize `arith.maxui` / `arith.minui`, and
+            // canonicalizes a compare-and-select back into them. Flipping
+            // the sign bit maps unsigned order onto signed order.
+            let flip = self.splat(f64::from(1u32 << 31), lhs)?;
+            let (a, b) = (self.bit_xor(lhs, flip)?, self.bit_xor(rhs, flip)?);
+            let op = match wins {
+                Comparison::Gt => MaxSIOp::new(self.ctx, a.value, b.value).get_operation(),
+                _ => MinSIOp::new(self.ctx, a.value, b.value).get_operation(),
+            };
+            let picked = Tile { value: self.push_operation(op), ..lhs };
+            return self.bit_xor(picked, flip);
+        } else {
+            return Err(KernelError::UnsupportedDType { op: name, dtype: lhs.dtype });
+        };
+        Ok(Tile { value, ..lhs })
+    }
+}

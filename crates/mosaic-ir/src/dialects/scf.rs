@@ -10,11 +10,11 @@ use pliron::operation::Operation;
 use pliron::r#type::{TypeHandle, Typed};
 use pliron::value::Value;
 
-/// `scf.if` without results: runs the `then` or the `else` region.
+/// `scf.if`: runs the `then` or the `else` region, optionally yielding values.
 ///
 /// Both regions hold one block terminated by `scf.yield`; Mosaic expects the
 /// `else` region to exist even when empty, as Pallas emits it.
-#[pliron_op(name = "scf.if", format, interfaces = [NResultsInterface<0>], verifier = "succ")]
+#[pliron_op(name = "scf.if", format, verifier = "succ")]
 pub struct IfOp;
 
 impl IfOp {
@@ -30,6 +30,35 @@ impl IfOp {
             YieldOp::new(ctx).get_operation().insert_at_back(block, ctx);
         }
         Self { op }
+    }
+
+    /// Creates `if (condition) -> results` with empty, *unterminated* `then`
+    /// and `else` blocks; each must end with an `scf.yield` of values of
+    /// `result_types`.
+    pub fn with_results(
+        ctx: &mut Context,
+        condition: Value,
+        result_types: Vec<TypeHandle>,
+    ) -> Self {
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            result_types,
+            vec![condition],
+            vec![],
+            2,
+        );
+        for index in 0..2 {
+            let region = op.deref(ctx).get_region(index);
+            let block = BasicBlock::new(ctx, None, vec![]);
+            block.insert_at_front(region, ctx);
+        }
+        Self { op }
+    }
+
+    /// The `index`-th result.
+    pub fn result(&self, ctx: &Context, index: usize) -> Value {
+        self.op.deref(ctx).get_result(index)
     }
 
     /// Block of the `then` region.

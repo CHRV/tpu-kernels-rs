@@ -16,12 +16,15 @@ use mosaic_ir::dialects::vector::{LoadOp, ShapeCastOp};
 use mosaic_ir::pliron::r#type::TypeHandle;
 use mosaic_ir::pliron::value::Value;
 use mosaic_ir::types::scalar_type;
-use mosaic_ir::types::{DmaSemaphoreType, IndexType, MemRefType, MemorySpace, VectorType};
+use mosaic_ir::types::{
+    DmaSemaphoreType, IndexType, MemRefType, MemorySpace, SemaphoreType, VectorType,
+};
 
 use crate::KernelError;
 use crate::builder::KernelBuilder;
 use crate::values::{
-    Carry, DmaSemaphores, HbmView, Ix, Scalar, ScalarArg, Tile, Vmem, VmemBuffer, VmemSlice,
+    Carry, DmaSemaphores, HbmView, Ix, Mask, Scalar, ScalarArg, Semaphore, Semaphores, Tile, Vmem,
+    VmemBuffer, VmemSlice,
 };
 
 /// An index resolved against a shape.
@@ -145,10 +148,30 @@ impl KernelBuilder<'_> {
         Ok(Tile { value, dtype: access.dtype, ty })
     }
 
-    /// Stores `tile` into what `dst` covers.
-    pub(crate) fn store_window(&mut self, dst: &impl Vmem, tile: Tile) -> Result<(), KernelError> {
+    /// Stores `tile` into what `dst` covers, only where `mask` holds if
+    /// given.
+    pub(crate) fn store_window(
+        &mut self,
+        dst: &impl Vmem,
+        tile: Tile,
+        mask: Option<Mask>,
+    ) -> Result<(), KernelError> {
         let access = dst.access();
         let (window, ty) = self.window_of(dst)?;
+        if let Some(mask) = mask {
+            if window.squeezes() {
+                return Err(KernelError::Index(
+                    "a masked store cannot drop dimensions with `Ix::at`".to_owned(),
+                ));
+            }
+            if self.dims_of(mask.ty) != self.dims_of(ty) {
+                return Err(KernelError::Shape(format!(
+                    "mask {:?} and stored tile {:?} differ in shape",
+                    self.dims_of(mask.ty),
+                    self.dims_of(ty)
+                )));
+            }
+        }
         if ty != tile.ty || tile.dtype != access.dtype {
             return Err(KernelError::StoreMismatch {
                 tile: self.describe(tile.ty, tile.dtype),
@@ -163,7 +186,7 @@ impl KernelBuilder<'_> {
             value = self.push(op).result(self.ctx);
         }
         let indices = self.index_offsets(&window);
-        let op = VectorStoreOp::new(self.ctx, value, access.value, indices, None);
+        let op = VectorStoreOp::new(self.ctx, value, access.value, indices, mask.map(|m| m.value));
         self.push(op);
         Ok(())
     }
@@ -181,7 +204,7 @@ impl KernelBuilder<'_> {
     }
 
     /// `source.at[window]` as a memref value for a DMA, with its type.
-    fn memref_view(
+    pub(crate) fn memref_view(
         &mut self,
         source: Value,
         memref_ty: TypeHandle,
@@ -223,7 +246,11 @@ impl KernelBuilder<'_> {
         Ok(value)
     }
 
-    fn check_dma_shapes(&self, hbm: TypeHandle, vmem: TypeHandle) -> Result<(), KernelError> {
+    pub(crate) fn check_dma_shapes(
+        &self,
+        hbm: TypeHandle,
+        vmem: TypeHandle,
+    ) -> Result<(), KernelError> {
         let (a, b) = (hbm.deref(self.ctx), vmem.deref(self.ctx));
         let same = match (a.downcast_ref::<MemRefType>(), b.downcast_ref::<MemRefType>()) {
             (Some(a), Some(b)) => a.shape() == b.shape() && a.elem() == b.elem(),
@@ -264,38 +291,7 @@ impl KernelBuilder<'_> {
         init: C,
         body: impl FnOnce(&mut Self, Scalar, &VmemSlice<'_>, C) -> Result<C, KernelError>,
     ) -> Result<(C, VmemBuffer, DmaSemaphores), KernelError> {
-        let src = src.into();
-        let (src_value, src_ty) =
-            self.memref_view(src.base.value, src.base.memref_ty, &src.index)?;
-        let slot_dims = self.dims_of(slots.access.tile_ty);
-        let src_dims = match src_ty.deref(self.ctx).downcast_ref::<MemRefType>() {
-            Some(memref) => memref.shape().to_vec(),
-            None => Vec::new(),
-        };
-        let (rows, chunks) = match (slot_dims.as_slice(), src_dims.as_slice()) {
-            ([2, rows, rest @ ..], [total, src_rest @ ..])
-                if rest == src_rest && *rows > 0 && total % rows == 0 =>
-            {
-                (*rows, total / rows)
-            }
-            _ => {
-                return Err(KernelError::Shape(format!(
-                    "stream_in needs slots of shape [2, rows, ...] and a source of shape \
-                     [n * rows, ...]; got slots {slot_dims:?} and source {src_dims:?}"
-                )));
-            }
-        };
-        if semaphores.len != 2 {
-            return Err(KernelError::Shape(format!(
-                "stream_in needs 2 semaphores, got {}",
-                semaphores.len
-            )));
-        }
-        let (rows, chunks) = (
-            i32::try_from(rows).map_err(|_| KernelError::Shape("chunk too large".to_owned()))?,
-            i32::try_from(chunks).map_err(|_| KernelError::Shape("too many chunks".to_owned()))?,
-        );
-        let src = HbmChunks { value: src_value, ty: src_ty, rows };
+        let (src, chunks) = self.chunked_hbm(src.into(), &slots, &semaphores, "stream_in")?;
 
         self.start_chunk(&src, &slots, &semaphores, ScalarArg::Const(0), ScalarArg::Const(0))?;
         let carry = self.fori_loop(0, chunks, init, |k, i, carry| {
@@ -311,6 +307,109 @@ impl KernelBuilder<'_> {
             body(k, i, &chunk, carry)
         })?;
         Ok((carry, slots, semaphores))
+    }
+
+    /// Streams chunks produced by `body` out to `dst` in HBM, double-buffered:
+    /// the DMA of chunk `i` runs while `body` computes chunk `i + 1`, and a
+    /// slot is only refilled once the copy that used it has finished.
+    ///
+    /// `slots` has shape `[2, rows, ...]` and `dst` shape `[n * rows, ...]`;
+    /// `semaphores` holds two semaphores. `body(k, i, chunk)` writes chunk
+    /// `i` into the view of its slot. Every copy has finished when this
+    /// returns the idle `slots` and `semaphores`.
+    pub fn stream_out(
+        &mut self,
+        dst: impl Into<HbmView>,
+        slots: VmemBuffer,
+        semaphores: DmaSemaphores,
+        body: impl FnOnce(&mut Self, Scalar, &VmemSlice<'_>) -> Result<(), KernelError>,
+    ) -> Result<(VmemBuffer, DmaSemaphores), KernelError> {
+        let (dst, chunks) = self.chunked_hbm(dst.into(), &slots, &semaphores, "stream_out")?;
+        self.fori_loop(0, chunks, (), |k, i, ()| {
+            let slot = k.irem(i, 2);
+            // The slot is free again once the copy of chunk `i - 2` is done.
+            let reused = k.compare(i, crate::CmpIPredicate::Sge, 2);
+            k.when(reused, |k| {
+                let previous = k.isub(i, 2);
+                k.finish_chunk_out(&dst, &slots, &semaphores, previous.into(), slot.into())
+            })?;
+            let chunk = slots.at([Ix::at(slot)]);
+            body(k, i, &chunk)?;
+            k.start_chunk_out(&dst, &slots, &semaphores, i.into(), slot.into())
+        })?;
+        for last in i32::max(0, chunks - 2)..chunks {
+            let (chunk, slot) = (ScalarArg::Const(last), ScalarArg::Const(last % 2));
+            self.finish_chunk_out(&dst, &slots, &semaphores, chunk, slot)?;
+        }
+        Ok((slots, semaphores))
+    }
+
+    /// `dst` cut in chunks matching `slots`, and the number of chunks.
+    fn chunked_hbm(
+        &mut self,
+        dst: HbmView,
+        slots: &VmemBuffer,
+        semaphores: &DmaSemaphores,
+        what: &str,
+    ) -> Result<(HbmChunks, i32), KernelError> {
+        let (value, ty) = self.memref_view(dst.base.value, dst.base.memref_ty, &dst.index)?;
+        let slot_dims = self.dims_of(slots.access.tile_ty);
+        let dst_dims = match ty.deref(self.ctx).downcast_ref::<MemRefType>() {
+            Some(memref) => memref.shape().to_vec(),
+            None => Vec::new(),
+        };
+        let (rows, chunks) = match (slot_dims.as_slice(), dst_dims.as_slice()) {
+            ([2, rows, rest @ ..], [total, dst_rest @ ..])
+                if rest == dst_rest && *rows > 0 && total % rows == 0 =>
+            {
+                (*rows, total / rows)
+            }
+            _ => {
+                return Err(KernelError::Shape(format!(
+                    "{what} needs slots of shape [2, rows, ...] and a destination of shape \
+                     [n * rows, ...]; got slots {slot_dims:?} and destination {dst_dims:?}"
+                )));
+            }
+        };
+        if semaphores.len != 2 {
+            return Err(KernelError::Shape(format!(
+                "{what} needs 2 semaphores, got {}",
+                semaphores.len
+            )));
+        }
+        let (rows, chunks) = (
+            i32::try_from(rows).map_err(|_| KernelError::Shape("chunk too large".to_owned()))?,
+            i32::try_from(chunks).map_err(|_| KernelError::Shape("too many chunks".to_owned()))?,
+        );
+        Ok((HbmChunks { value, ty, rows }, chunks))
+    }
+
+    fn start_chunk_out(
+        &mut self,
+        dst: &HbmChunks,
+        slots: &VmemBuffer,
+        semaphores: &DmaSemaphores,
+        chunk: ScalarArg,
+        slot: ScalarArg,
+    ) -> Result<(), KernelError> {
+        let (rows, buffer, semaphore) = self.chunk_operands(dst, slots, semaphores, chunk, slot)?;
+        let op = EnqueueDmaOp::new(self.ctx, buffer, rows, semaphore);
+        self.push(op);
+        Ok(())
+    }
+
+    fn finish_chunk_out(
+        &mut self,
+        dst: &HbmChunks,
+        slots: &VmemBuffer,
+        semaphores: &DmaSemaphores,
+        chunk: ScalarArg,
+        slot: ScalarArg,
+    ) -> Result<(), KernelError> {
+        let (rows, buffer, semaphore) = self.chunk_operands(dst, slots, semaphores, chunk, slot)?;
+        let op = WaitDma2Op::new(self.ctx, semaphore, buffer, rows);
+        self.push(op);
+        Ok(())
     }
 
     /// DMA operands of chunk `chunk` into slot `slot`: (source rows, slot,
@@ -330,7 +429,7 @@ impl KernelBuilder<'_> {
         let (rows, _) =
             self.memref_view(src.value, src.ty, &[Ix::ds(first_row, src.rows.into())])?;
         let (buffer, _) = self.memref_view(slots.access.value, slots.memref_ty, &[Ix::At(slot)])?;
-        let semaphore = self.semaphore_at(semaphores, slot)?;
+        let semaphore = self.dma_semaphore_at(semaphores, slot)?;
         Ok((rows, buffer, semaphore))
     }
 
@@ -364,7 +463,7 @@ impl KernelBuilder<'_> {
     }
 
     /// Semaphore `index` of `semaphores`, as a 0-d memref.
-    fn semaphore_at(
+    fn dma_semaphore_at(
         &mut self,
         semaphores: &DmaSemaphores,
         index: ScalarArg,
@@ -374,6 +473,19 @@ impl KernelBuilder<'_> {
             MemRefType::get(self.ctx, vec![semaphores.len], elem, MemorySpace::SemaphoreMem).into();
         let (value, _) = self.memref_view(semaphores.value, ty, &[Ix::At(index)])?;
         Ok(value)
+    }
+
+    /// Semaphore `index` of `semaphores` (`sems.at[index]`).
+    pub fn semaphore_at(
+        &mut self,
+        semaphores: Semaphores,
+        index: impl Into<ScalarArg>,
+    ) -> Result<Semaphore, KernelError> {
+        let elem: TypeHandle = SemaphoreType::get(self.ctx).into();
+        let ty: TypeHandle =
+            MemRefType::get(self.ctx, vec![semaphores.len], elem, MemorySpace::SemaphoreMem).into();
+        let (value, _) = self.memref_view(semaphores.value, ty, &[Ix::At(index.into())])?;
+        Ok(Semaphore { value })
     }
 }
 

@@ -20,8 +20,12 @@ import os
 import re
 import sys
 
+# Two host devices give `remote_copy` a mesh to be lowered against.
+os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=2")
+
 import jax
 import jax.numpy as jnp
+from jax.sharding import Mesh, PartitionSpec as P
 from jax._src import tpu_custom_call
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -32,6 +36,14 @@ import check  # noqa: E402
 # Version emitted on the Colab TPU (jax 0.11.2, libtpu 0.0.50).
 MOSAIC_VERSION = 17
 tpu_custom_call.get_ir_version = lambda ctx: MOSAIC_VERSION
+
+# Pallas asks the device for VMEM sizes while lowering `run_scoped`; there is no TPU here.
+from jax._src import tpu_info  # noqa: E402
+from jax._src.pallas.mosaic import tpu_info as pallas_tpu_info  # noqa: E402
+
+pallas_tpu_info.get_tpu_info = lambda: tpu_info.get_tpu_info_for_chip(
+    tpu_info.ChipVersion.TPU_V5E, 1
+)
 
 ANY = getattr(pl, "ANY", None) or pltpu.MemorySpace.ANY
 
@@ -410,6 +422,271 @@ def flash_attention():
     return fn, (f32(seq, dim), f32(seq, dim), f32(seq, dim))
 
 
+def tile_shapes():
+    """Value-level shape ops: 2-D transpose, reshape, static slice, lane roll, reciprocal."""
+
+    def tile_shapes_kernel(x_ref, t_ref, r_ref, s_ref, roll_ref, inv_ref):
+        x = x_ref[...]
+        t_ref[...] = x.T
+        r_ref[...] = x[0:8, 0:128].reshape(2, 4, 128)
+        s_ref[...] = x[0:8, 0:128] + x[8:16, 128:256]
+        roll_ref[...] = pltpu.roll(x, 3, 1)
+        inv_ref[...] = 1.0 / x
+
+    def fn(x):
+        return pl.pallas_call(
+            tile_shapes_kernel,
+            out_shape=[f32(256, 128), f32(2, 4, 128), f32(8, 128), f32(128, 256), f32(128, 256)],
+        )(x)
+
+    return fn, (f32(128, 256),)
+
+
+def bitwise():
+    """Integer remainder, bitwise ops, shifts, logical not, exp2 / log2, bitcast, reciprocal and u32 ops."""
+
+    def bitwise_kernel(i_ref, x_ref, u_ref, *o_refs):
+        i = i_ref[...]
+        x = x_ref[...]
+        u = u_ref[...]
+        results = [
+            i % 7,
+            i & 0xFF,
+            i | 3,
+            i ^ 5,
+            i << 2,
+            i >> 1,
+            jnp.where(~(i > 4), 1, 0),
+            jnp.exp2(x),
+            jnp.log2(x),
+            jax.lax.bitcast_convert_type(x, jnp.int32),
+            pltpu.reciprocal(x, approx=False),
+            pltpu.reciprocal(x, approx=True),
+            u >> 1,
+            u % 7,
+            u // 3,
+            jnp.maximum(u, 5).astype(jnp.int32),
+            (u < 9).astype(jnp.int32),
+        ]
+        for o_ref, result in zip(o_refs, results):
+            o_ref[...] = result
+
+    def fn(i, x, u):
+        s32 = jax.ShapeDtypeStruct((8, 128), jnp.int32)
+        u32 = jax.ShapeDtypeStruct((8, 128), jnp.uint32)
+        return pl.pallas_call(
+            bitwise_kernel,
+            out_shape=[s32] * 7 + [f32(8, 128)] * 2 + [s32] + [f32(8, 128)] * 2 + [u32] * 3 + [s32] * 2,
+        )(i, x, u)
+
+    return fn, (
+        jax.ShapeDtypeStruct((8, 128), jnp.int32),
+        f32(8, 128),
+        jax.ShapeDtypeStruct((8, 128), jnp.uint32),
+    )
+
+
+def when_else():
+    """`lax.cond` with two branches, and a `fori_loop` with a dynamic bound."""
+
+    def when_else_kernel(x_ref, o_ref):
+        k = pl.program_id(0)
+
+        @pl.when(k == 0)
+        def _():
+            o_ref[...] = x_ref[...]
+
+        @pl.when(k != 0)
+        def _():
+            o_ref[...] = -x_ref[...]
+
+        def branch(carry):
+            return carry + 1.0
+
+        o_ref[...] = jax.lax.cond(k == 1, branch, lambda c: c * 2.0, o_ref[...])
+
+    def fn(x):
+        return pl.pallas_call(
+            when_else_kernel,
+            out_shape=f32(8, 128),
+            grid=(2,),
+            in_specs=[pl.BlockSpec((8, 128), lambda i: (0, 0))],
+            out_specs=pl.BlockSpec((8, 128), lambda i: (0, 0)),
+        )(x)
+
+    return fn, (f32(8, 128),)
+
+
+def gather_extract():
+    """`take_along_axis` on lanes (tpu.dynamic_gather) and a scalar read of a vector."""
+
+    def gather_kernel(x_ref, idx_ref, o_ref, s_ref):
+        x = x_ref[...]
+        o_ref[...] = jnp.take_along_axis(x, idx_ref[...], axis=1)
+        s_ref[0, 0] = x[0, 0]
+
+    def fn(x, idx):
+        return pl.pallas_call(
+            gather_kernel,
+            out_shape=[f32(8, 128), f32(1, 1)],
+            out_specs=[pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pltpu.SMEM)],
+        )(x, idx)
+
+    return fn, (f32(8, 128), jax.ShapeDtypeStruct((8, 128), jnp.int32))
+
+
+def run_scoped():
+    """`pl.run_scoped` allocating a VMEM buffer and a DMA semaphore for a region."""
+
+    def scoped_kernel(x_hbm, o_ref):
+        def body(buf, sem):
+            copy = pltpu.make_async_copy(x_hbm, buf, sem)
+            copy.start()
+            copy.wait()
+            o_ref[...] = buf[...] * 2.0
+
+        pl.run_scoped(body, pltpu.VMEM((8, 128), jnp.float32), pltpu.SemaphoreType.DMA)
+
+    def fn(x):
+        return pl.pallas_call(
+            scoped_kernel,
+            out_shape=f32(8, 128),
+            in_specs=[pl.BlockSpec(memory_space=ANY)],
+        )(x)
+
+    return fn, (f32(8, 128),)
+
+
+def scalar_prefetch():
+    """Scalar prefetch in SMEM drives the index map; SMEM scratch holds scalars."""
+
+    def prefetch_kernel(table_ref, x_ref, o_ref, smem_ref):
+        i = pl.program_id(0)
+        smem_ref[0] = table_ref[i]
+        o_ref[...] = x_ref[...] * smem_ref[0].astype(jnp.float32)
+
+    def fn(table, x):
+        return pl.pallas_call(
+            prefetch_kernel,
+            out_shape=f32(32, 128),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=1,
+                grid=(4,),
+                in_specs=[pl.BlockSpec((8, 128), lambda i, table: (3 - i, 0))],
+                out_specs=pl.BlockSpec((8, 128), lambda i, table: (i, 0)),
+                scratch_shapes=[pltpu.SMEM((1,), jnp.int32)],
+            ),
+        )(table, x)
+
+    return fn, (jax.ShapeDtypeStruct((4,), jnp.int32), f32(32, 128))
+
+
+def semaphores():
+    """A regular semaphore: signal, read and wait inside a kernel."""
+
+    def semaphore_kernel(x_ref, o_ref, sem_ref):
+        pl.semaphore_signal(sem_ref, 2)
+        pl.semaphore_wait(sem_ref, 1)
+        left = pl.semaphore_read(sem_ref)
+        o_ref[...] = x_ref[...] + left.astype(jnp.float32)
+        pl.semaphore_wait(sem_ref, 1)
+
+    def fn(x):
+        return pl.pallas_call(
+            semaphore_kernel,
+            out_shape=f32(8, 128),
+            scratch_shapes=[pltpu.SemaphoreType.REGULAR],
+        )(x)
+
+    return fn, (f32(8, 128),)
+
+
+def masked_store():
+    """Stores and loads under a lane mask."""
+
+    def masked_kernel(x_ref, o_ref):
+        x = x_ref[...]
+        lane = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
+        pltpu.store(o_ref, x * 2.0, mask=lane < 100)
+
+    def fn(x):
+        return pl.pallas_call(masked_kernel, out_shape=f32(8, 128))(x)
+
+    return fn, (f32(8, 128),)
+
+
+def stream_out():
+    """Results written back to HBM chunk by chunk, overlapping the next chunk's work."""
+
+    def stream_out_kernel(x_ref, o_hbm, buf, sems):
+        def copy(i, slot):
+            return pltpu.make_async_copy(
+                buf.at[slot], o_hbm.at[pl.ds(pl.multiple_of(i * 8, 8), 8)], sems.at[slot]
+            )
+
+        def body(i, carry):
+            slot = jax.lax.rem(i, 2)
+
+            @pl.when(i >= 2)
+            def _():
+                copy(i - 2, slot).wait()
+
+            rows = pl.ds(pl.multiple_of(i * 8, 8), 8)
+            buf[slot] = x_ref[rows, :] + 1.0
+            copy(i, slot).start()
+            return carry
+
+        jax.lax.fori_loop(0, 4, body, None)
+        copy(2, 0).wait()
+        copy(3, 1).wait()
+
+    def fn(x):
+        return pl.pallas_call(
+            stream_out_kernel,
+            out_shape=f32(32, 128),
+            out_specs=pl.BlockSpec(memory_space=ANY),
+            scratch_shapes=[pltpu.VMEM((2, 8, 128), jnp.float32), pltpu.SemaphoreType.DMA((2,))],
+        )(x)
+
+    return fn, (f32(32, 128),)
+
+
+def remote_copy():
+    """Barrier with a peer, then a remote DMA of the whole array to it."""
+
+    def remote_kernel(x_hbm, o_hbm, send_sem, recv_sem):
+        barrier = pltpu.get_barrier_semaphore()
+        pl.semaphore_signal(
+            barrier, 1, device_id=1, device_id_type=pl.DeviceIdType.LOGICAL
+        )
+        pl.semaphore_wait(barrier, 1)
+        copy = pltpu.make_async_remote_copy(
+            x_hbm, o_hbm, send_sem, recv_sem, device_id=1,
+            device_id_type=pl.DeviceIdType.LOGICAL,
+        )
+        copy.start()
+        copy.wait()
+
+    def fn(x):
+        mesh = Mesh(jax.devices()[:2], ("d",))
+
+        def per_device(block):
+            return pl.pallas_call(
+                remote_kernel,
+                out_shape=f32(8, 128),
+                in_specs=[pl.BlockSpec(memory_space=ANY)],
+                out_specs=pl.BlockSpec(memory_space=ANY),
+                scratch_shapes=[pltpu.SemaphoreType.DMA, pltpu.SemaphoreType.DMA],
+                compiler_params=pltpu.CompilerParams(collective_id=0),
+            )(block)
+
+        return jax.shard_map(
+            per_device, mesh=mesh, in_specs=P("d"), out_specs=P("d"), check_vma=False
+        )(x)
+
+    return fn, (f32(16, 128),)
+
+
 KERNELS = {
     "add": add,
     "matmul": matmul,
@@ -426,7 +703,17 @@ KERNELS = {
     "ref_slices": ref_slices,
     "double_buffer": double_buffer,
     "dot_options": dot_options,
+    "remote_copy": remote_copy,
     "flash_attention": flash_attention,
+    "tile_shapes": tile_shapes,
+    "bitwise": bitwise,
+    "when_else": when_else,
+    "gather_extract": gather_extract,
+    "run_scoped": run_scoped,
+    "scalar_prefetch": scalar_prefetch,
+    "semaphores": semaphores,
+    "masked_store": masked_store,
+    "stream_out": stream_out,
 }
 
 

@@ -111,6 +111,9 @@ pub enum Placement {
     /// The operand stays in HBM; the body moves data with DMAs through an
     /// [`crate::HbmRef`].
     Hbm,
+    /// The whole array is in SMEM, the scalar memory; the body sees an
+    /// [`crate::SmemRef`]. Only kernels without a grid support it.
+    Smem,
 }
 
 /// Declaration of one kernel input or output (Kiln's `InSpec` / `OutSpec`).
@@ -138,11 +141,16 @@ impl OperandSpec {
         Self { array, placement: Placement::Hbm }
     }
 
+    /// The whole array in SMEM.
+    pub fn smem(array: TensorSpec) -> Self {
+        Self { array, placement: Placement::Smem }
+    }
+
     /// Shape the body sees: the block shape, or the whole array.
     pub fn visible_dims(&self) -> &[i64] {
         match &self.placement {
             Placement::Blocked { block, .. } => block,
-            Placement::Whole | Placement::Hbm => &self.array.dims,
+            Placement::Whole | Placement::Hbm | Placement::Smem => &self.array.dims,
         }
     }
 }
@@ -158,4 +166,11 @@ pub enum ScratchSpec {
     /// An array of DMA semaphores; the body receives a
     /// [`crate::DmaSemaphores`].
     DmaSemaphores(i64),
+    /// A signalling semaphore; the body receives a [`crate::Semaphore`].
+    Semaphore,
+    /// An array of signalling semaphores; the body receives a
+    /// [`crate::Semaphores`].
+    Semaphores(i64),
+    /// A buffer in SMEM; the body receives a [`crate::SmemRef`].
+    Smem(TensorSpec),
 }

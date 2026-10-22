@@ -54,12 +54,14 @@ pub struct Lowered {
 /// Lowers `kernel` without touching any device.
 pub fn lower(kernel: &Kernel, options: ExportOptions) -> Result<Lowered> {
     let mosaic = export(kernel.context(), kernel.module(), options)?;
-    let call = MosaicCall::new(
+    let mut call = MosaicCall::new(
         kernel.name(),
         mosaic.as_bytes().to_vec(),
         kernel.inputs().iter().map(|s| s.array.clone()).collect(),
         kernel.outputs().iter().map(|s| s.array.clone()).collect(),
     );
+    call.has_communication = kernel.has_communication();
+    call.collective_id = kernel.collective_id();
     let stablehlo = call.to_stablehlo(&format!("{}_module", kernel.name()));
     Ok(Lowered { mosaic, stablehlo })
 }
@@ -101,6 +103,15 @@ impl Runtime {
         self.client.plugin()
     }
 
+    /// Copies `array` to the TPU. The result stays in device memory until it
+    /// is dropped or read with [`DeviceArray::to_host`].
+    pub fn upload(&self, array: &HostArray) -> Result<DeviceArray> {
+        let spec = array.spec();
+        let buffer =
+            self.client.buffer_from_bytes(spec.dtype, array.bytes(), &spec.dims, &self.device)?;
+        Ok(DeviceArray { buffer, spec: spec.clone() })
+    }
+
     /// Lowers and compiles `kernel`.
     pub fn compile(&self, kernel: &Kernel) -> Result<CompiledKernel> {
         let lowered = lower(kernel, self.export_options)?;
@@ -136,6 +147,27 @@ impl CompiledKernel {
     /// Runs the kernel and returns its outputs. Each input must match the
     /// element type and dimensions the kernel declares.
     pub fn run(&self, inputs: &[HostArray]) -> Result<Vec<HostArray>> {
+        let uploaded = inputs
+            .iter()
+            .map(|a| {
+                let spec = a.spec();
+                let buffer = self.client.buffer_from_bytes(
+                    spec.dtype,
+                    a.bytes(),
+                    &spec.dims,
+                    &self.device,
+                )?;
+                Ok(DeviceArray { buffer, spec: spec.clone() })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let arguments: Vec<&DeviceArray> = uploaded.iter().collect();
+        self.run_device(&arguments)?.iter().map(DeviceArray::to_host).collect()
+    }
+
+    /// Runs the kernel on arrays that already live on the TPU, and leaves
+    /// the outputs there. Each input must match the element type and
+    /// dimensions the kernel declares.
+    pub fn run_device(&self, inputs: &[&DeviceArray]) -> Result<Vec<DeviceArray>> {
         if inputs.len() != self.inputs.len() {
             return Err(Error::Arguments(format!(
                 "expected {} inputs, got {}",
@@ -154,22 +186,32 @@ impl CompiledKernel {
                 )));
             }
         }
-        let buffers = inputs
-            .iter()
-            .map(|a| {
-                let spec = a.spec();
-                self.client.buffer_from_bytes(spec.dtype, a.bytes(), &spec.dims, &self.device)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let arguments: Vec<&tpu_pjrt::Buffer> = buffers.iter().collect();
+        let arguments: Vec<&tpu_pjrt::Buffer> = inputs.iter().map(|a| &a.buffer).collect();
         let outputs = self.executable.execute(&arguments)?;
-        outputs
-            .iter()
+        Ok(outputs
+            .into_iter()
             .zip(&self.outputs)
-            .map(|(buffer, spec)| {
-                HostArray::from_bytes(spec.clone(), buffer.to_bytes()?)
-                    .map_err(|e| Error::Arguments(e.to_string()))
-            })
-            .collect()
+            .map(|(buffer, spec)| DeviceArray { buffer, spec: spec.clone() })
+            .collect())
+    }
+}
+
+/// An array in TPU memory: the weights of a model, or the activations
+/// passed from one kernel to the next without going through the host.
+pub struct DeviceArray {
+    buffer: tpu_pjrt::Buffer,
+    spec: TensorSpec,
+}
+
+impl DeviceArray {
+    /// Element type and dimensions.
+    pub fn spec(&self) -> &TensorSpec {
+        &self.spec
+    }
+
+    /// Copies the array back to the host.
+    pub fn to_host(&self) -> Result<HostArray> {
+        HostArray::from_bytes(self.spec.clone(), self.buffer.to_bytes()?)
+            .map_err(|e| Error::Arguments(e.to_string()))
     }
 }

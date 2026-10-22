@@ -110,15 +110,112 @@ fn mismatched_tiles_are_rejected() {
 }
 
 #[test]
-fn unsigned_division_is_rejected() {
+fn unsigned_division_is_supported() {
     let u = OperandSpec::vmem(TensorSpec::new(DType::U32, [8, 128]));
     let result = Kernel::builder("udiv").input(u.clone()).output(u).build(|k, args| {
+        let (x_ref, out) = (args.input(0)?, args.output(0)?);
+        let x = k.load(&x_ref)?;
+        let q = k.div(x, x)?;
+        k.store(&out, q)
+    });
+    assert!(result.is_ok());
+}
+
+#[test]
+fn bit_operations_need_integers() {
+    let t = OperandSpec::vmem(spec::f32([8, 128]));
+    let result = Kernel::builder("bad_and").input(t.clone()).output(t).build(|k, args| {
         let x = k.load(&args.input(0)?)?;
-        k.add(x, x)?;
-        k.div(x, x)?;
+        k.bit_and(x, x)?;
         Ok(())
     });
-    assert!(matches!(result, Err(KernelError::UnsupportedDType { op: "div", .. })));
+    assert!(matches!(result, Err(KernelError::UnsupportedDType { op: "bit_and", .. })));
+}
+
+#[test]
+fn transpose_and_reshape_check_shapes() {
+    let t = OperandSpec::vmem(spec::f32([8, 128]));
+    let result = Kernel::builder("bad_shapes").input(t.clone()).output(t).build(|k, args| {
+        let x = k.load(&args.input(0)?)?;
+        assert!(k.permute(x, &[0, 0]).is_err());
+        assert!(k.reshape(x, &[3, 128]).is_err());
+        assert!(k.slice(x, &[4, 0], &[8, 128]).is_err());
+        let wide = k.reshape(x, &[2, 4, 128])?;
+        assert_eq!(k.dims(wide), [2, 4, 128]);
+        Ok(())
+    });
+    assert!(result.is_ok());
+}
+
+#[test]
+fn cond_branches_must_agree_with_like() {
+    let t = OperandSpec::vmem(spec::f32([8, 128]));
+    let wide = OperandSpec::vmem(spec::f32([16, 128]));
+    let result =
+        Kernel::builder("bad_cond").input(t.clone()).input(wide).output(t).build(|k, args| {
+            let (x, y) = (k.load(&args.input(0)?)?, k.load(&args.input(1)?)?);
+            let always = k.eq(0, 0);
+            k.cond(always, x, |_| Ok(x), |_| Ok(y))?;
+            Ok(())
+        });
+    assert!(matches!(result, Err(KernelError::Shape(_))));
+}
+
+#[test]
+fn loop_step_must_be_positive() {
+    let t = OperandSpec::vmem(spec::f32([8, 128]));
+    let result = Kernel::builder("bad_step").input(t.clone()).output(t).build(|k, _| {
+        k.fori_loop_step(0, 4, 0, (), |_, _, ()| Ok(()))?;
+        Ok(())
+    });
+    assert!(matches!(result, Err(KernelError::Grid(_))));
+}
+
+#[test]
+fn smem_operands_need_a_gridless_kernel() {
+    let result = Kernel::builder("bad_smem")
+        .grid(Grid::new([2]))
+        .output(OperandSpec::smem(spec::s32([4])))
+        .build(|_, _| Ok(()));
+    assert!(matches!(result, Err(KernelError::Operand(_))));
+}
+
+#[test]
+fn scalar_prefetch_must_be_integer() {
+    let result = Kernel::builder("bad_prefetch")
+        .grid(Grid::new([2]))
+        .scalar_prefetch(spec::f32([4]))
+        .build(|_, _| Ok(()));
+    assert!(matches!(result, Err(KernelError::Operand(_))));
+}
+
+#[test]
+fn masked_store_mask_must_match() {
+    let t = OperandSpec::vmem(spec::f32([8, 128]));
+    let wide = OperandSpec::vmem(spec::f32([16, 128]));
+    let result =
+        Kernel::builder("bad_mask").input(t.clone()).input(wide).output(t).build(|k, args| {
+            let (x, y) = (k.load(&args.input(0)?)?, k.load(&args.input(1)?)?);
+            let mask = k.compare_tiles(y, tpu_kernel::Comparison::Gt, y)?;
+            k.store_masked(&args.output(0)?, x, mask)
+        });
+    assert!(matches!(result, Err(KernelError::Shape(_))));
+}
+
+#[test]
+fn run_scoped_must_wait_for_its_dmas() {
+    let result = dma_kernel().build(|k, args| {
+        let src = args.hbm_input(0)?;
+        k.run_scoped(
+            &[ScratchSpec::Vmem(spec::f32([8, 128])), ScratchSpec::DmaSemaphore],
+            |k, scope| {
+                let (buf, sem) = (scope.take_vmem(0)?, scope.take_semaphore(1)?);
+                let _forgotten = k.copy_in(src, buf, sem)?;
+                Ok(())
+            },
+        )
+    });
+    assert!(matches!(result, Err(KernelError::DmaCrossesRegion)));
 }
 
 #[test]

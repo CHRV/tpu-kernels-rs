@@ -153,6 +153,18 @@ impl MlirType for DmaSemaphoreType {
     }
 }
 
+/// `!tpu.semaphore`: element type of regular semaphore memrefs.
+#[pliron_type(name = "mosaic.semaphore", format, generate_get = true, verifier = "succ")]
+#[derive(Hash, PartialEq, Eq, Debug)]
+pub struct SemaphoreType;
+
+#[type_interface_impl]
+impl MlirType for SemaphoreType {
+    fn mlir_syntax(&self, _ctx: &Context) -> Result<String, SyntaxError> {
+        Ok("!tpu.semaphore".to_owned())
+    }
+}
+
 /// `8x128x` for shape `[8, 128]`, empty for a 0-d shape.
 fn shape_prefix(shape: &[i64]) -> String {
     shape.iter().map(|d| format!("{d}x")).collect()

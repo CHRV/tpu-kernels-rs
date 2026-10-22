@@ -137,3 +137,31 @@ dict_key!(
     /// MXU precision of `tpu.matmul`.
     PRECISION, "precision"
 );
+dict_key!(
+    /// Start of a static slice, on `vector.extract_strided_slice`.
+    OFFSETS, "offsets"
+);
+dict_key!(
+    /// Extent of a static slice, on `vector.extract_strided_slice`.
+    SIZES, "sizes"
+);
+dict_key!(
+    /// Constant position of `vector.extract`.
+    STATIC_POSITION, "static_position"
+);
+dict_key!(
+    /// Axis order of `tpu.transpose`.
+    PERMUTATION, "permutation"
+);
+dict_key!(
+    /// Axis a `tpu.dynamic_rotate` rotates along.
+    DIMENSION, "dimension"
+);
+dict_key!(
+    /// Whether `tpu.reciprocal` may be approximate.
+    APPROX, "approx"
+);
+dict_key!(
+    /// Whether `tpu.reciprocal` must be accurate over the whole float range.
+    FULL_RANGE, "full_range"
+);

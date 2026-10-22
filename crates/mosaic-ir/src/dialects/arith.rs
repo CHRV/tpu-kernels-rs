@@ -36,6 +36,11 @@ impl ConstantOp {
         Self { op }
     }
 
+    /// `i1` constant (`true` or `false`).
+    pub fn bool(ctx: &mut Context, value: bool, ty: TypeHandle) -> Self {
+        Self::new(ctx, Box::new(pliron::builtin::attributes::BoolAttr::new(value)), ty)
+    }
+
     /// `index` constant.
     pub fn index(ctx: &mut Context, value: i64) -> Self {
         let ty: TypeHandle = IndexType::get(ctx).into();
@@ -168,6 +173,34 @@ binary_op!(
 binary_op!(
     /// `arith.remsi`: signed remainder, with the sign of the dividend.
     RemSIOp, "arith.remsi", None
+);
+binary_op!(
+    /// `arith.divui`: unsigned division.
+    DivUIOp, "arith.divui", None
+);
+binary_op!(
+    /// `arith.remui`: unsigned remainder.
+    RemUIOp, "arith.remui", None
+);
+binary_op!(
+    /// `arith.maxui`: unsigned maximum.
+    MaxUIOp, "arith.maxui", None
+);
+binary_op!(
+    /// `arith.minui`: unsigned minimum.
+    MinUIOp, "arith.minui", None
+);
+binary_op!(
+    /// `arith.shli`: left shift, discarding the overflowing bits.
+    ShLIOp, "arith.shli", Overflow
+);
+binary_op!(
+    /// `arith.shrsi`: arithmetic right shift (sign-extending).
+    ShRSIOp, "arith.shrsi", None
+);
+binary_op!(
+    /// `arith.shrui`: logical right shift (zero-extending).
+    ShRUIOp, "arith.shrui", None
 );
 binary_op!(
     /// `arith.maxsi`: signed maximum.

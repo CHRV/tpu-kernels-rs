@@ -91,7 +91,7 @@ impl KernelBuilder<'_> {
 
     /// A `dtype` tile of shape `dims` filled with `value` (`jnp.full`).
     ///
-    /// Integer tiles (`s32`) need an integral `value` in range.
+    /// Integer tiles (`s32`, `u32`) need an integral `value` in range.
     pub fn full(&mut self, dims: &[i64], dtype: DType, value: f64) -> Result<Tile, KernelError> {
         let elem = scalar_type(self.ctx, dtype);
         let scalar = if dtype == DType::F32 || dtype == DType::BF16 {
@@ -101,6 +101,12 @@ impl KernelBuilder<'_> {
                 return Err(KernelError::Shape(format!("{value} is not an s32 value")));
             }
             ConstantOp::int(self.ctx, value as i64, elem)
+        } else if dtype == DType::U32 {
+            if value.fract() != 0.0 || value < 0.0 || value > f64::from(u32::MAX) {
+                return Err(KernelError::Shape(format!("{value} is not a u32 value")));
+            }
+            // Signless in MLIR: the bits of the unsigned value.
+            ConstantOp::int(self.ctx, i64::from(value as u32 as i32), elem)
         } else {
             return Err(KernelError::UnsupportedDType { op: "full", dtype });
         };

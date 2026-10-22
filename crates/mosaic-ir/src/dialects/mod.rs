@@ -7,6 +7,7 @@
 pub mod arith;
 pub mod func;
 pub mod math;
+pub mod memref;
 pub mod scf;
 pub mod tpu;
 pub mod vector;

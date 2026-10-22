@@ -9,7 +9,7 @@ use pliron::r#type::{TypeHandle, Typed};
 use pliron::value::Value;
 
 use crate::attr_names;
-use crate::attributes::{CombiningKind, CombiningKindAttr, DenseArrayAttr};
+use crate::attributes::{CombiningKind, CombiningKindAttr, DenseArrayAttr, IntArrayAttr};
 use crate::dialects::set_attr;
 
 /// `vector.load`: loads a vector from a memref at the given indices.
@@ -130,6 +130,81 @@ impl MultiReductionOp {
     }
 
     /// The reduced vector.
+    pub fn result(&self, ctx: &Context) -> Value {
+        self.op.deref(ctx).get_result(0)
+    }
+}
+
+/// `vector.extract_strided_slice`: a static window of a vector.
+#[pliron_op(
+    name = "vector.extract_strided_slice",
+    format,
+    interfaces = [NOpdsInterface<1>, OneResultInterface],
+    verifier = "succ"
+)]
+pub struct ExtractStridedSliceOp;
+
+impl ExtractStridedSliceOp {
+    /// Extracts the `sizes` elements starting at `offsets` of `source`
+    /// (unit strides); `result_ty` is the window's vector type.
+    pub fn new(
+        ctx: &mut Context,
+        source: Value,
+        offsets: Vec<i64>,
+        sizes: Vec<i64>,
+        result_ty: TypeHandle,
+    ) -> Self {
+        let strides = vec![1; offsets.len()];
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![result_ty],
+            vec![source],
+            vec![],
+            0,
+        );
+        set_attr(op, ctx, &attr_names::OFFSETS, IntArrayAttr::new(offsets));
+        set_attr(op, ctx, &attr_names::SIZES, IntArrayAttr::new(sizes));
+        set_attr(op, ctx, &attr_names::STRIDES, IntArrayAttr::new(strides));
+        Self { op }
+    }
+
+    /// The window.
+    pub fn result(&self, ctx: &Context) -> Value {
+        self.op.deref(ctx).get_result(0)
+    }
+}
+
+/// `vector.extract`: the element of a vector at a constant position.
+#[pliron_op(
+    name = "vector.extract",
+    format,
+    interfaces = [NOpdsInterface<1>, OneResultInterface],
+    verifier = "succ"
+)]
+pub struct ExtractOp;
+
+impl ExtractOp {
+    /// Extracts `source[position...]`, a scalar of type `result_ty`.
+    pub fn new(
+        ctx: &mut Context,
+        source: Value,
+        position: Vec<i64>,
+        result_ty: TypeHandle,
+    ) -> Self {
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            vec![result_ty],
+            vec![source],
+            vec![],
+            0,
+        );
+        set_attr(op, ctx, &attr_names::STATIC_POSITION, DenseArrayAttr::i64(position));
+        Self { op }
+    }
+
+    /// The element.
     pub fn result(&self, ctx: &Context) -> Value {
         self.op.deref(ctx).get_result(0)
     }

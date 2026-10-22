@@ -86,16 +86,21 @@
 //!     });
 //! ```
 //!
-//! Double buffering goes through [`KernelBuilder::stream_in`], which owns
-//! the two slots and their semaphores while it streams.
+//! Double buffering goes through [`KernelBuilder::stream_in`] and
+//! [`KernelBuilder::stream_out`], which own the two slots and their
+//! semaphores while they stream.
 
 mod builder;
 mod index_map;
 mod kernel;
+mod remote;
 mod scalar;
+mod scratch;
 mod slicing;
+mod smem;
 mod spec;
 mod tile_ops;
+mod tile_shapes;
 mod values;
 
 pub use builder::{DotOptions, KernelBuilder};
@@ -103,12 +108,14 @@ pub use index_map::IndexBuilder;
 pub use kernel::{Args, Kernel, KernelDef};
 pub use mosaic_ir::attributes::{ContractPrecision, DimensionSemantics};
 pub use mosaic_ir::dialects::arith::CmpIPredicate;
+pub use remote::RemoteDma;
+pub use scratch::Scratch;
 pub use spec::{Grid, IndexMap, OperandSpec, Placement, ScratchSpec};
 pub use tile_ops::Comparison;
 pub use tpu_types::DType;
 pub use values::{
-    Carry, Dma, DmaSemaphore, DmaSemaphores, HbmRef, HbmView, Ix, Mask, Pred, Ref, Scalar,
-    ScalarArg, Tile, Vmem, VmemBuffer, VmemSlice,
+    Carry, Dma, DmaSemaphore, DmaSemaphores, FloatScalar, HbmRef, HbmView, Ix, Mask, Pred, Ref,
+    Scalar, ScalarArg, Semaphore, Semaphores, SmemRef, Tile, Vmem, VmemBuffer, VmemSlice,
 };
 
 /// Errors raised while building a kernel.

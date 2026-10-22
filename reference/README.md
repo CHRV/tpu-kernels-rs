@@ -70,6 +70,44 @@ libtpu 0.0.50 (PJRT C API 0.116), torch_tpu 0.2.0rc4.
   (`q @ k.T`: `<[1], [1], [0], [0], [0, 0, 1, 0], [], []>`) and leaves the
   `transpose_*` flags false; `precision=HIGHEST` adds
   `precision = #tpu.contract_precision<fp32>`.
+- Shapes: `x.T` is `tpu.transpose {permutation}`, `reshape` and the
+  keepdims reduction are `vector.shape_cast`, `x[0:8, 0:128]` is
+  `vector.extract_strided_slice`, `pltpu.roll` is `tpu.dynamic_rotate` (the
+  dimension is an `si32`), `take_along_axis` is `tpu.dynamic_gather` after a
+  negative-index wrap and a `[8, 128, 1]` shape-cast round trip, and
+  `x[0, 0]` is `extract_strided_slice` + `vector.extract`.
+- Bits: `%`, `//` and `>>` pick the signed or unsigned op from the dtype
+  (`remui`, `divui`, `shrui`); `~mask` is an `xori` with an `i1` splat of
+  `true`; `jnp.log2` is `log(x) * (1/ln 2)`, `jnp.exp2` is `math.exp2`;
+  `pltpu.reciprocal` is `tpu.reciprocal {approx, full_range = true}`.
+- Control flow: `pl.when` is an `scf.if` with an empty `else`, `lax.cond`
+  an `scf.if` with results; `pl.run_scoped` is a `tpu.region` holding
+  `memref.alloca` / `tpu.sem_alloc`; SMEM scalars use `memref.load` /
+  `memref.store`; scalar prefetch arrives as leading SMEM arguments, also
+  passed to every index map (`scalar_prefetch = n`, no window for them);
+  masked stores are `tpu.vector_store ... masked`.
+- Semaphores: `pl.semaphore_signal` / `_wait` / `_read` are `tpu.sem_signal`
+  / `sem_wait` / `sem_read`; the barrier semaphore is `tpu.sem_barrier`; a
+  remote DMA is `tpu.enqueue_dma` with source and target semaphores and a
+  device id, waited for twice (send, then receive). A kernel that talks to
+  other devices has `has_communication` in its custom-call config, and
+  `collective_id` when it uses the barrier.
+
+## Hardware findings of phase 6
+
+- libtpu 0.0.50 cannot legalize `arith.maxui` / `arith.minui`, and
+  canonicalizes a compare-and-select back into them. libtpu 0.0.51 (released
+  2026-10-21) compiles them but computes a **signed** max/min: with the sign
+  bit set, `maxui(0x80000000, 5)` returns 5 and `minui(0x80000000, 9)` returns
+  `0x80000000`. `tpu-kernel` therefore flips the sign bit and uses the signed
+  op; the `bitwise` example checks it with inputs that have bit 31 set, and
+  it passes on both versions.
+- Mosaic's `log2` (`ln(x) * log2(e)`) is within 9e-5 of the exact value near
+  1, `exp2` within 3e-6, the approximate reciprocal within 1.6e-5.
+- A kernel with a remote DMA and the barrier semaphore compiles for one
+  device and runs when the peer is the device itself (`examples/remote_copy`),
+  but a real peer needs a multi-device program, which `tpu-runtime` does not
+  build yet.
 
 ## Files
 
@@ -78,7 +116,7 @@ libtpu 0.0.50 (PJRT C API 0.116), torch_tpu 0.2.0rc4.
 - `mosaic/<k>.body.pretty.mlir`: deserialized, readable form.
 - `mosaic/{add,matmul,dma}.{stablehlo.mlir,body.bin}`: lowered on the TPU,
   StableHLO wrapper and raw bytecode body.
-- `mosaic/{index_map_arith,fori_loop,bf16_matmul,softmax,layernorm,causal_mask,unary_math,casts,reductions,ref_slices,double_buffer,dot_options,flash_attention}.*`:
+- `mosaic/{index_map_arith,fori_loop,bf16_matmul,softmax,layernorm,causal_mask,unary_math,casts,reductions,ref_slices,double_buffer,dot_options,flash_attention,tile_shapes,bitwise,when_else,gather_extract,run_scoped,scalar_prefetch,semaphores,masked_store,stream_out,remote_copy}.*`:
   lowered locally with `tools/mosaic/pallas_refs.py`.
 - `mosaic/hand_mul.*`: hand-written kernel, executed successfully.
 - `phase0/`: scripts run via `colab exec` during phase 0.

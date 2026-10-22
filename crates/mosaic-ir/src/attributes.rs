@@ -4,7 +4,7 @@
 //! `BoolAttr`, `TypeAttr` and `VecAttr`, whose MLIR spelling is defined in
 //! [`crate::syntax`].
 
-use pliron::builtin::types::{BF16Type, FP32Type, FP64Type};
+use pliron::builtin::types::{BF16Type, FP32Type, FP64Type, IntegerType};
 use pliron::context::Context;
 use pliron::derive::{attr_interface_impl, format, pliron_attr};
 use pliron::r#type::TypeHandle;
@@ -227,6 +227,38 @@ impl MlirAttr for DenseArrayAttr {
     }
 }
 
+/// MLIR array of 64-bit integers, e.g. `[0, 128]` (`ArrayAttr` of
+/// `IntegerAttr`s, as `vector.extract_strided_slice` takes its bounds).
+#[pliron_attr(
+    name = "mosaic.int_array",
+    format = "`[` vec($values, CharSpace(`,`)) `]`",
+    verifier = "succ"
+)]
+#[derive(PartialEq, Eq, Clone, Debug, Hash)]
+pub struct IntArrayAttr {
+    values: Vec<i64>,
+}
+
+impl IntArrayAttr {
+    /// `[v0, v1, ...]`.
+    pub fn new(values: Vec<i64>) -> Self {
+        Self { values }
+    }
+
+    /// The elements.
+    pub fn values(&self) -> &[i64] {
+        &self.values
+    }
+}
+
+#[attr_interface_impl]
+impl MlirAttr for IntArrayAttr {
+    fn mlir_syntax(&self, _ctx: &Context) -> Result<String, SyntaxError> {
+        let values: Vec<String> = self.values.iter().map(i64::to_string).collect();
+        Ok(format!("[{}]", values.join(", ")))
+    }
+}
+
 /// Semantics of a grid axis (`#tpu.dimension_semantics<...>`).
 #[format]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -377,6 +409,14 @@ impl DenseSplatAttr {
     pub fn ty(&self) -> TypeHandle {
         self.ty
     }
+
+    /// Whether the elements are `i1`, which MLIR spells `true` / `false`.
+    fn is_bool(&self, ctx: &Context) -> bool {
+        let elem = self.ty.deref(ctx).downcast_ref::<VectorType>().map(VectorType::elem);
+        elem.is_some_and(|elem| {
+            elem.deref(ctx).downcast_ref::<IntegerType>().is_some_and(|i| i.width() == 1)
+        })
+    }
 }
 
 #[attr_interface_impl]
@@ -388,6 +428,8 @@ impl MlirAttr for DenseSplatAttr {
                 SyntaxError::UnsupportedAttr("dense splat of a non-vector type".to_owned())
             })?;
             mlir_float(f64::from_bits(self.bits), FloatFormat::of(elem_ty, ctx)?)
+        } else if self.is_bool(ctx) {
+            (self.bits != 0).to_string()
         } else {
             (self.bits as i64).to_string()
         };
