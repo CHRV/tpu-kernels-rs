@@ -135,7 +135,8 @@ libtpu 0.0.50 (PJRT C API 0.116), torch_tpu 0.2.0rc4.
   0-d SMEM scratch all run (`examples/scalar_types`). `exp`/`log`/`rsqrt`
   are within 2.3e-5.
 - DMA priority 1, 2-d DMA semaphore grids (`examples/dma_options`) and
-  static HBM-to-HBM copies (`examples/hbm_copy`) run.
+  static HBM-to-HBM copies (`examples/hbm_copy`) run, and so do VMEM-to-VMEM
+  and VMEM-to/from-SMEM DMAs (`examples/local_dma`).
 - Dynamic-size views: `tpu.memref_slice` with `operandSegmentSizes =
   [1, rank, n_sizes]` gives `memref<?x128xf32>`; `tpu.enqueue_dma` and
   `tpu.wait_dma2` accept such views on both sides (`examples/dynamic_dma`: a

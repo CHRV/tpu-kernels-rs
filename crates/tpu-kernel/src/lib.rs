@@ -117,7 +117,7 @@ pub use tpu_types::DType;
 pub use values::{
     Carry, Dma, DmaOptions, DmaSemaphore, DmaSemaphoreGrid, DmaSemaphores, FloatScalar, HbmDma,
     HbmRef, HbmView, Ix, Mask, Pred, Ref, Scalar, ScalarArg, Semaphore, SemaphoreGrid, Semaphores,
-    SmemRef, Tile, UScalar, Vmem, VmemBuffer, VmemSlice,
+    SmemDma, SmemRef, Tile, UScalar, Vmem, VmemBuffer, VmemDma, VmemSlice,
 };
 
 /// Errors raised while building a kernel.

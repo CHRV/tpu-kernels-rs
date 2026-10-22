@@ -592,3 +592,20 @@ fn loop_steps_must_be_positive() {
     let result = with_refs(|k, _, _| k.fori_loop_dynamic(0, 8, 0, (), |_, _, ()| Ok(())));
     assert!(matches!(result, Err(KernelError::Grid(_))));
 }
+
+#[test]
+fn local_dmas_need_matching_shapes() {
+    let result = Kernel::builder("bad_local_dma")
+        .input(OperandSpec::vmem(spec::f32([8, 128])))
+        .output(OperandSpec::vmem(spec::f32([8, 128])))
+        .scratch(ScratchSpec::Vmem(spec::f32([8, 128])))
+        .scratch(ScratchSpec::Vmem(spec::f32([16, 128])))
+        .scratch(ScratchSpec::DmaSemaphore)
+        .build(|k, args| {
+            let (a, b) = (args.take_vmem(0)?, args.take_vmem(1)?);
+            let semaphore = args.take_semaphore(2)?;
+            let _ = k.copy_vmem(a, b, semaphore)?;
+            Ok(())
+        });
+    assert!(matches!(result, Err(KernelError::Shape(_))));
+}

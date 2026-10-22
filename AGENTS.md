@@ -219,8 +219,9 @@ each layer is a dozen PJRT calls.
   priority }` (0 or 1); `copy_hbm` copies between two HBM views;
   `ScratchSpec::DmaSemaphoreGrid(dims)` / `SemaphoreGrid(dims)` give
   multi-dimensional semaphore arrays (`dma_semaphore_grid_at`,
-  `semaphore_grid_at`). Not done: DMAs between other memory spaces (SMEM,
-  VMEM to VMEM), and Kiln's `Canonicalize` pass, which folds
+  `semaphore_grid_at`). `copy_vmem` / `wait_vmem` (VMEM to VMEM) and
+  `copy_to_smem` / `copy_from_smem` / `wait_smem` (`examples/local_dma`). Not
+  done: Kiln's `Canonicalize` pass, which folds
   `memref_slice`/`memref_squeeze` chains into SMEM loads: our `smem_load` /
   `smem_store` already index the array directly, so there is nothing to fold.
 - Known limits: SMEM operands need a grid-less kernel; `tpu-runtime` compiles

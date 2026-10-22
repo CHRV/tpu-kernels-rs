@@ -322,6 +322,28 @@ pub struct Dma {
     pub(crate) direction: Direction,
 }
 
+/// A DMA between two VMEM buffers in flight. It owns both buffers and the
+/// semaphore until [`crate::KernelBuilder::wait_vmem`] returns them.
+#[must_use = "a DMA must be waited for with KernelBuilder::wait_vmem"]
+#[derive(Debug)]
+pub struct VmemDma {
+    pub(crate) src: VmemBuffer,
+    pub(crate) dst: VmemBuffer,
+    pub(crate) semaphore: DmaSemaphore,
+}
+
+/// A DMA between a VMEM buffer and an SMEM array in flight. It owns the
+/// buffer and the semaphore until [`crate::KernelBuilder::wait_smem`]
+/// returns them.
+#[must_use = "a DMA must be waited for with KernelBuilder::wait_smem"]
+#[derive(Debug)]
+pub struct SmemDma {
+    pub(crate) buffer: VmemBuffer,
+    pub(crate) semaphore: DmaSemaphore,
+    pub(crate) smem: SmemRef,
+    pub(crate) to_smem: bool,
+}
+
 /// An HBM-to-HBM DMA in flight. It owns the semaphore until
 /// [`crate::KernelBuilder::wait_hbm`] returns it.
 #[must_use = "a DMA must be waited for with KernelBuilder::wait_hbm"]

@@ -25,7 +25,7 @@ use crate::spec::{Grid, ScratchSpec};
 use crate::tile_ops::Comparison;
 use crate::values::{
     Carry, Direction, Dma, DmaOptions, DmaSemaphore, HbmDma, HbmView, Mask, Pred, Scalar,
-    ScalarArg, Tile, Vmem, VmemBuffer,
+    ScalarArg, SmemDma, SmemRef, Tile, Vmem, VmemBuffer, VmemDma,
 };
 
 fn check_priority(options: DmaOptions) -> Result<(), KernelError> {
@@ -596,6 +596,80 @@ impl<'a> KernelBuilder<'a> {
         self.push(op);
         self.dmas_in_flight += 1;
         Ok(HbmDma { semaphore, src, dst })
+    }
+
+    /// Starts copying the VMEM buffer `src` into `dst`, which must have its
+    /// shape. Both are unusable until [`Self::wait_vmem`] returns them.
+    pub fn copy_vmem(
+        &mut self,
+        src: VmemBuffer,
+        dst: VmemBuffer,
+        semaphore: DmaSemaphore,
+    ) -> Result<VmemDma, KernelError> {
+        self.check_dma_shapes(src.memref_ty, dst.memref_ty)?;
+        let op = EnqueueDmaOp::new(self.ctx, src.access.value, dst.access.value, semaphore.value);
+        self.push(op);
+        self.dmas_in_flight += 1;
+        Ok(VmemDma { src, dst, semaphore })
+    }
+
+    /// Waits for `dma` and gives back its buffers (source, destination) and
+    /// semaphore.
+    pub fn wait_vmem(&mut self, dma: VmemDma) -> (VmemBuffer, VmemBuffer, DmaSemaphore) {
+        let op = WaitDma2Op::new(
+            self.ctx,
+            dma.semaphore.value,
+            dma.src.access.value,
+            dma.dst.access.value,
+        );
+        self.push(op);
+        self.dmas_in_flight -= 1;
+        (dma.src, dma.dst, dma.semaphore)
+    }
+
+    /// Starts copying the VMEM buffer `src` into the SMEM array `dst`, which
+    /// must have its shape. `src` is unusable until [`Self::wait_smem`]
+    /// returns it.
+    pub fn copy_to_smem(
+        &mut self,
+        src: VmemBuffer,
+        dst: &SmemRef,
+        semaphore: DmaSemaphore,
+    ) -> Result<SmemDma, KernelError> {
+        self.check_dma_shapes(src.memref_ty, dst.memref_ty)?;
+        let op = EnqueueDmaOp::new(self.ctx, src.access.value, dst.value, semaphore.value);
+        self.push(op);
+        self.dmas_in_flight += 1;
+        Ok(SmemDma { buffer: src, semaphore, smem: *dst, to_smem: true })
+    }
+
+    /// Starts copying the SMEM array `src` into the VMEM buffer `dst`, which
+    /// must have its shape. `dst` is unusable until [`Self::wait_smem`]
+    /// returns it.
+    pub fn copy_from_smem(
+        &mut self,
+        src: &SmemRef,
+        dst: VmemBuffer,
+        semaphore: DmaSemaphore,
+    ) -> Result<SmemDma, KernelError> {
+        self.check_dma_shapes(src.memref_ty, dst.memref_ty)?;
+        let op = EnqueueDmaOp::new(self.ctx, src.value, dst.access.value, semaphore.value);
+        self.push(op);
+        self.dmas_in_flight += 1;
+        Ok(SmemDma { buffer: dst, semaphore, smem: *src, to_smem: false })
+    }
+
+    /// Waits for `dma` and gives back its buffer and semaphore.
+    pub fn wait_smem(&mut self, dma: SmemDma) -> (VmemBuffer, DmaSemaphore) {
+        let (src, dst) = if dma.to_smem {
+            (dma.buffer.access.value, dma.smem.value)
+        } else {
+            (dma.smem.value, dma.buffer.access.value)
+        };
+        let op = WaitDma2Op::new(self.ctx, dma.semaphore.value, src, dst);
+        self.push(op);
+        self.dmas_in_flight -= 1;
+        (dma.buffer, dma.semaphore)
     }
 
     /// Waits for `dma` and gives back its semaphore.

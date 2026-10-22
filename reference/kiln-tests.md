@@ -27,6 +27,6 @@ feature, not that the IR text is identical. Many Kiln checks are C++-only
 | e2e TileAndScalarControlFlowOperations | covered | `control_flow`, `fori_loop` |
 | e2e GridKernelWithHbmAndDma | covered | `dma_options`, `double_buffer` |
 
-Left out on purpose: DMAs between SMEM or VMEM refs, Kiln's operator
+Left out on purpose: Kiln's operator
 overloads, and the `EXPECT_DEATH` messages (our errors are `KernelError`
 values, tested in `tests/errors.rs`).
