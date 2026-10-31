@@ -273,6 +273,7 @@ pub fn delta_chunk(eps: f32) -> Result<Kernel, KernelError> {
                 DotOptions { precision: Some(ContractPrecision::Fp32), ..DotOptions::default() };
             let by_transpose = DotOptions { transpose_rhs: true, ..precise };
             let transposed_lhs = DotOptions { transpose_lhs: true, ..precise };
+            let levels = inverse_levels(b, rows, columns, c)?;
             for h in 0..DELTA_HEADS {
                 // The causal convolution of the head's query, key and value
                 // columns, and their part of the new convolution state.
@@ -312,15 +313,7 @@ pub fn delta_chunk(eps: f32) -> Result<Kernel, KernelError> {
                 let interactions = b.mul(interactions, decay)?;
                 let interactions = b.neg(interactions)?;
                 let a = b.select_tiles(strictly_lower, interactions, zero)?;
-                // (I - A)^-1 = (I + A)(I + A^2)(I + A^4)...: A is nilpotent,
-                // A^128 = 0.
-                let mut inverse = b.add(identity, a)?;
-                let mut power = a;
-                for _ in 1..7 {
-                    power = b.dot_with(power, power, precise)?;
-                    let product = b.dot_with(inverse, power, precise)?;
-                    inverse = b.add(inverse, product)?;
-                }
+                let inverse = unit_lower_inverse(b, a, &levels, identity, precise)?;
                 let corrected_values = b.dot_with(inverse, v_beta, precise)?;
                 let growth = b.exp(cumulative)?;
                 let decayed_keys = b.mul(k_beta, growth)?;
@@ -374,6 +367,56 @@ pub fn delta_chunk(eps: f32) -> Result<Kernel, KernelError> {
             }
             Ok(())
         })
+}
+
+/// For each block size `s = 1, 2, 4, ..., c / 2`, the positions `(i, j)`
+/// where row `i` lies in the second `s`-block of a `2s`-block and column `j`
+/// in its first: where [`unit_lower_inverse`] joins two inverted blocks.
+fn inverse_levels(
+    b: &mut KernelBuilder<'_>,
+    rows: Tile,
+    columns: Tile,
+    c: i64,
+) -> Result<Vec<tpu_kernel::Mask>, KernelError> {
+    let mut levels = Vec::new();
+    let one = b.splat(1.0, rows)?;
+    let mut shift = 0;
+    while (1 << shift) < c {
+        let amount = b.splat(f64::from(shift), rows)?;
+        let row_block = b.shift_right(rows, amount)?;
+        let column_block = b.shift_right(columns, amount)?;
+        let parity = b.bit_and(row_block, one)?;
+        let second = b.compare_tiles(parity, Comparison::Eq, one)?;
+        let previous = b.sub(row_block, one)?;
+        let first = b.compare_tiles(column_block, Comparison::Eq, previous)?;
+        levels.push(b.mask_and(second, first)?);
+        shift += 1;
+    }
+    Ok(levels)
+}
+
+/// `(I - a)^-1` for a strictly lower triangular `a`, by recursive halving:
+/// with the diagonal `s`-blocks inverted (`d`), the `2s`-blocks are
+/// `[[T1, 0], [T2 a21 T1, T2]]`, that is `d + d e d` where `e` is `a` on the
+/// positions of `levels[log2 s]`. Every intermediate is a block of the
+/// inverse, unlike the powers of `a` in `(I + a)(I + a^2)...`, which can
+/// grow far beyond `f32` when keys repeat.
+fn unit_lower_inverse(
+    b: &mut KernelBuilder<'_>,
+    a: Tile,
+    levels: &[tpu_kernel::Mask],
+    identity: Tile,
+    precise: DotOptions,
+) -> Result<Tile, KernelError> {
+    let zero = b.splat(0.0, a)?;
+    let mut inverse = identity;
+    for &level in levels {
+        let joining = b.select_tiles(level, a, zero)?;
+        let left = b.dot_with(inverse, joining, precise)?;
+        let product = b.dot_with(left, inverse, precise)?;
+        inverse = b.add(inverse, product)?;
+    }
+    Ok(inverse)
 }
 
 /// `silu(sum_j taps[j] * x[t - 3 + j])` for each row `t` of the chunk `x`,

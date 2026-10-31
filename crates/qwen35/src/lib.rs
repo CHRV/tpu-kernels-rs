@@ -9,10 +9,12 @@ mod config;
 mod error;
 pub mod kernels;
 mod model;
+mod sampling;
 mod tokenizer;
 
 pub use checkpoint::Checkpoint;
 pub use config::{Config, LayerKind};
 pub use error::{Error, Result};
-pub use model::{Model, State};
+pub use model::{CHUNK, GenerateOptions, Generation, Hidden, Model, State};
+pub use sampling::Sampling;
 pub use tokenizer::Tokenizer;

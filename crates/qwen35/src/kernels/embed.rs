@@ -112,3 +112,29 @@ pub fn embed_chunk(chunk: i64, vocab: i64, width: i64) -> Result<Kernel, KernelE
             b.store(&out, updated)
         })
 }
+
+/// Rows `first..first + ROWS` of a chunk `f32[chunk, width]` (wrapping
+/// past its end), as `f32[ROWS, width]`: with `first` the last token of a
+/// prompt, row 0 is that token, ready for the one-token kernels.
+///
+/// The scalar-prefetch input is `s32[1] = [first]`.
+pub fn take_rows(chunk: i64, width: i64) -> Result<Kernel, KernelError> {
+    if chunk % ROWS != 0 {
+        return Err(KernelError::Shape(format!("a chunk of {chunk} rows is not whole tiles")));
+    }
+    Kernel::builder("take_rows")
+        .scalar_prefetch(spec::s32([1]))
+        .input(OperandSpec::vmem(spec::f32([chunk, width])))
+        .output(OperandSpec::vmem(spec::f32([ROWS, width])))
+        .build(move |b, args| {
+            let prefetch = args.prefetch(0)?;
+            let first = b.smem_load(&prefetch, &[0.into()])?;
+            let x = b.load(&args.input(0)?)?;
+            // Rolling by `chunk - first` brings row `first` to row 0.
+            let shift = b.isub(chunk as i32, first);
+            let shift = b.irem(shift, chunk as i32);
+            let rolled = b.roll(x, shift, 0)?;
+            let head = b.slice(rolled, &[0, 0], &[ROWS, width])?;
+            b.store(&args.output(0)?, head)
+        })
+}

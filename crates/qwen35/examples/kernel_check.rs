@@ -171,7 +171,7 @@ fn embed_chunk_case() -> Result<Case, Failure> {
 }
 
 /// The rotation of `position` on the first 128 lanes of a head, in the
-/// layout `attention_decode` takes: `cos`, `-sin` (lanes below 32), `sin`
+/// layout `attention_chunk` takes: `cos`, `-sin` (lanes below 32), `sin`
 /// (lanes 32 to 63).
 fn rotation(position: usize, theta: f64) -> [Vec<f32>; 3] {
     let angle = |lane: usize| position as f64 * theta.powf(-2.0 * (lane % 32) as f64 / 64.0);
@@ -208,80 +208,6 @@ fn rope(x: &mut [f64], position: usize, theta: f64) {
     }
 }
 
-fn attention_case() -> Result<Case, Failure> {
-    let (cache_len, position, eps, theta) = (256usize, 37usize, 1e-6f32, 1e7f64);
-    let (rows, heads, kv_heads, hd) = (ROWS as usize, 8usize, 2usize, 256usize);
-    let qg = pseudo_random(rows * heads * 2 * hd, 10, 2.0);
-    let k = pseudo_random(rows * kv_heads * hd, 11, 2.0);
-    let v = pseudo_random(rows * kv_heads * hd, 12, 1.0);
-    let q_norm: Vec<f32> = pseudo_random(hd, 13, 0.5).iter().map(|x| 1.0 + x).collect();
-    let k_norm: Vec<f32> = pseudo_random(hd, 14, 0.5).iter().map(|x| 1.0 + x).collect();
-    let k_cache = pseudo_random(cache_len * kv_heads * hd, 15, 1.0);
-    let v_cache = pseudo_random(cache_len * kv_heads * hd, 16, 1.0);
-    let width = kv_heads * hd;
-
-    // The caches after the step: the current token (row 0 of `k`, `v`) at
-    // `position`.
-    let mut new_k_cache = k_cache.clone();
-    let mut new_v_cache = v_cache.clone();
-    for g in 0..kv_heads {
-        let mut key = head_norm(&k[g * hd..(g + 1) * hd], &k_norm, f64::from(eps));
-        rope(&mut key, position, theta);
-        for i in 0..hd {
-            new_k_cache[position * width + g * hd + i] = key[i] as f32;
-            new_v_cache[position * width + g * hd + i] = v[g * hd + i];
-        }
-    }
-    let mut out = vec![0.0f32; rows * heads * hd];
-    for r in 0..rows {
-        for h in 0..heads {
-            let g = h / (heads / kv_heads);
-            let base = r * heads * 2 * hd + h * 2 * hd;
-            let mut q = head_norm(&qg[base..base + hd], &q_norm, f64::from(eps));
-            rope(&mut q, position, theta);
-            let gate = &qg[base + hd..base + 2 * hd];
-            let scores: Vec<f64> = (0..=position)
-                .map(|j| {
-                    let key = &new_k_cache[j * width + g * hd..j * width + (g + 1) * hd];
-                    q.iter().zip(key).map(|(a, &b)| a * f64::from(b)).sum::<f64>()
-                        / (hd as f64).sqrt()
-                })
-                .collect();
-            let max = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
-            let total: f64 = weights.iter().sum();
-            for i in 0..hd {
-                let value: f64 = (0..=position)
-                    .map(|j| weights[j] / total * f64::from(new_v_cache[j * width + g * hd + i]))
-                    .sum();
-                let sigmoid = 1.0 / (1.0 + (-f64::from(gate[i])).exp());
-                out[r * heads * hd + h * hd + i] = (value * sigmoid) as f32;
-            }
-        }
-    }
-    let [cos, sin_lo, sin_hi] = rotation(position, theta);
-    let rotation = |values: &[f32]| HostArray::f32([ROWS, 128], values);
-    Ok(Case {
-        name: "attention_decode",
-        kernel: kernels::attention_decode(cache_len as i64, eps)?,
-        inputs: vec![
-            HostArray::s32([1], &[position as i32])?,
-            HostArray::f32([ROWS, (heads * 2 * hd) as i64], &qg)?,
-            HostArray::f32([ROWS, width as i64], &k)?,
-            HostArray::f32([ROWS, width as i64], &v)?,
-            HostArray::f32([1, hd as i64], &q_norm)?,
-            HostArray::f32([1, hd as i64], &k_norm)?,
-            rotation(&cos)?,
-            rotation(&sin_lo)?,
-            rotation(&sin_hi)?,
-            HostArray::f32([cache_len as i64, width as i64], &k_cache)?,
-            HostArray::f32([cache_len as i64, width as i64], &v_cache)?,
-        ],
-        expected: vec![out, new_k_cache, new_v_cache],
-        tolerance: 1e-4,
-    })
-}
-
 /// [`rotation`] for each of `positions`, one row each.
 fn rotation_rows(positions: &[usize], theta: f64) -> [Vec<f32>; 3] {
     let mut tables = [Vec::new(), Vec::new(), Vec::new()];
@@ -296,8 +222,8 @@ fn rotation_rows(positions: &[usize], theta: f64) -> [Vec<f32>; 3] {
 
 /// `attention_chunk` of `count` tokens at `start` (a chunk of `chunk` rows)
 /// over caches of `cache_len` rows, against a host computation. Padding rows
-/// are checked too: row `r` attends to the cache rows `0..=start + r` among
-/// the blocks the kernel reads.
+/// are checked too: row `r` attends to the cache rows up to `start + r`, and
+/// not past the last token.
 fn attention_chunk_case(
     name: &'static str,
     chunk: usize,
@@ -307,7 +233,6 @@ fn attention_chunk_case(
 ) -> Result<Case, Failure> {
     let (eps, theta) = (1e-6f32, 1e7f64);
     let (heads, kv_heads, hd) = (8usize, 2usize, 256usize);
-    let block = kernels::CACHE_BLOCK as usize;
     let seed = (start * 7 + count) as u64;
     let qg = pseudo_random(chunk * heads * 2 * hd, 60 + seed, 2.0);
     let k = pseudo_random(chunk * kv_heads * hd, 61 + seed, 2.0);
@@ -332,7 +257,7 @@ fn attention_chunk_case(
             }
         }
     }
-    let last_key = (start + count).div_ceil(block) * block - 1;
+    let last_key = start + count - 1;
     let mut out = vec![0.0f32; chunk * heads * hd];
     for r in 0..chunk {
         let position = start + r;
@@ -561,16 +486,21 @@ fn delta_token(
 }
 
 /// `delta_chunk` on `count` tokens (and padding rows), against the delta
-/// rule applied token by token.
-fn delta_chunk_case(name: &'static str, count: usize) -> Result<Case, Failure> {
+/// rule applied token by token. With `repeated`, every token is the same,
+/// with `beta` near 1: keys that repeat are where an unstable in-chunk
+/// inverse breaks down.
+fn delta_chunk_case(name: &'static str, count: usize, repeated: bool) -> Result<Case, Failure> {
     let (chunk, heads, hd, conv) = (kernels::DELTA_CHUNK as usize, 16usize, 128usize, 6144usize);
     let section = heads * hd;
     let tokens: Vec<DeltaInputs> = (0..chunk as u64)
-        .map(|t| DeltaInputs {
-            x: pseudo_random(conv, 100 + t, 2.0),
-            z: pseudo_random(section, 300 + t, 2.0),
-            b: pseudo_random(128, 500 + t, 3.0),
-            a: pseudo_random(128, 700 + t, 3.0),
+        .map(|t| {
+            let seed = if repeated { 0 } else { t };
+            DeltaInputs {
+                x: pseudo_random(conv, 100 + seed, 2.0),
+                z: pseudo_random(section, 300 + seed, 2.0),
+                b: if repeated { vec![4.0; 128] } else { pseudo_random(128, 500 + t, 3.0) },
+                a: if repeated { vec![-6.0; 128] } else { pseudo_random(128, 700 + t, 3.0) },
+            }
         })
         .collect();
     let params = DeltaParams {
@@ -683,15 +613,15 @@ fn cases() -> Result<Vec<Case>, Failure> {
         linear_case("linear_residual_chunk", 128, 6144, 2048, true)?,
         swiglu_case("swiglu", ROWS as usize)?,
         swiglu_case("swiglu_chunk", 128)?,
-        attention_case()?,
         attention_chunk_case("attention_chunk_decode", 16, 512, 300, 1)?,
         attention_chunk_case("attention_chunk_prefill", 128, 512, 0, 128)?,
         attention_chunk_case("attention_chunk_partial", 128, 512, 128, 37)?,
         attention_chunk_case("attention_chunk_two", 16, 512, 141, 2)?,
         delta_case()?,
-        delta_chunk_case("delta_chunk_full", 128)?,
-        delta_chunk_case("delta_chunk_partial", 37)?,
-        delta_chunk_case("delta_chunk_two", 2)?,
+        delta_chunk_case("delta_chunk_full", 128, false)?,
+        delta_chunk_case("delta_chunk_partial", 37, false)?,
+        delta_chunk_case("delta_chunk_two", 2, false)?,
+        delta_chunk_case("delta_chunk_repeated", 128, true)?,
         pick_case("argmax", ROWS as usize, 248_320, None)?,
         pick_case("argmax_chunk", 128, 24_832, None)?,
         pick_case("sample", ROWS as usize, 248_320, Some((kernels::sample_key(7, 3), 0.8)))?,

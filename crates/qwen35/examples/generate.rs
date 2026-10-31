@@ -1,22 +1,27 @@
-//! Greedy generation from a prompt, on the TPU named by `TPU_LIBRARY_PATH`.
+//! Generation from a prompt, on the TPU named by `TPU_LIBRARY_PATH`.
 //!
 //! ```text
 //! generate DIR "The capital of France is" [--tokens 16] [--max-len 256]
+//!     [--temperature T [--top-k K] [--top-p P] [--seed S]] [--stepwise]
+//! generate DIR --prompts tools/qwen35/prompts.txt [...]
 //! ```
 //!
-//! Prints the new token ids, the text, and the five best logits of the
-//! first new token, the format `tools/qwen35/reference.py` prints too.
+//! Greedy by default. Prints the new token ids, the text, and the five best
+//! logits of the first new token, the format `tools/qwen35/reference.py`
+//! prints too. `--stepwise` reads the prompt one token at a time instead of
+//! in chunks, which must give the same tokens.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::str::FromStr;
 use std::time::Instant;
 
-use qwen35::{Model, Tokenizer};
+use qwen35::{GenerateOptions, Model, Sampling, Tokenizer};
 use tpu_runtime::Runtime;
 
 type Failure = Box<dyn std::error::Error>;
 
-fn flag(args: &[String], name: &str, default: usize) -> usize {
+fn flag<T: FromStr>(args: &[String], name: &str, default: T) -> T {
     args.iter()
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1))
@@ -24,31 +29,73 @@ fn flag(args: &[String], name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// `(new tokens, prompt)` pairs: the prompt argument, or the lines of the
+/// `--prompts` file (`NEW_TOKENS<TAB>PROMPT`, `#` for comments).
+fn prompts(args: &[String]) -> Result<Vec<(usize, String)>, Failure> {
+    let Some(file) = args.iter().position(|a| a == "--prompts").and_then(|i| args.get(i + 1))
+    else {
+        let prompt = args.get(1).ok_or("usage: generate DIR PROMPT")?;
+        return Ok(vec![(flag(args, "--tokens", 16), prompt.clone())]);
+    };
+    let mut prompts = Vec::new();
+    for line in std::fs::read_to_string(file)?.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (tokens, prompt) = line.split_once('\t').ok_or("a prompt line needs a tab")?;
+        prompts.push((tokens.parse()?, prompt.to_owned()));
+    }
+    Ok(prompts)
+}
+
 fn run() -> Result<(), Failure> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dir = PathBuf::from(args.first().ok_or("usage: generate DIR PROMPT")?);
-    let prompt = args.get(1).ok_or("usage: generate DIR PROMPT")?;
-    let (new_tokens, max_len) = (flag(&args, "--tokens", 16), flag(&args, "--max-len", 256));
+    let max_len = flag(&args, "--max-len", 256usize);
+    let mut options = GenerateOptions {
+        max_new: flag(&args, "--tokens", 16),
+        sampling: Sampling {
+            temperature: flag(&args, "--temperature", 0.0),
+            top_k: flag(&args, "--top-k", 0),
+            top_p: flag(&args, "--top-p", 1.0),
+            seed: flag(&args, "--seed", 0),
+        },
+        chunked_prompt: !args.iter().any(|a| a == "--stepwise"),
+    };
 
     let tokenizer = Tokenizer::from_dir(&dir)?;
-    let ids = tokenizer.encode(prompt)?;
     let started = Instant::now();
     let model = Model::load(Runtime::from_env()?, &dir, max_len)?;
     println!("loaded in {:.1}s", started.elapsed().as_secs_f32());
+    for (new_tokens, prompt) in prompts(&args)? {
+        println!("=== prompt: {}", prompt.chars().take(60).collect::<String>());
+        options.max_new = new_tokens;
+        report(&model, &tokenizer, &tokenizer.encode(&prompt)?, &options)?;
+    }
+    Ok(())
+}
 
-    let started = Instant::now();
-    let (tokens, first) = model.generate(&ids, new_tokens)?;
-    let seconds = started.elapsed().as_secs_f32();
+fn report(
+    model: &Model,
+    tokenizer: &Tokenizer,
+    ids: &[u32],
+    options: &GenerateOptions,
+) -> Result<(), Failure> {
+    let generation = model.generate(ids, options)?;
+    let tokens = &generation.tokens;
+    let prompt_ms = 1000.0 * generation.prompt_time.as_secs_f32();
+    let decode_ms = 1000.0 * generation.decode_time.as_secs_f32();
     println!(
-        "{} prompt + {} new tokens in {seconds:.2}s ({:.1} ms per token)",
+        "{} prompt tokens in {prompt_ms:.1} ms; {} new tokens, {:.1} ms per token after the first",
         ids.len(),
         tokens.len(),
-        1000.0 * seconds / (ids.len() + tokens.len()) as f32
+        decode_ms / tokens.len().saturating_sub(1).max(1) as f32
     );
     println!("prompt ids: {ids:?}");
     println!("tokens: {tokens:?}");
-    println!("text: {:?}", tokenizer.decode(&tokens)?);
-    let mut ranked: Vec<(usize, f32)> = first.iter().copied().enumerate().collect();
+    println!("text: {:?}", tokenizer.decode(tokens)?);
+    let mut ranked: Vec<(usize, f32)> =
+        generation.first_logits.iter().copied().enumerate().collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
     let top: Vec<String> = ranked.iter().take(5).map(|(i, v)| format!("{i}:{v:.3}")).collect();
     println!("top5: {}", top.join(" "));

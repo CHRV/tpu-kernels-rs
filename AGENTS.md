@@ -23,7 +23,7 @@ tpu-kernel ──► mosaic-ir ──► mosaic-export ──► tpu-hlo ──�
 | `mosaic-export` | pliron module → `stable_mosaic.`-prefixed generic MLIR | mosaic-ir |
 | `tpu-kernel` | Kiln-shaped authoring API (`Kernel`, `Ref`, `Tile`) | mosaic-ir, tpu-types |
 | `tpu-runtime` | `lower` (no TPU), `Runtime::compile` / `run`, `compile_replicated` / `run_replicated` for several cores, and `DeviceArray` / `run_device` for arrays that stay in TPU memory | all of the above |
-| `qwen35` | Qwen3.5-2B text model: checkpoint, tokenizer, kernels, decoding loop | tpu-kernel, tpu-runtime, tpu-types |
+| `qwen35` | Qwen3.5-2B: checkpoint, tokenizer, kernels, chunked prompt reading, generation | tpu-kernel, tpu-runtime, tpu-types |
 
 Two independent stacks meet only in `tpu-runtime`: the **IR stack**
 (`mosaic-ir`, `mosaic-export`, `tpu-kernel`) and the **execution stack**
@@ -83,28 +83,45 @@ not import `jax` in the session's kernel before running a Rust binary.
 ## Qwen3.5-2B (qwen35)
 
 The model runs end to end on a v5e: the 24 layers (18 Gated DeltaNet, 6 gated
-attention), greedy decoding, batch 1, text only, `bf16` weights and `f32`
-activations. Greedy tokens match Hugging Face transformers (float32, CPU)
-over 64 tokens, with logits within 0.02. About 43 ms per token: every token,
-prompt included, goes through the decoding step (no prefill kernel yet), and
-each layer is a dozen PJRT calls.
+attention), batch 1, text only, `bf16` weights and `f32` activations. Greedy
+tokens match Hugging Face transformers (float32, CPU) on the prompts of
+`tools/qwen35/prompts.txt` (64 and 48 new tokens, one prompt of 364 tokens),
+with logits within 0.02, whether the prompt is read in chunks or token by
+token. A prompt is read 128 tokens per pass (364 tokens in 120 ms); each new
+token takes about 37 ms, at any `max_len` (8192 runs): each layer is a dozen
+PJRT calls.
 
-- `kernels/`: `embed`, `rmsnorm`, `linear` (with residual), `swiglu`,
-  `attention_decode`, `delta_step`. Activations are `f32[16, width]` with the
-  token repeated on every row (16 is the `bf16` tile height).
+- `kernels/`:
+  - one token, copied on 16 rows (`f32[16, width]`, 16 being the `bf16` tile
+    height): `embed`, `delta_step`;
+  - a chunk of 128 tokens, one per row: `embed_chunk`, `delta_chunk` (the
+    chunked Gated DeltaNet of transformers; the in-chunk inverse `(I - A)^-1`
+    is built by recursive halving, since the powers of `A` overflow `f32` when
+    keys repeat), `take_rows` (the last token of a chunk, for the logits);
+  - both: `rmsnorm`, `linear` (with residual), `swiglu` (row count given),
+    `attention_chunk` (`count` tokens at `start`; the key-value caches stay in
+    HBM, aliased in and out and written one row per DMA, and are read 128
+    rows at a time with a running softmax, up to the last token only);
+  - `pick`: per-row argmax, or a Gumbel-max sample of `softmax(logits / T)`
+    with noise from a hash of `(key, row, index)` that `uniform_host`
+    reproduces.
   `reference/` has no golden files for them: `examples/kernel_check.rs` checks
   each against a host computation.
-- `Model::load(runtime, dir, max_len)`, `Model::step`, `Model::generate`.
+- `Model::load(runtime, dir, max_len)` (`max_len` a multiple of 128),
+  `Model::read` (a prompt, in chunks), `Model::step` (one token), `logits`,
+  `choose`, `generate` with `GenerateOptions` and `Sampling` (temperature,
+  top-k, top-p, seed: greedy and plain temperature run on the device, top-k
+  and top-p on the host, from the logits).
 - Checks:
   - `scripts/verify-examples.sh` also verifies the Mosaic of every kernel;
   - `scripts/colab-run-example.sh tpu qwen35 kernel_check "run"` runs them;
-  - `generate DIR "prompt" --tokens N` against
-    `tools/qwen35/reference.py DIR "prompt" N` (run on the VM, which has
-    torch and transformers; the checkpoint is
-    `huggingface_hub.snapshot_download("Qwen/Qwen3.5-2B")`).
-- Not done: prefill of many tokens at once (chunked Gated DeltaNet), the
-  vision tower, multi-token prediction, sampling, `max_len` above the `f32`
-  cache budget, argmax on the device.
+  - `scripts/colab-qwen35.sh tpu` downloads the checkpoint to
+    `/content/Qwen3.5-2B` and uploads `tools/qwen35`; then
+    `generate /content/Qwen3.5-2B --prompts /content/qwen35-tools/qwen35/prompts.txt
+    --max-len 1024` (add `--stepwise` to read prompts token by token), and
+    `colab exec -s tpu -f tools/qwen35/run_reference.py` for transformers on
+    the same prompts (after the Rust runs: the TPU takes one process).
+- Not done: the vision tower, multi-token prediction.
 
 ## Authoring API (tpu-kernel)
 
