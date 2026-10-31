@@ -153,6 +153,15 @@ libtpu 0.0.50 (PJRT C API 0.116), torch_tpu 0.2.0rc4.
 - Conversions follow `_convert_element_type_lowering_rule` (`narrow_casts`
   golden); `trunci` carries `overflowFlags = #arith.overflow<none>`.
 
+- Aliasing: `pallas_call(input_output_aliases={1: 1})` under
+  `jax.jit(donate_argnums=(1,))` puts `tf.aliasing_output = 1 : i32` on
+  `@main`'s argument and `output_operand_aliases =
+  [#stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index =
+  1, operand_tuple_indices = []>]` on the custom call (`output_tuple_indices =
+  []` for a single result). PJRT donates aliased arguments unless they are in
+  `non_donatable_input_indices`; a kept one is copied into the output. A
+  one-row DMA into an `f32` HBM array at row 5 works (`examples/cache_update`).
+
 ## Files
 
 - `mosaic/<k>.body.generic.mlir`: serialized body in generic form, the

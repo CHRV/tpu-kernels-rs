@@ -79,6 +79,7 @@ pub fn lower_for(
     );
     call.has_communication = kernel.has_communication();
     call.collective_id = kernel.collective_id();
+    call.aliases = kernel.aliases().to_vec();
     let stablehlo = call.to_stablehlo(&format!("{}_module", kernel.name()));
     Ok(Lowered { mosaic, stablehlo })
 }
@@ -222,6 +223,7 @@ impl Runtime {
             executable,
             inputs: inputs.to_vec(),
             outputs: outputs.to_vec(),
+            aliases: kernel.aliases().to_vec(),
             lowered,
         })
     }
@@ -234,7 +236,32 @@ pub struct CompiledKernel {
     executable: LoadedExecutable,
     inputs: Vec<TensorSpec>,
     outputs: Vec<TensorSpec>,
+    aliases: Vec<(usize, usize)>,
     lowered: Lowered,
+}
+
+/// An input of [`CompiledKernel::call`].
+pub enum Arg<'a> {
+    /// The array stays valid. An output aliased to it starts from a copy.
+    Keep(&'a DeviceArray),
+    /// The array gives its memory to the output aliased to it: nothing is
+    /// copied, and the array is consumed. Only aliased inputs can be donated.
+    Donate(DeviceArray),
+}
+
+impl<'a> From<&'a DeviceArray> for Arg<'a> {
+    fn from(array: &'a DeviceArray) -> Self {
+        Arg::Keep(array)
+    }
+}
+
+impl Arg<'_> {
+    fn array(&self) -> &DeviceArray {
+        match self {
+            Arg::Keep(array) => array,
+            Arg::Donate(array) => array,
+        }
+    }
 }
 
 impl CompiledKernel {
@@ -307,6 +334,40 @@ impl CompiledKernel {
                     .map(|(buffer, spec)| DeviceArray { buffer, spec: spec.clone() })
                     .collect()
             })
+            .collect())
+    }
+
+    /// Runs the kernel on one core, donating the inputs marked
+    /// [`Arg::Donate`]: their outputs (see [`tpu_kernel::KernelDef::alias`])
+    /// are written in place, which is how a cache is updated without
+    /// copying it.
+    pub fn call(&self, inputs: Vec<Arg<'_>>) -> Result<Vec<DeviceArray>> {
+        if self.devices.len() != 1 {
+            return Err(Error::Arguments("`call` runs kernels compiled for one core".to_owned()));
+        }
+        let mut donated = Vec::new();
+        for (i, input) in inputs.iter().enumerate() {
+            if matches!(input, Arg::Donate(_)) {
+                if !self.aliases.iter().any(|&(operand, _)| operand == i) {
+                    return Err(Error::Arguments(format!(
+                        "input {i} is donated but no output is aliased to it"
+                    )));
+                }
+                donated.push(i);
+            }
+        }
+        let arrays: Vec<&DeviceArray> = inputs.iter().map(Arg::array).collect();
+        self.check_inputs(&arrays)?;
+        let buffers: Vec<&tpu_pjrt::Buffer> = arrays.iter().map(|a| &a.buffer).collect();
+        let mut outputs = self.executable.execute_donating(&[buffers], &donated)?;
+        // The donated arrays are dropped here, after the execution consumed
+        // them.
+        drop(inputs);
+        Ok(outputs
+            .remove(0)
+            .into_iter()
+            .zip(&self.outputs)
+            .map(|(buffer, spec)| DeviceArray { buffer, spec: spec.clone() })
             .collect())
     }
 

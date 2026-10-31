@@ -57,8 +57,21 @@ impl LoadedExecutable {
     /// Runs the program on `arguments.len()` devices, one replica each:
     /// `arguments[r]` are the buffers of replica `r`, which must live on that
     /// replica's device. Returns the outputs of every replica, after all of
-    /// them completed.
+    /// them completed. No argument is donated: an output aliased to an input
+    /// gets a copy of it.
     pub fn execute_replicated(&self, arguments: &[Vec<&Buffer>]) -> Result<Vec<Vec<Buffer>>> {
+        self.execute_donating(arguments, &[])
+    }
+
+    /// Like [`Self::execute_replicated`], but the arguments at the positions
+    /// in `donated` give their memory to the outputs aliased to them, which
+    /// avoids a copy. A donated buffer is deleted by the execution: the
+    /// caller must not use it afterwards (PJRT reports an error if it does).
+    pub fn execute_donating(
+        &self,
+        arguments: &[Vec<&Buffer>],
+        donated: &[usize],
+    ) -> Result<Vec<Vec<Buffer>>> {
         let plugin = &self.client.plugin.inner;
         let num_outputs = self.num_outputs()?;
         let devices = arguments.len();
@@ -72,8 +85,13 @@ impl LoadedExecutable {
         let output_lists: Vec<*mut *mut sys::PJRT_Buffer> =
             outputs.iter_mut().map(|list| list.as_mut_ptr()).collect();
         let mut complete_events: Vec<*mut sys::PJRT_Event> = vec![ptr::null_mut(); devices];
+        // PJRT donates every aliased argument unless told otherwise.
+        let kept: Vec<i64> =
+            (0..num_args).filter(|i| !donated.contains(i)).map(|i| i as i64).collect();
         let mut options = sys::PJRT_ExecuteOptions {
             struct_size: sys::PJRT_ExecuteOptions_STRUCT_SIZE as usize,
+            non_donatable_input_indices: kept.as_ptr(),
+            num_non_donatable_input_indices: kept.len(),
             ..Default::default()
         };
         let mut args = sys::PJRT_LoadedExecutable_Execute_Args {

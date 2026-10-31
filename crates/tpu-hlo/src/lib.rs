@@ -36,6 +36,11 @@ pub struct MosaicCall {
     /// Id of the barrier semaphore shared by the devices of a kernel that
     /// uses one (Pallas' `collective_id`).
     pub collective_id: Option<u32>,
+    /// Pairs `(operand, result)`: the result reuses the operand's buffer
+    /// (Pallas' `input_output_aliases`). The operand is also marked as
+    /// donated to that result in `@main`, as `jax.jit(donate_argnums=...)`
+    /// does, so that XLA need not copy it.
+    pub aliases: Vec<(usize, usize)>,
 }
 
 impl MosaicCall {
@@ -54,6 +59,7 @@ impl MosaicCall {
             needs_layout_passes: true,
             has_communication: false,
             collective_id: None,
+            aliases: Vec::new(),
         }
     }
 
@@ -84,7 +90,12 @@ impl MosaicCall {
             .operands
             .iter()
             .enumerate()
-            .map(|(i, t)| format!("%arg{i}: {}", tensor_type(t)))
+            .map(|(i, t)| match self.aliases.iter().find(|&&(operand, _)| operand == i) {
+                Some((_, result)) => {
+                    format!("%arg{i}: {} {{tf.aliasing_output = {result} : i32}}", tensor_type(t))
+                }
+                None => format!("%arg{i}: {}", tensor_type(t)),
+            })
             .collect();
         let arg_names: Vec<String> = (0..self.operands.len()).map(|i| format!("%arg{i}")).collect();
         let operand_types: Vec<String> = self.operands.iter().map(tensor_type).collect();
@@ -98,6 +109,24 @@ impl MosaicCall {
             (format!("%0:{}", self.results.len()), result_values.join(", "))
         };
 
+        let mut aliases = String::new();
+        if !self.aliases.is_empty() {
+            let pairs: Vec<String> = self
+                .aliases
+                .iter()
+                .map(|&(operand, result)| {
+                    // A single result is not a tuple: it has no index.
+                    let index =
+                        if self.results.len() == 1 { String::new() } else { result.to_string() };
+                    format!(
+                        "#stablehlo.output_operand_alias<output_tuple_indices = [{index}], \
+                         operand_index = {operand}, operand_tuple_indices = []>"
+                    )
+                })
+                .collect();
+            aliases = format!(", output_operand_aliases = [{}]", pairs.join(", "));
+        }
+
         let mut out = String::new();
         // `write!` into a `String` cannot fail.
         let _ = writeln!(
@@ -109,7 +138,7 @@ impl MosaicCall {
         let _ = writeln!(
             out,
             "    {defined} = stablehlo.custom_call @{TPU_CUSTOM_CALL_TARGET}({}) \
-             {{backend_config = {}, kernel_name = {}}} : ({}) -> {results}",
+             {{backend_config = {}, kernel_name = {}{aliases}}} : ({}) -> {results}",
             arg_names.join(", "),
             mlir_string(&self.backend_config()),
             mlir_string(&self.kernel_name),
@@ -189,6 +218,26 @@ mod tests {
                 r#""collective_id": 3, "serialization_format": 1, "needs_layout_passes": true}}"#
             )
         );
+    }
+
+    #[test]
+    fn stablehlo_module_with_aliases() {
+        let (small, cache) = (spec::f32([8, 128]), spec::f32([64, 128]));
+        let mut call = MosaicCall::new(
+            "kernel",
+            b"B".to_vec(),
+            vec![small.clone(), cache.clone()],
+            vec![small, cache],
+        );
+        call.aliases = vec![(1, 1)];
+        let text = call.to_stablehlo("m");
+        // The same attributes as `jax.jit(pallas_call(..., input_output_aliases={1: 1}),
+        // donate_argnums=(1,))`.
+        assert!(text.contains("%arg1: tensor<64x128xf32> {tf.aliasing_output = 1 : i32})"));
+        assert!(text.contains(
+            "output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = \
+             [1], operand_index = 1, operand_tuple_indices = []>]}"
+        ));
     }
 
     #[test]

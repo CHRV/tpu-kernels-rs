@@ -609,3 +609,39 @@ fn local_dmas_need_matching_shapes() {
         });
     assert!(matches!(result, Err(KernelError::Shape(_))));
 }
+
+#[test]
+fn aliases_need_matching_operands() {
+    let mismatched = Kernel::builder("bad_alias")
+        .input(OperandSpec::hbm(spec::f32([16, 128])))
+        .output(OperandSpec::hbm(spec::f32([8, 128])))
+        .alias(0, 0)
+        .build(|_, _| Ok(()));
+    assert!(matches!(mismatched, Err(KernelError::Operand(_))));
+    let missing = Kernel::builder("bad_alias")
+        .input(OperandSpec::hbm(spec::f32([8, 128])))
+        .output(OperandSpec::hbm(spec::f32([8, 128])))
+        .alias(1, 0)
+        .build(|_, _| Ok(()));
+    assert!(matches!(missing, Err(KernelError::Operand(_))));
+    let twice = Kernel::builder("bad_alias")
+        .input(OperandSpec::hbm(spec::f32([8, 128])))
+        .output(OperandSpec::hbm(spec::f32([8, 128])))
+        .output(OperandSpec::hbm(spec::f32([8, 128])))
+        .alias(0, 0)
+        .alias(0, 1)
+        .build(|_, _| Ok(()));
+    assert!(matches!(twice, Err(KernelError::Operand(_))));
+}
+
+#[test]
+fn aliases_count_scalar_prefetch_operands() {
+    let kernel = Kernel::builder("alias")
+        .scalar_prefetch(spec::s32([1]))
+        .input(OperandSpec::hbm(spec::f32([8, 128])))
+        .output(OperandSpec::hbm(spec::f32([8, 128])))
+        .alias(0, 0)
+        .build(|_, _| Ok(()))
+        .unwrap();
+    assert_eq!(kernel.aliases(), &[(1, 0)]);
+}

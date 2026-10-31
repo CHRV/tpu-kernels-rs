@@ -36,6 +36,7 @@ pub struct Kernel {
     outputs: Vec<OperandSpec>,
     collective_id: Option<u32>,
     communicates: bool,
+    aliases: Vec<(usize, usize)>,
 }
 
 /// Declaration of a kernel being assembled; see [`Kernel::builder`].
@@ -48,6 +49,7 @@ pub struct KernelDef {
     scratch: Vec<ScratchSpec>,
     prefetch: Vec<TensorSpec>,
     collective_id: Option<u32>,
+    aliases: Vec<(usize, usize)>,
 }
 
 /// What the body receives: one handle per operand and scratch buffer.
@@ -203,6 +205,7 @@ impl Kernel {
             scratch: Vec::new(),
             prefetch: Vec::new(),
             collective_id: None,
+            aliases: Vec::new(),
         }
     }
 
@@ -240,6 +243,13 @@ impl Kernel {
     pub fn outputs(&self) -> &[OperandSpec] {
         &self.outputs
     }
+
+    /// Pairs `(operand, output)`: output `output` lives in the buffer of
+    /// call operand `operand` (an index into [`Self::inputs`], so scalar
+    /// prefetch arrays count).
+    pub fn aliases(&self) -> &[(usize, usize)] {
+        &self.aliases
+    }
 }
 
 impl KernelDef {
@@ -275,6 +285,16 @@ impl KernelDef {
     /// [`crate::KernelBuilder::barrier_semaphore`] needs.
     pub fn collective_id(mut self, id: u32) -> Self {
         self.collective_id = Some(id);
+        self
+    }
+
+    /// Makes output `output` share the buffer of input `input` (Pallas'
+    /// `input_output_aliases`; `input` counts the inputs declared with
+    /// [`Self::input`], not the scalar-prefetch arrays). The output starts
+    /// with the input's contents, so the body only writes what changes; when
+    /// the caller donates the input, nothing is copied.
+    pub fn alias(mut self, input: usize, output: usize) -> Self {
+        self.aliases.push((input, output));
         self
     }
 
@@ -378,6 +398,7 @@ impl KernelDef {
         let mut inputs: Vec<OperandSpec> =
             self.prefetch.iter().cloned().map(OperandSpec::smem).collect();
         inputs.extend(self.inputs);
+        let aliases = self.aliases.iter().map(|&(i, o)| (i + self.prefetch.len(), o)).collect();
         Ok(Kernel {
             name: self.name,
             ctx,
@@ -386,6 +407,7 @@ impl KernelDef {
             outputs: self.outputs,
             collective_id: self.collective_id,
             communicates,
+            aliases,
         })
     }
 
@@ -402,6 +424,23 @@ impl KernelDef {
         }
         if self.prefetch.iter().any(|a| !a.is_static()) {
             return Err(KernelError::Operand("scalar-prefetch arrays must be static".to_owned()));
+        }
+        for (n, &(input, output)) in self.aliases.iter().enumerate() {
+            let (Some(i), Some(o)) = (self.inputs.get(input), self.outputs.get(output)) else {
+                return Err(KernelError::Operand(format!(
+                    "alias of input {input} to output {output}: no such operand"
+                )));
+            };
+            if i.array != o.array {
+                return Err(KernelError::Operand(format!(
+                    "input {input} and output {output} differ in shape or type and cannot alias"
+                )));
+            }
+            if self.aliases[..n].iter().any(|&(a, b)| a == input || b == output) {
+                return Err(KernelError::Operand(format!(
+                    "input {input} or output {output} is aliased twice"
+                )));
+            }
         }
         for spec in self.inputs.iter().chain(&self.outputs) {
             if !spec.array.is_static()

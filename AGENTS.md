@@ -224,6 +224,13 @@ each layer is a dozen PJRT calls.
   done: Kiln's `Canonicalize` pass, which folds
   `memref_slice`/`memref_squeeze` chains into SMEM loads: our `smem_load` /
   `smem_store` already index the array directly, so there is nothing to fold.
+- In-place outputs: `KernelDef::alias(input, output)` (Pallas'
+  `input_output_aliases`) makes an output share an input's buffer, so it
+  starts with the input's contents and the body writes only what changes.
+  `CompiledKernel::call` takes `Arg::Keep` (XLA copies the input first) or
+  `Arg::Donate` (no copy, the array is consumed); `run` / `run_device` never
+  donate. `examples/cache_update` writes one row of an HBM cache at a
+  position that is not a multiple of 8.
 - Multi-device: `Runtime::compile_replicated(kernel, n)` compiles the same
   program for the first `n` cores (`num_replicas = n`), `run_replicated` /
   `run_devices` take one argument list per core, `upload_to(core, ..)` places
