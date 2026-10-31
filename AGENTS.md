@@ -159,6 +159,9 @@ PJRT calls.
   each pair `<T seconds><|vision_start|>`, its `<|video_pad|>` tokens (M-RoPE
   positions of an image) and `<|vision_end|>`, then `<|vision_end|>`
   (`tools/qwen35/get_video.py`, `reference_video.py`, `video_prompts.txt`).
+  On 16 frames at 8 fps (4 sampled, 2 pairs, a 302-token prompt) the 48
+  greedy tokens match transformers (float32), first logits within 0.05. The
+  reference needs no TPU: a Colab CPU session runs it (`colab new -s cpu`).
 
 ## Authoring API (tpu-kernel)
 
