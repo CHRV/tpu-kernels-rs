@@ -600,6 +600,246 @@ fn pick_case(
     })
 }
 
+/// `erf` from Abramowitz and Stegun 7.1.26, as the kernels compute it.
+fn erf_approx(x: f64) -> f64 {
+    let z = x.abs();
+    let t = 1.0 / (1.0 + 0.327_591_1 * z);
+    let poly = ((((1.061_405_429 * t - 1.453_152_027) * t + 1.421_413_741) * t - 0.284_496_736)
+        * t
+        + 0.254_829_592)
+        * t;
+    (1.0 - poly * (-z * z).exp()).copysign(x)
+}
+
+/// `linear_with` and its options against `f64`: `x` exact with `precise`,
+/// rounded to `bf16` without.
+fn linear_with_case(
+    name: &'static str,
+    rows: usize,
+    k: usize,
+    n: usize,
+    options: kernels::LinearOptions,
+) -> Result<Case, Failure> {
+    let x = pseudo_random(rows * k, 90, 1.0);
+    let w = round_bf16(&pseudo_random(n * k, 91, 0.05));
+    let bias = pseudo_random(n, 92, 0.5);
+    let residual = pseudo_random(rows * n, 93, 1.0);
+    let x_used = if options.precise { x.clone() } else { round_bf16(&x) };
+    let mut inputs = vec![
+        HostArray::f32([rows as i64, k as i64], &x)?,
+        HostArray::bf16([n as i64, k as i64], &w)?,
+    ];
+    if options.bias {
+        inputs.push(HostArray::f32([1, n as i64], &bias)?);
+    }
+    if options.residual {
+        inputs.push(HostArray::f32([rows as i64, n as i64], &residual)?);
+    }
+    let mut expected = Vec::with_capacity(rows * n);
+    for r in 0..rows {
+        for c in 0..n {
+            let mut y: f64 =
+                (0..k).map(|i| f64::from(x_used[r * k + i]) * f64::from(w[c * k + i])).sum();
+            if options.bias {
+                y += f64::from(bias[c]);
+            }
+            y = match options.activation {
+                kernels::Activation::Identity => y,
+                kernels::Activation::Gelu => 0.5 * y * (1.0 + erf_approx(y / 2f64.sqrt())),
+                kernels::Activation::GeluTanh => {
+                    let inner = (2.0 / std::f64::consts::PI).sqrt() * (y + 0.044715 * y * y * y);
+                    0.5 * y * (1.0 + inner.tanh())
+                }
+            };
+            if options.residual {
+                y += f64::from(residual[r * n + c]);
+            }
+            expected.push(y as f32);
+        }
+    }
+    Ok(Case {
+        name,
+        kernel: kernels::linear_with(rows as i64, k as i64, n as i64, options)?,
+        inputs,
+        expected: vec![expected],
+        // The TPU's `tanh` and `exp` are approximations: Pallas itself is off
+        // by 4.4e-5 on `tanh` (reference/README.md).
+        tolerance: match (options.precise, options.activation) {
+            (false, _) => 2e-3,
+            (true, kernels::Activation::Identity) => 1e-5,
+            (true, _) => 1e-4,
+        },
+    })
+}
+
+fn layernorm_case() -> Result<Case, Failure> {
+    let (rows, width, eps) = (256usize, 1024usize, 1e-6f32);
+    let x = pseudo_random(rows * width, 94, 3.0);
+    let weight = pseudo_random(width, 95, 1.0);
+    let bias = pseudo_random(width, 96, 1.0);
+    let mut expected = Vec::with_capacity(x.len());
+    for row in x.chunks(width) {
+        let mean = row.iter().map(|&v| f64::from(v)).sum::<f64>() / width as f64;
+        let var = row.iter().map(|&v| (f64::from(v) - mean).powi(2)).sum::<f64>() / width as f64;
+        let inv = 1.0 / (var + f64::from(eps)).sqrt();
+        for (i, &v) in row.iter().enumerate() {
+            expected.push(
+                ((f64::from(v) - mean) * inv * f64::from(weight[i]) + f64::from(bias[i])) as f32,
+            );
+        }
+    }
+    Ok(Case {
+        name: "layernorm",
+        kernel: kernels::layernorm(rows as i64, width as i64, eps)?,
+        inputs: vec![
+            HostArray::f32([rows as i64, width as i64], &x)?,
+            HostArray::f32([1, width as i64], &weight)?,
+            HostArray::f32([1, width as i64], &bias)?,
+        ],
+        expected: vec![expected],
+        tolerance: 1e-5,
+    })
+}
+
+/// The vision rotation of patch `(h, w)` on a lane tile (two heads), in the
+/// layout `vision_rope` takes.
+fn vision_rotation(h: usize, w: usize) -> [Vec<f32>; 3] {
+    let (mut cos, mut sin_lo, mut sin_hi) = (vec![0.0; 128], vec![0.0; 128], vec![0.0; 128]);
+    for lane in 0..128 {
+        let i = lane % 64;
+        let slot = i % 32;
+        let (position, f) = if slot < 16 { (h, slot) } else { (w, slot - 16) };
+        let angle = position as f64 * 10000f64.powf(-2.0 * f as f64 / 32.0);
+        cos[lane] = angle.cos() as f32;
+        if i < 32 {
+            sin_lo[lane] = -angle.sin() as f32;
+        } else {
+            sin_hi[lane] = angle.sin() as f32;
+        }
+    }
+    [cos, sin_lo, sin_hi]
+}
+
+fn vision_rope_case() -> Result<Case, Failure> {
+    let (rows, width) = (256usize, 1024usize);
+    let qkv = pseudo_random(rows * 3 * width, 97, 2.0);
+    let positions: Vec<(usize, usize)> = (0..rows).map(|r| (r / 16, r % 16)).collect();
+    let mut tables = [Vec::new(), Vec::new(), Vec::new()];
+    let mut expected = [Vec::new(), Vec::new()];
+    for (r, &(h, w)) in positions.iter().enumerate() {
+        let rotation = vision_rotation(h, w);
+        for (table, part) in tables.iter_mut().zip(&rotation) {
+            table.extend_from_slice(part);
+        }
+        for (which, out) in expected.iter_mut().enumerate() {
+            let row = &qkv[r * 3 * width + which * width..r * 3 * width + (which + 1) * width];
+            for head in row.chunks(64) {
+                for i in 0..64 {
+                    let rotated = if i < 32 { -head[i + 32] } else { head[i - 32] };
+                    let slot = i % 32;
+                    let (position, f) = if slot < 16 { (h, slot) } else { (w, slot - 16) };
+                    let angle = position as f64 * 10000f64.powf(-2.0 * f as f64 / 32.0);
+                    out.push(
+                        (f64::from(head[i]) * angle.cos() + f64::from(rotated) * angle.sin())
+                            as f32,
+                    );
+                }
+            }
+        }
+    }
+    let table = |values: &[f32]| HostArray::f32([rows as i64, 128], values);
+    let [expected_q, expected_k] = expected;
+    Ok(Case {
+        name: "vision_rope",
+        kernel: kernels::vision_rope(rows as i64, width as i64)?,
+        inputs: vec![
+            HostArray::f32([rows as i64, 3 * width as i64], &qkv)?,
+            table(&tables[0])?,
+            table(&tables[1])?,
+            table(&tables[2])?,
+        ],
+        expected: vec![expected_q, expected_k],
+        tolerance: 1e-5,
+    })
+}
+
+fn vision_attention_case() -> Result<Case, Failure> {
+    let (rows, width, count, hd) = (256usize, 1024usize, 200usize, 64usize);
+    let q = pseudo_random(rows * width, 98, 2.0);
+    let k = pseudo_random(rows * width, 99, 2.0);
+    let qkv = pseudo_random(rows * 3 * width, 100, 1.0);
+    let mut out = vec![0.0f32; rows * width];
+    for r in 0..rows {
+        for h in 0..width / hd {
+            let at = |m: &[f32], row: usize, stride: usize, i: usize| {
+                f64::from(m[row * stride + h * hd + i])
+            };
+            let scores: Vec<f64> = (0..count)
+                .map(|j| {
+                    (0..hd).map(|i| at(&q, r, width, i) * at(&k, j, width, i)).sum::<f64>() / 8.0
+                })
+                .collect();
+            let max = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
+            let total: f64 = weights.iter().sum();
+            for i in 0..hd {
+                let value: f64 = (0..count)
+                    .map(|j| {
+                        weights[j] / total * f64::from(qkv[j * 3 * width + 2 * width + h * hd + i])
+                    })
+                    .sum();
+                out[r * width + h * hd + i] = value as f32;
+            }
+        }
+    }
+    Ok(Case {
+        name: "vision_attention",
+        kernel: kernels::vision_attention(rows as i64, width as i64)?,
+        inputs: vec![
+            HostArray::s32([1], &[count as i32])?,
+            HostArray::f32([rows as i64, width as i64], &q)?,
+            HostArray::f32([rows as i64, width as i64], &k)?,
+            HostArray::f32([rows as i64, 3 * width as i64], &qkv)?,
+        ],
+        expected: vec![out],
+        tolerance: 1e-4,
+    })
+}
+
+fn merge_rows_case() -> Result<Case, Failure> {
+    let (rows, width) = (256usize, 1024usize);
+    let x = pseudo_random(rows * width, 101, 3.0);
+    Ok(Case {
+        name: "merge_rows",
+        kernel: kernels::merge_rows(rows as i64, width as i64)?,
+        inputs: vec![HostArray::f32([rows as i64, width as i64], &x)?],
+        // Row-major `[rows, width]` is row-major `[rows / 4, 4 * width]`.
+        expected: vec![x],
+        tolerance: 0.0,
+    })
+}
+
+fn insert_rows_case() -> Result<Case, Failure> {
+    let (chunk, width, features) = (128usize, 2048usize, 96usize);
+    let (to, from, count) = (40usize, 17usize, 50usize);
+    let x = pseudo_random(chunk * width, 102, 1.0);
+    let f = pseudo_random(features * width, 103, 1.0);
+    let mut expected = x.clone();
+    expected[to * width..(to + count) * width]
+        .copy_from_slice(&f[from * width..(from + count) * width]);
+    Ok(Case {
+        name: "insert_rows",
+        kernel: kernels::insert_rows(chunk as i64, width as i64, features as i64)?,
+        inputs: vec![
+            HostArray::s32([3], &[to as i32, from as i32, count as i32])?,
+            HostArray::f32([chunk as i64, width as i64], &x)?,
+            HostArray::f32([features as i64, width as i64], &f)?,
+        ],
+        expected: vec![expected],
+        tolerance: 0.0,
+    })
+}
+
 fn cases() -> Result<Vec<Case>, Failure> {
     Ok(vec![
         embed_case()?,
@@ -625,6 +865,46 @@ fn cases() -> Result<Vec<Case>, Failure> {
         pick_case("argmax", ROWS as usize, 248_320, None)?,
         pick_case("argmax_chunk", 128, 24_832, None)?,
         pick_case("sample", ROWS as usize, 248_320, Some((kernels::sample_key(7, 3), 0.8)))?,
+        linear_with_case(
+            "linear_bias_gelu",
+            128,
+            1024,
+            4096,
+            kernels::LinearOptions {
+                bias: true,
+                activation: kernels::Activation::Gelu,
+                ..Default::default()
+            },
+        )?,
+        linear_with_case(
+            "linear_precise_tanh",
+            256,
+            1024,
+            4096,
+            kernels::LinearOptions {
+                bias: true,
+                activation: kernels::Activation::GeluTanh,
+                precise: true,
+                ..Default::default()
+            },
+        )?,
+        linear_with_case(
+            "linear_precise_residual",
+            256,
+            4096,
+            1024,
+            kernels::LinearOptions {
+                bias: true,
+                residual: true,
+                precise: true,
+                ..Default::default()
+            },
+        )?,
+        layernorm_case()?,
+        vision_rope_case()?,
+        vision_attention_case()?,
+        merge_rows_case()?,
+        insert_rows_case()?,
     ])
 }
 

@@ -282,17 +282,17 @@ fn window(b: &mut KernelBuilder<'_>, x: Tile, rows: i64, column: i64) -> Result<
 }
 
 /// The rotation of one position on the first lane tile of a head.
-struct Rotation {
-    cos: Tile,
-    sin_lo: Tile,
-    sin_hi: Tile,
+pub(crate) struct Rotation {
+    pub(crate) cos: Tile,
+    pub(crate) sin_lo: Tile,
+    pub(crate) sin_hi: Tile,
 }
 
 impl Rotation {
     /// `x * cos + roll(x, 96) * sin_lo + roll(x, 32) * sin_hi`, which is
     /// `x * cos + rotate_half(x) * sin` on the rotated lanes and `x`
     /// elsewhere.
-    fn apply(&self, b: &mut KernelBuilder<'_>, x: Tile) -> Result<Tile, KernelError> {
+    pub(crate) fn apply(&self, b: &mut KernelBuilder<'_>, x: Tile) -> Result<Tile, KernelError> {
         let from_above = b.roll(x, 96, 1)?;
         let from_below = b.roll(x, 32, 1)?;
         let plain = b.mul(x, self.cos)?;

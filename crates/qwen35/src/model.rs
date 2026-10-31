@@ -10,10 +10,12 @@ use tpu_types::{DType, HostArray, TensorSpec};
 use crate::checkpoint::Checkpoint;
 use crate::config::{Config, LayerKind};
 use crate::error::{Error, Result};
+use crate::image::{self, Image};
 use crate::kernels::{
     self, CACHE_BLOCK, CONV_TAPS, CONV_WIDTH, DELTA_CHUNK, DELTA_HEAD_DIM, DELTA_HEADS, ROWS,
 };
 use crate::sampling::Sampling;
+use crate::vision::{ImageEmbedding, VisionTower};
 
 /// Lanes the per-head vectors of the linear layers are padded to.
 const LANES: usize = 128;
@@ -145,8 +147,22 @@ enum LayerState {
     },
 }
 
+/// A part of a prompt: tokens, or an image whose tokens are its features.
+pub enum Segment<'a> {
+    /// Token ids.
+    Text(&'a [u32]),
+    /// An image from [`Model::encode_image`]: it stands for
+    /// [`ImageEmbedding::tokens`] placeholder tokens, which the prompt
+    /// usually puts between `<|vision_start|>` and `<|vision_end|>`.
+    Image(&'a ImageEmbedding),
+}
+
 /// The memory of a generation: recurrent states and key-value caches.
 pub struct State {
+    /// What to add to a cache position to get its rotary position: 0 for
+    /// text, negative after an image, whose tokens take fewer positions than
+    /// cache rows (M-RoPE).
+    rope_delta: i64,
     layers: Vec<LayerState>,
     /// The cache of the multi-token prediction layer, when the model has
     /// one.
@@ -164,6 +180,8 @@ pub struct Hidden {
 /// What [`Model::generate`] produced.
 #[derive(Clone, Debug)]
 pub struct Generation {
+    /// Tokens of the prompt, an image's included.
+    pub prompt_tokens: usize,
     /// The new tokens, the end-of-text token included if it came.
     pub tokens: Vec<u32>,
     /// The logits that chose the first new token.
@@ -214,9 +232,10 @@ pub struct Model {
     final_norm: DeviceArray,
     layers: Vec<Layer>,
     mtp: Option<Mtp>,
+    vision: Option<VisionTower>,
 }
 
-fn array_error(e: tpu_types::HostArrayError) -> Error {
+pub(crate) fn array_error(e: tpu_types::HostArrayError) -> Error {
     Error::Array(e.0)
 }
 
@@ -255,13 +274,20 @@ impl Model {
                 down: loader.matrix(&format!("{p}.mlp.down_proj.weight"), &[h, m])?,
             });
         }
-        let mtp = if checkpoint.names()?.iter().any(|n| n == "mtp.fc.weight") {
+        let names = checkpoint.names()?;
+        let mtp = if names.iter().any(|n| n == "mtp.fc.weight") {
             Some(loader.mtp(&config)?)
         } else {
             None
         };
+        let vision = match &config.vision {
+            Some(vision) if names.iter().any(|n| n.starts_with("model.visual.")) => {
+                Some(VisionTower::load(&loader, vision)?)
+            }
+            _ => None,
+        };
         let kernels = compile_kernels(&runtime, &config, max_len)?;
-        Ok(Self { runtime, config, max_len, kernels, embedding, final_norm, layers, mtp })
+        Ok(Self { runtime, config, max_len, kernels, embedding, final_norm, layers, mtp, vision })
     }
 
     /// The hyperparameters of the model.
@@ -278,6 +304,107 @@ impl Model {
     /// speculative decoding needs.
     pub fn has_mtp(&self) -> bool {
         self.mtp.is_some()
+    }
+
+    /// Whether the checkpoint has a vision tower.
+    pub fn has_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    /// Runs the vision tower on `image` (resized to multiples of 32 pixels
+    /// first, as the checkpoint's processor does).
+    pub fn encode_image(&self, image: &Image) -> Result<ImageEmbedding> {
+        let vision =
+            self.vision.as_ref().ok_or_else(|| Error::Request("the model has no vision".into()))?;
+        vision.encode(&self.runtime, image)
+    }
+
+    /// Reads a prompt of text and images into a fresh `state`, [`CHUNK`]
+    /// tokens at a time, and returns the hidden state of the last token.
+    /// Image tokens get the M-RoPE positions of transformers (time, row,
+    /// column), and the text after an image continues from the largest.
+    pub fn read_segments(&self, state: &mut State, segments: &[Segment<'_>]) -> Result<Hidden> {
+        let mut ids = Vec::new();
+        let mut positions: Vec<[usize; 3]> = Vec::new();
+        let mut images = Vec::new();
+        let mut next = 0;
+        for segment in segments {
+            match segment {
+                Segment::Text(tokens) => {
+                    ids.extend_from_slice(tokens);
+                    positions.extend((next..next + tokens.len()).map(|p| [p; 3]));
+                    next += tokens.len();
+                }
+                Segment::Image(embedding) => {
+                    images.push((ids.len(), *embedding));
+                    let (image_positions, after) = image::token_positions(next, embedding.grid());
+                    ids.extend(std::iter::repeat_n(self.config.image_token_id, embedding.tokens()));
+                    positions.extend(image_positions);
+                    next = after;
+                }
+            }
+        }
+        self.check_tokens(&ids, 0)?;
+        let vision = self.vision.as_ref();
+        let mut last = None;
+        for (n, chunk) in ids.chunks(CHUNK).enumerate() {
+            let at = n * CHUNK;
+            let mut x = self.embed_chunk(chunk)?;
+            for &(start, embedding) in &images {
+                let (first, end) =
+                    (start.max(at), (start + embedding.tokens()).min(at + chunk.len()));
+                if first >= end {
+                    continue;
+                }
+                let vision =
+                    vision.ok_or_else(|| Error::Request("the model has no vision".into()))?;
+                let span = self.ints(&[
+                    (first - at) as i32,
+                    (first - start) as i32,
+                    (end - first) as i32,
+                ])?;
+                x = vision.with_insert(&self.runtime, embedding, |insert| {
+                    one(insert.run_device(&[&span, &x, &embedding.features])?)
+                })?;
+            }
+            let rope = self.rotation(CHUNK, |r| positions[(at + r).min(ids.len() - 1)])?;
+            let x = self.layers(&self.kernels.chunk, state, x, (at, chunk.len()), &rope, None)?;
+            last = Some((x, chunk.len()));
+        }
+        state.rope_delta = next as i64 - ids.len() as i64;
+        let (x, count) = last.ok_or_else(|| Error::Request("nothing to read".into()))?;
+        self.take_rows(&x, count - 1)
+    }
+
+    /// [`Self::generate`] for a prompt of text and images, read in chunks.
+    pub fn generate_segments(
+        &self,
+        segments: &[Segment<'_>],
+        options: &GenerateOptions,
+    ) -> Result<Generation> {
+        if !segments.iter().any(|s| matches!(s, Segment::Image(_))) {
+            let mut tokens = Vec::new();
+            for segment in segments {
+                if let Segment::Text(t) = segment {
+                    tokens.extend_from_slice(t);
+                }
+            }
+            return self.generate(&tokens, options);
+        }
+        if options.speculative {
+            return Err(Error::Request("speculative decoding reads text prompts only".into()));
+        }
+        let started = Instant::now();
+        let mut state = self.new_state()?;
+        let hidden = self.read_segments(&mut state, segments)?;
+        let prompt_len = segments
+            .iter()
+            .map(|s| match s {
+                Segment::Text(t) => t.len(),
+                Segment::Image(e) => e.tokens(),
+            })
+            .sum();
+        self.continue_from(state, hidden, prompt_len, options, started)
     }
 
     /// A fresh memory: nothing has been read yet.
@@ -311,7 +438,7 @@ impl Model {
             }
             None => None,
         };
-        Ok(State { layers, mtp })
+        Ok(State { rope_delta: 0, layers, mtp })
     }
 
     /// Reads `tokens` at positions `start..`, [`CHUNK`] tokens at a time,
@@ -336,7 +463,7 @@ impl Model {
         for (n, chunk) in tokens.chunks(CHUNK).enumerate() {
             let at = start + n * CHUNK;
             let x = self.embed_chunk(chunk)?;
-            let rope = self.rotation(CHUNK, |r| at + r)?;
+            let rope = self.rotation(CHUNK, |r| [at + r; 3])?;
             let x = self.layers(
                 &self.kernels.chunk,
                 state,
@@ -374,7 +501,8 @@ impl Model {
         let ids = self.ints(&[(token / 16) as i32, (token % 16) as i32])?;
         let x = one(self.kernels.embed.run_device(&[&ids, &self.embedding])?)?;
         // Every row is the token, at its position.
-        let rope = self.rotation(ROWS as usize, |_| position)?;
+        let rotary = (position as i64 + state.rope_delta).max(0) as usize;
+        let rope = self.rotation(ROWS as usize, |_| [rotary; 3])?;
         let array = self.layers(&self.kernels.step, state, x, (position, 1), &rope, None)?;
         Ok(Hidden { array })
     }
@@ -410,7 +538,7 @@ impl Model {
         }
         let started = Instant::now();
         let mut state = self.new_state()?;
-        let mut hidden = if options.chunked_prompt {
+        let hidden = if options.chunked_prompt {
             self.read(&mut state, prompt, 0)?
         } else {
             let mut last = None;
@@ -419,13 +547,27 @@ impl Model {
             }
             last.ok_or_else(|| Error::Request("the prompt is empty".into()))?
         };
+        self.continue_from(state, hidden, prompt.len(), options, started)
+    }
+
+    /// Produces tokens after a prompt of `prompt_len` tokens, read into
+    /// `state`, whose last hidden state is `hidden`; `started` is when
+    /// reading began.
+    fn continue_from(
+        &self,
+        mut state: State,
+        mut hidden: Hidden,
+        prompt_len: usize,
+        options: &GenerateOptions,
+        started: Instant,
+    ) -> Result<Generation> {
         let logits = self.head(&hidden)?;
         let mut tokens = vec![self.choose_from(&logits, &options.sampling, 0)?];
         let prompt_time = started.elapsed();
         let first_logits = self.first_row(&logits)?;
 
         let started = Instant::now();
-        let mut position = prompt.len();
+        let mut position = prompt_len;
         while tokens.len() < options.max_new && position < self.max_len {
             let Some(&last) = tokens.last() else { break };
             if last == self.config.eos_token_id {
@@ -437,6 +579,7 @@ impl Model {
             tokens.push(self.choose_from(&logits, &options.sampling, tokens.len() as u64)?);
         }
         Ok(Generation {
+            prompt_tokens: prompt_len,
             tokens,
             first_logits,
             prompt_time,
@@ -516,6 +659,7 @@ impl Model {
         }
         tokens.truncate(max_new);
         Ok(Generation {
+            prompt_tokens: prompt.len(),
             tokens,
             first_logits,
             prompt_time,
@@ -560,7 +704,7 @@ impl Model {
         // are the `hidden -> hidden` products, without and with a sum.
         let u = one(k.in_proj_z.run_device(&[&embedded, &mtp.fc_embedding])?)?;
         let u = one(k.o_proj.run_device(&[&hidden, &mtp.fc_hidden, &u])?)?;
-        let rope = self.rotation(CHUNK, |r| start + r)?;
+        let rope = self.rotation(CHUNK, |r| [start + r; 3])?;
         let span = self.ints(&[start as i32, next.len() as i32])?;
         let counted = self.ints(&[next.len() as i32])?;
         let u = self.layer(k, &mtp.layer, cache, u, (&span, &counted), &rope, None)?;
@@ -707,15 +851,33 @@ impl Model {
         Ok(picked.first().map_or(0, |&t| t as u32))
     }
 
-    /// The RoPE tables of `rows` rows, row `r` at `position(r)`, in the
-    /// layout of [`kernels::attention_chunk`].
-    fn rotation(&self, rows: usize, position: impl Fn(usize) -> usize) -> Result<[DeviceArray; 3]> {
+    /// The RoPE tables of `rows` rows, row `r` at the M-RoPE positions
+    /// `position(r)` (time, row, column; all three equal for text), in the
+    /// layout of [`kernels::attention_chunk`]. Frequency pair `i` follows the
+    /// row position when `i % 3 == 1` and the column when `i % 3 == 2`,
+    /// within the sections of `mrope_section`, and the time otherwise
+    /// (interleaved M-RoPE).
+    fn rotation(
+        &self,
+        rows: usize,
+        position: impl Fn(usize) -> [usize; 3],
+    ) -> Result<[DeviceArray; 3]> {
         let c = &self.config;
+        let axis = |pair: usize| -> usize {
+            if pair % 3 == 1 && pair < 3 * c.mrope_section[1] {
+                1
+            } else if pair % 3 == 2 && pair < 3 * c.mrope_section[2] {
+                2
+            } else {
+                0
+            }
+        };
         let mut tables = [Vec::new(), Vec::new(), Vec::new()];
         for r in 0..rows {
+            let at = position(r);
             let angle = |lane: usize| {
-                position(r) as f64
-                    * c.rope_theta.powf(-2.0 * (lane % 32) as f64 / c.rotary_dim as f64)
+                let pair = lane % (c.rotary_dim / 2);
+                at[axis(pair)] as f64 * c.rope_theta.powf(-2.0 * pair as f64 / c.rotary_dim as f64)
             };
             let mut cos = vec![1.0f32; LANES];
             let mut sin_lo = vec![0.0f32; LANES];
@@ -763,7 +925,7 @@ impl Model {
 }
 
 /// The only output of a single-output kernel.
-fn one(outputs: Vec<DeviceArray>) -> Result<DeviceArray> {
+pub(crate) fn one(outputs: Vec<DeviceArray>) -> Result<DeviceArray> {
     outputs.into_iter().next().ok_or_else(|| Error::Request("a kernel returned no output".into()))
 }
 
@@ -814,18 +976,18 @@ fn compile_kernels(runtime: &Runtime, c: &Config, max_len: usize) -> Result<Kern
 
 /// Reads tensors of the checkpoint in the form the kernels take, and
 /// uploads them.
-struct Loader<'a> {
-    runtime: &'a Runtime,
-    checkpoint: &'a Checkpoint,
+pub(crate) struct Loader<'a> {
+    pub(crate) runtime: &'a Runtime,
+    pub(crate) checkpoint: &'a Checkpoint,
 }
 
 impl Loader<'_> {
-    fn upload(&self, array: HostArray) -> Result<DeviceArray> {
+    pub(crate) fn upload(&self, array: HostArray) -> Result<DeviceArray> {
         Ok(self.runtime.upload(&array)?)
     }
 
     /// A weight matrix as `bf16`, in the checkpoint's `[out, in]` layout.
-    fn matrix(&self, name: &str, dims: &[i64]) -> Result<DeviceArray> {
+    pub(crate) fn matrix(&self, name: &str, dims: &[i64]) -> Result<DeviceArray> {
         let array = self.checkpoint.read_shaped(name, dims)?;
         self.upload(to_bf16(array)?)
     }
@@ -839,7 +1001,7 @@ impl Loader<'_> {
         self.upload(HostArray::from_bytes(spec, bytes).map_err(array_error)?)
     }
 
-    fn floats(&self, name: &str, dims: &[i64]) -> Result<Vec<f32>> {
+    pub(crate) fn floats(&self, name: &str, dims: &[i64]) -> Result<Vec<f32>> {
         self.checkpoint.read_shaped(name, dims)?.to_f32().map_err(array_error)
     }
 

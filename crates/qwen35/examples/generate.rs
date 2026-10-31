@@ -3,7 +3,7 @@
 //! ```text
 //! generate DIR "The capital of France is" [--tokens 16] [--max-len 256]
 //!     [--temperature T [--top-k K] [--top-p P] [--seed S]] [--stepwise]
-//!     [--speculative]
+//!     [--speculative] [--image FILE]
 //! generate DIR --prompts tools/qwen35/prompts.txt [...]
 //! ```
 //!
@@ -11,14 +11,17 @@
 //! logits of the first new token, the format `tools/qwen35/reference.py`
 //! prints too. `--stepwise` reads the prompt one token at a time instead of
 //! in chunks, which must give the same tokens; `--speculative` decodes with
-//! the multi-token prediction head (greedy only), which must too.
+//! the multi-token prediction head (greedy only), which must too. With
+//! `--image` (PNG or JPEG), each prompt is `<|vision_start|>`, the image,
+//! `<|vision_end|>`, then the text, as `tools/qwen35/reference_image.py`
+//! builds it.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Instant;
 
-use qwen35::{GenerateOptions, Model, Sampling, Tokenizer};
+use qwen35::{GenerateOptions, Image, ImageEmbedding, Model, Sampling, Segment, Tokenizer};
 use tpu_runtime::Runtime;
 
 type Failure = Box<dyn std::error::Error>;
@@ -70,27 +73,58 @@ fn run() -> Result<(), Failure> {
     let started = Instant::now();
     let model = Model::load(Runtime::from_env()?, &dir, max_len)?;
     println!("loaded in {:.1}s", started.elapsed().as_secs_f32());
+    let image = match args.iter().position(|a| a == "--image").and_then(|i| args.get(i + 1)) {
+        Some(path) => Some(encode_image(&model, path)?),
+        None => None,
+    };
     for (new_tokens, prompt) in prompts(&args)? {
         println!("=== prompt: {}", prompt.chars().take(60).collect::<String>());
         options.max_new = new_tokens;
-        report(&model, &tokenizer, &tokenizer.encode(&prompt)?, &options)?;
+        report(&model, &tokenizer, &tokenizer.encode(&prompt)?, image.as_ref(), &options)?;
     }
     Ok(())
+}
+
+/// Reads an image file and runs the vision tower on it.
+fn encode_image(model: &Model, path: &str) -> Result<ImageEmbedding, Failure> {
+    let decoded = image::open(path)?.to_rgb8();
+    let (width, height) = (decoded.width() as usize, decoded.height() as usize);
+    let picture = Image::new(width, height, decoded.into_raw())?;
+    let started = Instant::now();
+    let embedding = model.encode_image(&picture)?;
+    let (rows, columns) = embedding.grid();
+    println!(
+        "image {width}x{height}: {rows}x{columns} patches, {} tokens, encoded in {:.1} ms",
+        embedding.tokens(),
+        1000.0 * started.elapsed().as_secs_f32()
+    );
+    Ok(embedding)
 }
 
 fn report(
     model: &Model,
     tokenizer: &Tokenizer,
     ids: &[u32],
+    image: Option<&ImageEmbedding>,
     options: &GenerateOptions,
 ) -> Result<(), Failure> {
-    let generation = model.generate(ids, options)?;
+    let generation = match image {
+        Some(image) => {
+            let c = model.config();
+            let (start, end) = ([c.vision_start_token_id], [c.vision_end_token_id]);
+            let mut after = end.to_vec();
+            after.extend_from_slice(ids);
+            let segments = [Segment::Text(&start), Segment::Image(image), Segment::Text(&after)];
+            model.generate_segments(&segments, options)?
+        }
+        None => model.generate(ids, options)?,
+    };
     let tokens = &generation.tokens;
     let prompt_ms = 1000.0 * generation.prompt_time.as_secs_f32();
     let decode_ms = 1000.0 * generation.decode_time.as_secs_f32();
     println!(
         "{} prompt tokens in {prompt_ms:.1} ms; {} new tokens, {:.1} ms per token after the first",
-        ids.len(),
+        generation.prompt_tokens,
         tokens.len(),
         decode_ms / tokens.len().saturating_sub(1).max(1) as f32
     );

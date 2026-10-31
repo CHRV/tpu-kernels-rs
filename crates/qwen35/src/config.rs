@@ -54,6 +54,40 @@ pub struct Config {
     pub layer_kinds: Vec<LayerKind>,
     /// Whether the output projection shares the embedding matrix.
     pub tie_word_embeddings: bool,
+    /// M-RoPE: how many of the rotated frequency pairs follow the time, row
+    /// and column positions, interleaved (`mrope_section`).
+    pub mrope_section: [usize; 3],
+    /// The vision tower, when the checkpoint has one.
+    pub vision: Option<VisionConfig>,
+    /// The placeholder token an image's features replace, one per token.
+    pub image_token_id: u32,
+    /// The tokens around an image.
+    pub vision_start_token_id: u32,
+    /// See [`Self::vision_start_token_id`].
+    pub vision_end_token_id: u32,
+}
+
+/// Hyperparameters of the vision tower.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct VisionConfig {
+    /// Transformer blocks.
+    pub depth: usize,
+    /// Width of a patch's representation.
+    pub hidden_size: usize,
+    /// Width of the blocks' MLP.
+    pub intermediate_size: usize,
+    /// Attention heads.
+    pub num_heads: usize,
+    /// Width of the merged tokens: the text model's.
+    pub out_hidden_size: usize,
+    /// Entries of the learned position table, a square grid.
+    pub num_position_embeddings: usize,
+    /// Pixels per side of a patch.
+    pub patch_size: usize,
+    /// Patches per side of the blocks merged into one token.
+    pub spatial_merge_size: usize,
+    /// Frames per patch.
+    pub temporal_patch_size: usize,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +95,26 @@ struct RawFile {
     text_config: RawText,
     #[serde(default)]
     tie_word_embeddings: Option<bool>,
+    #[serde(default)]
+    vision_config: Option<VisionConfig>,
+    #[serde(default = "default_image_token")]
+    image_token_id: u32,
+    #[serde(default = "default_vision_start")]
+    vision_start_token_id: u32,
+    #[serde(default = "default_vision_end")]
+    vision_end_token_id: u32,
+}
+
+fn default_image_token() -> u32 {
+    248_056
+}
+
+fn default_vision_start() -> u32 {
+    248_053
+}
+
+fn default_vision_end() -> u32 {
+    248_054
 }
 
 #[derive(Deserialize)]
@@ -89,6 +143,8 @@ struct RawText {
 struct RawRope {
     rope_theta: f64,
     partial_rotary_factor: f64,
+    #[serde(default)]
+    mrope_section: Option<[usize; 3]>,
 }
 
 impl Config {
@@ -139,6 +195,11 @@ impl Config {
             eos_token_id: t.eos_token_id,
             layer_kinds,
             tie_word_embeddings: t.tie_word_embeddings.or(raw.tie_word_embeddings).unwrap_or(true),
+            mrope_section: t.rope_parameters.mrope_section.unwrap_or([11, 11, 10]),
+            vision: raw.vision_config,
+            image_token_id: raw.image_token_id,
+            vision_start_token_id: raw.vision_start_token_id,
+            vision_end_token_id: raw.vision_end_token_id,
         })
     }
 
@@ -165,8 +226,15 @@ mod tests {
         "linear_num_key_heads": 16, "linear_num_value_heads": 16,
         "linear_key_head_dim": 128, "linear_value_head_dim": 128,
         "linear_conv_kernel_dim": 4, "eos_token_id": 248044,
-        "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25}
-      }
+        "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25,
+                            "mrope_section": [11, 11, 10]}
+      },
+      "vision_config": {
+        "depth": 24, "hidden_size": 1024, "intermediate_size": 4096, "num_heads": 16,
+        "out_hidden_size": 2048, "num_position_embeddings": 2304, "patch_size": 16,
+        "spatial_merge_size": 2, "temporal_patch_size": 2, "hidden_act": "gelu_pytorch_tanh"
+      },
+      "image_token_id": 248056
     }"#;
 
     #[test]
@@ -176,6 +244,9 @@ mod tests {
         assert_eq!(config.linear_conv_dim(), 6144);
         assert_eq!(config.layer_kinds[3], LayerKind::FullAttention);
         assert!(config.tie_word_embeddings);
+        assert_eq!(config.mrope_section, [11, 11, 10]);
+        assert_eq!(config.vision.as_ref().map(|v| v.depth), Some(24));
+        assert_eq!(config.image_token_id, 248_056);
     }
 
     #[test]

@@ -23,7 +23,7 @@ tpu-kernel ──► mosaic-ir ──► mosaic-export ──► tpu-hlo ──�
 | `mosaic-export` | pliron module → `stable_mosaic.`-prefixed generic MLIR | mosaic-ir |
 | `tpu-kernel` | Kiln-shaped authoring API (`Kernel`, `Ref`, `Tile`) | mosaic-ir, tpu-types |
 | `tpu-runtime` | `lower` (no TPU), `Runtime::compile` / `run`, `compile_replicated` / `run_replicated` for several cores, and `DeviceArray` / `run_device` for arrays that stay in TPU memory | all of the above |
-| `qwen35` | Qwen3.5-2B: checkpoint, tokenizer, kernels, chunked prompt reading, generation | tpu-kernel, tpu-runtime, tpu-types |
+| `qwen35` | Qwen3.5-2B: checkpoint, tokenizer, kernels, chunked prompt reading, images, generation | tpu-kernel, tpu-runtime, tpu-types |
 
 Two independent stacks meet only in `tpu-runtime`: the **IR stack**
 (`mosaic-ir`, `mosaic-export`, `tpu-kernel`) and the **execution stack**
@@ -83,7 +83,8 @@ not import `jax` in the session's kernel before running a Rust binary.
 ## Qwen3.5-2B (qwen35)
 
 The model runs end to end on a v5e: the 24 layers (18 Gated DeltaNet, 6 gated
-attention), batch 1, text only, `bf16` weights and `f32` activations. Greedy
+attention), the vision tower, and the multi-token prediction head, batch 1,
+`bf16` weights and `f32` activations. Greedy
 tokens match Hugging Face transformers (float32, CPU) on the prompts of
 `tools/qwen35/prompts.txt` (64 and 48 new tokens, one prompt of 364 tokens),
 with logits within 0.02, whether the prompt is read in chunks or token by
@@ -132,7 +133,24 @@ PJRT calls.
   41. The tokens are those of plain greedy decoding, up to the rounding of
   the 128-row kernels that check the guesses: one run in six flipped a near
   tie (" the" / " a") after 159 tokens.
-- Not done: the vision tower.
+- Vision (`Model::encode_image`, `read_segments` / `generate_segments` with
+  `Segment::{Text, Image}`, `generate --image FILE`): `image.rs` prepares the
+  image like `Qwen2VLImageProcessorFast` (`smart_resize` to multiples of 32,
+  antialiased bicubic with `a = -0.5`, `[-1, 1]`, 16-pixel patches of 2
+  frames in 2x2-block order); the tower runs on the TPU in `f32`
+  (`linear_with` with `precise`, bias and GELU / tanh-GELU, `layernorm`,
+  `vision_rope` (axial: 16 frequency pairs per head follow the row, 16 the
+  column), `vision_attention` (two 64-lane heads per tile, padding patches
+  masked), `merge_rows` (2x2 blocks side by side, by a 0/1 product)), its
+  kernels compiled once per padded patch count; `insert_rows` puts the
+  features in place of the `<|image_pad|>` tokens, which get M-RoPE
+  positions (time, row, column, interleaved `[11, 11, 10]`), and decoding
+  continues at the largest position plus one. Greedy tokens match
+  transformers (float32) over 48 tokens for a 448x320 image (not resized) and
+  a 960x686 one (resized), logits within 0.1 (`tools/qwen35/get_images.py`,
+  `reference_image.py`, `image_prompts.txt`). Speculative decoding reads text
+  prompts only.
+- Not done: video inputs.
 
 ## Authoring API (tpu-kernel)
 

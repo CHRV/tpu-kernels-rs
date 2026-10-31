@@ -23,6 +23,7 @@ tpu-types = { path = "crates/tpu-types" }
 
 # External crates.
 base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 libloading = "0.8"
 memmap2 = "0.9"
 pliron = "=0.20.0"

@@ -1,0 +1,2 @@
+# NEW_TOKENS<TAB>PROMPT for the image checks.
+48	Describe this image.
