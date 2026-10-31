@@ -1,8 +1,9 @@
-//! Gated DeltaNet (linear attention) for one decoding step.
+//! Gated DeltaNet (linear attention): one decoding step, and a chunk of
+//! tokens at once.
 
 use tpu_kernel::{
     Comparison, ContractPrecision, DType, DotOptions, Ix, Kernel, KernelBuilder, KernelError,
-    OperandSpec, Tile,
+    OperandSpec, Scalar, Tile,
 };
 use tpu_types::spec;
 
@@ -175,6 +176,309 @@ pub fn delta_step(eps: f32) -> Result<Kernel, KernelError> {
             }
             Ok(())
         })
+}
+
+/// Tokens of a [`delta_chunk`]: one lane tile, so that the token-by-token
+/// matrices of the chunked algorithm are single `[128, 128]` tiles.
+pub const DELTA_CHUNK: i64 = 128;
+
+/// Gated DeltaNet over a chunk of up to [`DELTA_CHUNK`] tokens: the chunked
+/// form of the delta rule (`torch_chunk_gated_delta_rule` in transformers),
+/// which gives the same outputs and state as [`delta_step`] applied token
+/// by token, with matrix products instead of a loop.
+///
+/// The scalar-prefetch input is `s32[1] = [count]`: rows `0..count` are the
+/// tokens, in order; the other rows are padding, which leaves the state
+/// alone and whose outputs are meaningless. Other inputs, in order:
+///
+/// * `qkv` (`f32[DELTA_CHUNK, CONV_WIDTH]`), `z` (`f32[DELTA_CHUNK,
+///   SECTION]`), `b`, `a` (`f32[DELTA_CHUNK, 128]`): the projections of the
+///   tokens, one per row;
+/// * `conv_state`, `conv_weight`, `a_log`, `dt_bias`, `norm`, `state`: as in
+///   [`delta_step`].
+///
+/// Outputs, as in [`delta_step`]: the gated output `f32[DELTA_CHUNK,
+/// SECTION]` (row `r` for token `r`), the convolution state after the last
+/// token (its three last inputs in rows 0 to 2, the last one repeated
+/// below), and the memory matrices after the last token.
+pub fn delta_chunk(eps: f32) -> Result<Kernel, KernelError> {
+    let c = DELTA_CHUNK;
+    let per_head = || OperandSpec::vmem(spec::f32([1, LANES]));
+    let conv = || OperandSpec::vmem(spec::f32([ROWS, CONV_WIDTH]));
+    let memory = || OperandSpec::vmem(spec::f32([DELTA_HEADS * DELTA_HEAD_DIM, DELTA_HEAD_DIM]));
+    Kernel::builder("delta_chunk")
+        .scalar_prefetch(spec::s32([1]))
+        .input(OperandSpec::vmem(spec::f32([c, CONV_WIDTH])))
+        .input(OperandSpec::vmem(spec::f32([c, SECTION])))
+        .input(OperandSpec::vmem(spec::f32([c, LANES])))
+        .input(OperandSpec::vmem(spec::f32([c, LANES])))
+        .input(conv())
+        .input(conv())
+        .input(per_head())
+        .input(per_head())
+        .input(per_head())
+        .input(memory())
+        .output(OperandSpec::vmem(spec::f32([c, SECTION])))
+        .output(conv())
+        .output(memory())
+        .build(move |b, args| {
+            let prefetch = args.prefetch(0)?;
+            let count = b.smem_load(&prefetch, &[0.into()])?;
+            let (qkv, z) = (args.input(0)?, args.input(1)?);
+            let beta_input = b.load(&args.input(2)?)?;
+            let decay_input = b.load(&args.input(3)?)?;
+            let (conv_state, conv_weight) = (args.input(4)?, args.input(5)?);
+            let a_log = b.load(&args.input(6)?)?;
+            let a_log = b.broadcast_to(a_log, &[c, LANES])?;
+            let dt_bias = b.load(&args.input(7)?)?;
+            let dt_bias = b.broadcast_to(dt_bias, &[c, LANES])?;
+            let norm = b.load(&args.input(8)?)?;
+            let state_in = args.input(9)?;
+            let (out, conv_out, state_out) = (args.output(0)?, args.output(1)?, args.output(2)?);
+
+            let rows = b.iota(&[c, LANES], 0)?;
+            let columns = b.iota(&[c, LANES], 1)?;
+            let counts = b.broadcast(count, rows)?;
+            let valid = b.compare_tiles(rows, Comparison::Lt, counts)?;
+            let state_rows = b.iota(&[ROWS, LANES], 0)?;
+            let three = b.splat(3.0, state_rows)?;
+            let kept_state_rows = b.compare_tiles(state_rows, Comparison::Lt, three)?;
+            let lower = b.compare_tiles(rows, Comparison::Ge, columns)?;
+            let strictly_lower = b.compare_tiles(rows, Comparison::Gt, columns)?;
+            let diagonal = b.compare_tiles(rows, Comparison::Eq, columns)?;
+            let one = b.full(&[c, LANES], DType::F32, 1.0)?;
+            let zero = b.full(&[c, LANES], DType::F32, 0.0)?;
+            let identity = b.select_tiles(diagonal, one, zero)?;
+            let ones_lower = b.select_tiles(lower, one, zero)?;
+
+            // Per-token log decay `g` and `beta`, all heads at once; padding
+            // rows neither decay nor write.
+            let g = {
+                let sum = b.add(decay_input, dt_bias)?;
+                let threshold = b.splat(SOFTPLUS_THRESHOLD, sum)?;
+                let large = b.compare_tiles(sum, Comparison::Gt, threshold)?;
+                let exp = b.exp(sum)?;
+                let log = b.add(one, exp)?;
+                let log = b.log(log)?;
+                let softplus = b.select_tiles(large, sum, log)?;
+                let rate = b.exp(a_log)?;
+                let rate = b.neg(rate)?;
+                let g = b.mul(rate, softplus)?;
+                b.select_tiles(valid, g, zero)?
+            };
+            let beta = sigmoid(b, beta_input)?;
+            let beta = b.select_tiles(valid, beta, zero)?;
+
+            let precise =
+                DotOptions { precision: Some(ContractPrecision::Fp32), ..DotOptions::default() };
+            let by_transpose = DotOptions { transpose_rhs: true, ..precise };
+            let transposed_lhs = DotOptions { transpose_lhs: true, ..precise };
+            for h in 0..DELTA_HEADS {
+                // The causal convolution of the head's query, key and value
+                // columns, and their part of the new convolution state.
+                let mut convolved = Vec::new();
+                for which in 0..3 {
+                    let column = which * SECTION + h * DELTA_HEAD_DIM;
+                    let window = [Ix::All, Ix::ds(column as i32, LANES)];
+                    let x = b.load(&qkv.at(window))?;
+                    let previous = b.load(&conv_state.at(window))?;
+                    let taps = b.load(&conv_weight.at(window))?;
+                    convolved.push(convolve(b, x, previous, taps, rows, c)?);
+                    let next = next_conv_state(b, x, previous, kept_state_rows, state_rows, count)?;
+                    b.store(&conv_out.at(window), next)?;
+                }
+                let (q, k, v) = (convolved[0], convolved[1], convolved[2]);
+                let q = l2_normalize_rows(b, q, c)?;
+                let q_scale = b.splat(1.0 / (DELTA_HEAD_DIM as f64).sqrt(), q)?;
+                let q = b.mul(q, q_scale)?;
+                let k = l2_normalize_rows(b, k, c)?;
+
+                let g_h = lane_column(b, g, columns, h, c)?;
+                let beta_h = lane_column(b, beta, columns, h, c)?;
+                // Cumulative log decay within the chunk, every lane equal.
+                let cumulative = b.dot_with(ones_lower, g_h, precise)?;
+                let cumulative_row = b.transpose(cumulative)?;
+                // decay[i, j] = exp(G_i - G_j) for j <= i, 0 above.
+                let difference = b.sub(cumulative, cumulative_row)?;
+                let difference = b.select_tiles(lower, difference, zero)?;
+                let decay = b.exp(difference)?;
+                let decay = b.select_tiles(lower, decay, zero)?;
+
+                let k_beta = b.mul(k, beta_h)?;
+                let v_beta = b.mul(v, beta_h)?;
+                // A = -(k_beta k^T * decay), strictly lower: the in-chunk
+                // interactions the delta rule resolves.
+                let interactions = b.dot_with(k_beta, k, by_transpose)?;
+                let interactions = b.mul(interactions, decay)?;
+                let interactions = b.neg(interactions)?;
+                let a = b.select_tiles(strictly_lower, interactions, zero)?;
+                // (I - A)^-1 = (I + A)(I + A^2)(I + A^4)...: A is nilpotent,
+                // A^128 = 0.
+                let mut inverse = b.add(identity, a)?;
+                let mut power = a;
+                for _ in 1..7 {
+                    power = b.dot_with(power, power, precise)?;
+                    let product = b.dot_with(inverse, power, precise)?;
+                    inverse = b.add(inverse, product)?;
+                }
+                let corrected_values = b.dot_with(inverse, v_beta, precise)?;
+                let growth = b.exp(cumulative)?;
+                let decayed_keys = b.mul(k_beta, growth)?;
+                let cumulative_keys = b.dot_with(inverse, decayed_keys, precise)?;
+
+                let head_rows = [Ix::ds((h * DELTA_HEAD_DIM) as i32, DELTA_HEAD_DIM), Ix::All];
+                let state = b.load(&state_in.at(head_rows))?;
+                let recalled = b.dot_with(cumulative_keys, state, precise)?;
+                let new_values = b.sub(corrected_values, recalled)?;
+                let scores = b.dot_with(q, k, by_transpose)?;
+                let scores = b.mul(scores, decay)?;
+                let scores = b.select_tiles(lower, scores, zero)?;
+                let decayed_queries = b.mul(q, growth)?;
+                let from_state = b.dot_with(decayed_queries, state, precise)?;
+                let within = b.dot_with(scores, new_values, precise)?;
+                let attended = b.add(from_state, within)?;
+
+                // The state after the chunk.
+                let total = b.slice(cumulative, &[c - 1, 0], &[1, LANES])?;
+                let total = b.broadcast_to(total, &[c, LANES])?;
+                let remaining = b.sub(total, cumulative)?;
+                let remaining = b.exp(remaining)?;
+                let weighted_keys = b.mul(k, remaining)?;
+                let update = b.dot_with(weighted_keys, new_values, transposed_lhs)?;
+                let total_decay = b.slice(total, &[0, 0], &[1, LANES])?;
+                let total_decay = b.exp(total_decay)?;
+                // Every lane holds the same total.
+                let total_decay = b.broadcast_to(total_decay, &[LANES, LANES])?;
+                let state = b.mul(state, total_decay)?;
+                let state = b.add(state, update)?;
+                b.store(&state_out.at(head_rows), state)?;
+
+                // Gated RMS norm.
+                let column = h * DELTA_HEAD_DIM;
+                let window = [Ix::All, Ix::ds(column as i32, DELTA_HEAD_DIM)];
+                let squares = b.mul(attended, attended)?;
+                let sum = b.reduce_sum(squares, 1)?;
+                let width = b.splat(DELTA_HEAD_DIM as f64, sum)?;
+                let mean = b.div(sum, width)?;
+                let eps = b.splat(f64::from(eps), mean)?;
+                let variance = b.add(mean, eps)?;
+                let inv_rms = b.rsqrt(variance)?;
+                let inv_rms = b.broadcast_to(inv_rms, &[c, DELTA_HEAD_DIM])?;
+                let scale = b.broadcast_to(norm, &[c, DELTA_HEAD_DIM])?;
+                let normalized = b.mul(attended, inv_rms)?;
+                let normalized = b.mul(normalized, scale)?;
+                let gate = b.load(&z.at(window))?;
+                let gate = silu(b, gate)?;
+                let gated = b.mul(normalized, gate)?;
+                b.store(&out.at(window), gated)?;
+            }
+            Ok(())
+        })
+}
+
+/// `silu(sum_j taps[j] * x[t - 3 + j])` for each row `t` of the chunk `x`,
+/// where `x[-3..-1]` are rows 0 to 2 of `previous`.
+fn convolve(
+    b: &mut KernelBuilder<'_>,
+    x: Tile,
+    previous: Tile,
+    taps: Tile,
+    rows: Tile,
+    c: i64,
+) -> Result<Tile, KernelError> {
+    let tap = |b: &mut KernelBuilder<'_>, j: i64| -> Result<Tile, KernelError> {
+        let row = b.slice(taps, &[j, 0], &[1, LANES])?;
+        b.broadcast_to(row, &[c, LANES])
+    };
+    let current = tap(b, CONV_TAPS - 1)?;
+    let mut sum = b.mul(current, x)?;
+    let padding = b.full(&[c - ROWS, LANES], DType::F32, 0.0)?;
+    for d in 1..CONV_TAPS {
+        // Row t holds x[t - d]; the first d rows come from the state, whose
+        // row 3 - d + t a rotation by d - 3 brings to row t.
+        let earlier = b.roll(x, d as i32, 0)?;
+        let carried = b.roll(previous, (d + ROWS - 3) as i32, 0)?;
+        let carried = b.concatenate(&[carried, padding], 0)?;
+        let first = b.splat(d as f64, rows)?;
+        let from_state = b.compare_tiles(rows, Comparison::Lt, first)?;
+        let input = b.select_tiles(from_state, carried, earlier)?;
+        let weight = tap(b, CONV_TAPS - 1 - d)?;
+        let product = b.mul(weight, input)?;
+        sum = b.add(sum, product)?;
+    }
+    silu(b, sum)
+}
+
+/// The three last inputs of the convolution after `count` tokens of `x`
+/// (rows 0 to 2; row 2 repeated below), from `previous` (rows 0 to 2) and
+/// `x`.
+fn next_conv_state(
+    b: &mut KernelBuilder<'_>,
+    x: Tile,
+    previous: Tile,
+    kept_state_rows: tpu_kernel::Mask,
+    state_rows: Tile,
+    count: Scalar,
+) -> Result<Tile, KernelError> {
+    let zero = b.splat(0.0, previous)?;
+    let previous = b.select_tiles(kept_state_rows, previous, zero)?;
+    let mut picked = Vec::new();
+    for j in 0..3 {
+        // Input count + j of [previous rows 0..3, x]: from the state while it
+        // is below 3, from x after.
+        let in_state = b.iadd(count, j);
+        let in_chunk = b.iadd(count, j - 3);
+        let from_state = pick_row(b, previous, in_state)?;
+        let from_chunk = pick_row(b, x, in_chunk)?;
+        let row = b.add(from_state, from_chunk)?;
+        picked.push(b.broadcast_to(row, &[ROWS, LANES])?);
+    }
+    let mut next = picked[2];
+    for j in (0..2).rev() {
+        let index = b.splat(j as f64, state_rows)?;
+        let is_row = b.compare_tiles(state_rows, Comparison::Eq, index)?;
+        next = b.select_tiles(is_row, picked[j], next)?;
+    }
+    Ok(next)
+}
+
+/// Row `r` (a run-time value) of `x` as a `[1, width]` tile; zeros when `x`
+/// has no such row.
+fn pick_row(b: &mut KernelBuilder<'_>, x: Tile, r: Scalar) -> Result<Tile, KernelError> {
+    let dims = b.dims(x);
+    let rows = b.iota(&dims, 0)?;
+    let wanted = b.broadcast(r, rows)?;
+    let is_row = b.compare_tiles(rows, Comparison::Eq, wanted)?;
+    let zero = b.splat(0.0, x)?;
+    let picked = b.select_tiles(is_row, x, zero)?;
+    b.reduce_sum(picked, 0)
+}
+
+/// Lane `h` of each row of `x`, repeated over the lanes.
+fn lane_column(
+    b: &mut KernelBuilder<'_>,
+    x: Tile,
+    columns: Tile,
+    h: i64,
+    c: i64,
+) -> Result<Tile, KernelError> {
+    let wanted = b.splat(h as f64, columns)?;
+    let is_lane = b.compare_tiles(columns, Comparison::Eq, wanted)?;
+    let zero = b.splat(0.0, x)?;
+    let picked = b.select_tiles(is_lane, x, zero)?;
+    let sum = b.reduce_sum(picked, 1)?;
+    b.broadcast_to(sum, &[c, LANES])
+}
+
+/// `x / sqrt(sum(x^2) + 1e-6)` along the lanes of each of the `c` rows.
+fn l2_normalize_rows(b: &mut KernelBuilder<'_>, x: Tile, c: i64) -> Result<Tile, KernelError> {
+    let squares = b.mul(x, x)?;
+    let sum = b.reduce_sum(squares, 1)?;
+    let eps = b.splat(1e-6, sum)?;
+    let norm = b.add(sum, eps)?;
+    let inv = b.rsqrt(norm)?;
+    let inv = b.broadcast_to(inv, &[c, DELTA_HEAD_DIM])?;
+    b.mul(x, inv)
 }
 
 /// Row `index` of `x`, repeated on every row.

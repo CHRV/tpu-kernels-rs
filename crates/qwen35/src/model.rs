@@ -387,14 +387,14 @@ fn compile_kernels(runtime: &Runtime, c: &Config, max_len: usize) -> Result<Kern
     let kv_width = (c.num_key_value_heads * c.head_dim) as i64;
     let value_width = DELTA_HEADS * DELTA_HEAD_DIM;
     let linear = |k: i64, n: i64| -> Result<CompiledKernel> {
-        Ok(runtime.compile(&kernels::linear(k, n, false)?)?)
+        Ok(runtime.compile(&kernels::linear(ROWS, k, n, false)?)?)
     };
     let residual = |k: i64, n: i64| -> Result<CompiledKernel> {
-        Ok(runtime.compile(&kernels::linear(k, n, true)?)?)
+        Ok(runtime.compile(&kernels::linear(ROWS, k, n, true)?)?)
     };
     Ok(Kernels {
         embed: runtime.compile(&kernels::embed(v, h)?)?,
-        rmsnorm: runtime.compile(&kernels::rmsnorm(h, c.rms_norm_eps)?)?,
+        rmsnorm: runtime.compile(&kernels::rmsnorm(ROWS, h, c.rms_norm_eps)?)?,
         lm_head: linear(h, v)?,
         in_proj_qkv: linear(h, CONV_WIDTH)?,
         in_proj_z: linear(h, value_width)?,
@@ -402,7 +402,7 @@ fn compile_kernels(runtime: &Runtime, c: &Config, max_len: usize) -> Result<Kern
         q_proj: linear(h, 2 * q_width)?,
         kv_proj: linear(h, kv_width)?,
         o_proj: residual(q_width, h)?,
-        swiglu: runtime.compile(&kernels::swiglu(h, m)?)?,
+        swiglu: runtime.compile(&kernels::swiglu(ROWS, h, m)?)?,
         down_proj: residual(m, h)?,
         delta: runtime.compile(&kernels::delta_step(c.rms_norm_eps)?)?,
         attention: runtime.compile(&kernels::attention_decode(max_len as i64, c.rms_norm_eps)?)?,

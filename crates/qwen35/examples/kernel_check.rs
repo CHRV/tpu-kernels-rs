@@ -20,6 +20,8 @@ struct Case {
     name: &'static str,
     kernel: Kernel,
     inputs: Vec<HostArray>,
+    /// The leading values of each output; an output may be longer (padding
+    /// rows whose values do not matter).
     expected: Vec<Vec<f32>>,
     tolerance: f32,
 }
@@ -58,41 +60,47 @@ fn silu(x: f64) -> f64 {
     x / (1.0 + (-x).exp())
 }
 
-fn linear_case(name: &'static str, k: usize, n: usize, residual: bool) -> Result<Case, Failure> {
-    let rows = ROWS as usize;
+fn linear_case(
+    name: &'static str,
+    rows: usize,
+    k: usize,
+    n: usize,
+    residual: bool,
+) -> Result<Case, Failure> {
+    let r = rows as i64;
     let x = pseudo_random(rows * k, 1, 1.0);
     let w = round_bf16(&pseudo_random(n * k, 2, 0.05));
     let mut inputs =
-        vec![HostArray::f32([ROWS, k as i64], &x)?, HostArray::bf16([n as i64, k as i64], &w)?];
+        vec![HostArray::f32([r, k as i64], &x)?, HostArray::bf16([n as i64, k as i64], &w)?];
     let mut expected = matmul_t(&x, &w, rows, k, n);
     if residual {
         let r = pseudo_random(rows * n, 3, 1.0);
         for (e, r) in expected.iter_mut().zip(&r) {
             *e += f64::from(*r);
         }
-        inputs.push(HostArray::f32([ROWS, n as i64], &r)?);
+        inputs.push(HostArray::f32([rows as i64, n as i64], &r)?);
     }
     Ok(Case {
         name,
-        kernel: kernels::linear(k as i64, n as i64, residual)?,
+        kernel: kernels::linear(rows as i64, k as i64, n as i64, residual)?,
         inputs,
         expected: vec![expected.iter().map(|&v| v as f32).collect()],
         tolerance: 2e-3,
     })
 }
 
-fn swiglu_case() -> Result<Case, Failure> {
-    let (rows, k, n) = (ROWS as usize, 2048usize, 6144usize);
+fn swiglu_case(name: &'static str, rows: usize) -> Result<Case, Failure> {
+    let (k, n) = (2048usize, 6144usize);
     let x = pseudo_random(rows * k, 4, 1.0);
     let gate = round_bf16(&pseudo_random(n * k, 5, 0.05));
     let up = round_bf16(&pseudo_random(n * k, 6, 0.05));
     let g = matmul_t(&x, &gate, rows, k, n);
     let u = matmul_t(&x, &up, rows, k, n);
     Ok(Case {
-        name: "swiglu",
-        kernel: kernels::swiglu(k as i64, n as i64)?,
+        name,
+        kernel: kernels::swiglu(rows as i64, k as i64, n as i64)?,
         inputs: vec![
-            HostArray::f32([ROWS, k as i64], &x)?,
+            HostArray::f32([rows as i64, k as i64], &x)?,
             HostArray::bf16([n as i64, k as i64], &gate)?,
             HostArray::bf16([n as i64, k as i64], &up)?,
         ],
@@ -101,8 +109,8 @@ fn swiglu_case() -> Result<Case, Failure> {
     })
 }
 
-fn rmsnorm_case() -> Result<Case, Failure> {
-    let (rows, width, eps) = (ROWS as usize, 2048usize, 1e-6f32);
+fn rmsnorm_case(name: &'static str, rows: usize) -> Result<Case, Failure> {
+    let (width, eps) = (2048usize, 1e-6f32);
     let x = pseudo_random(rows * width, 7, 3.0);
     let scale = pseudo_random(width, 8, 1.0).iter().map(|v| 1.0 + v).collect::<Vec<_>>();
     let mut expected = Vec::with_capacity(x.len());
@@ -114,10 +122,10 @@ fn rmsnorm_case() -> Result<Case, Failure> {
         );
     }
     Ok(Case {
-        name: "rmsnorm",
-        kernel: kernels::rmsnorm(width as i64, eps)?,
+        name,
+        kernel: kernels::rmsnorm(rows as i64, width as i64, eps)?,
         inputs: vec![
-            HostArray::f32([ROWS, width as i64], &x)?,
+            HostArray::f32([rows as i64, width as i64], &x)?,
             HostArray::f32([1, width as i64], &scale)?,
         ],
         expected: vec![expected],
@@ -135,6 +143,26 @@ fn embed_case() -> Result<Case, Failure> {
         kernel: kernels::embed(vocab as i64, width as i64)?,
         inputs: vec![
             HostArray::s32([2], &[(token / 16) as i32, (token % 16) as i32])?,
+            HostArray::bf16([vocab as i64, width as i64], &table)?,
+        ],
+        expected: vec![expected],
+        tolerance: 0.0,
+    })
+}
+
+fn embed_chunk_case() -> Result<Case, Failure> {
+    let (vocab, width, chunk) = (4096usize, 2048usize, 128usize);
+    let table = round_bf16(&pseudo_random(vocab * width, 9, 1.0));
+    let tokens: Vec<usize> = (0..chunk).map(|i| (i * 977 + 13) % vocab).collect();
+    let expected: Vec<f32> =
+        tokens.iter().flat_map(|&t| table[t * width..(t + 1) * width].iter().copied()).collect();
+    let prefetch: Vec<i32> =
+        tokens.iter().flat_map(|&t| [(t / 16) as i32, (t % 16) as i32]).collect();
+    Ok(Case {
+        name: "embed_chunk",
+        kernel: kernels::embed_chunk(chunk as i64, vocab as i64, width as i64)?,
+        inputs: vec![
+            HostArray::s32([2 * chunk as i64], &prefetch)?,
             HostArray::bf16([vocab as i64, width as i64], &table)?,
         ],
         expected: vec![expected],
@@ -254,6 +282,111 @@ fn attention_case() -> Result<Case, Failure> {
     })
 }
 
+/// [`rotation`] for each of `positions`, one row each.
+fn rotation_rows(positions: &[usize], theta: f64) -> [Vec<f32>; 3] {
+    let mut tables = [Vec::new(), Vec::new(), Vec::new()];
+    for &position in positions {
+        let rows = rotation(position, theta);
+        for (table, rows) in tables.iter_mut().zip(rows) {
+            table.extend_from_slice(&rows[..128]);
+        }
+    }
+    tables
+}
+
+/// `attention_chunk` of `count` tokens at `start` (a chunk of `chunk` rows)
+/// over caches of `cache_len` rows, against a host computation. Padding rows
+/// are checked too: row `r` attends to the cache rows `0..=start + r` among
+/// the blocks the kernel reads.
+fn attention_chunk_case(
+    name: &'static str,
+    chunk: usize,
+    cache_len: usize,
+    start: usize,
+    count: usize,
+) -> Result<Case, Failure> {
+    let (eps, theta) = (1e-6f32, 1e7f64);
+    let (heads, kv_heads, hd) = (8usize, 2usize, 256usize);
+    let block = kernels::CACHE_BLOCK as usize;
+    let seed = (start * 7 + count) as u64;
+    let qg = pseudo_random(chunk * heads * 2 * hd, 60 + seed, 2.0);
+    let k = pseudo_random(chunk * kv_heads * hd, 61 + seed, 2.0);
+    let v = pseudo_random(chunk * kv_heads * hd, 62 + seed, 1.0);
+    let q_norm: Vec<f32> = pseudo_random(hd, 63, 0.5).iter().map(|x| 1.0 + x).collect();
+    let k_norm: Vec<f32> = pseudo_random(hd, 64, 0.5).iter().map(|x| 1.0 + x).collect();
+    let k_cache = pseudo_random(cache_len * kv_heads * hd, 65, 1.0);
+    let v_cache = pseudo_random(cache_len * kv_heads * hd, 66, 1.0);
+    let width = kv_heads * hd;
+
+    let mut new_k_cache = k_cache.clone();
+    let mut new_v_cache = v_cache.clone();
+    for r in 0..count {
+        let position = start + r;
+        for g in 0..kv_heads {
+            let at = r * width + g * hd;
+            let mut key = head_norm(&k[at..at + hd], &k_norm, f64::from(eps));
+            rope(&mut key, position, theta);
+            for i in 0..hd {
+                new_k_cache[position * width + g * hd + i] = key[i] as f32;
+                new_v_cache[position * width + g * hd + i] = v[at + i];
+            }
+        }
+    }
+    let last_key = (start + count).div_ceil(block) * block - 1;
+    let mut out = vec![0.0f32; chunk * heads * hd];
+    for r in 0..chunk {
+        let position = start + r;
+        let keys = position.min(last_key);
+        for h in 0..heads {
+            let g = h / (heads / kv_heads);
+            let base = r * heads * 2 * hd + h * 2 * hd;
+            let mut q = head_norm(&qg[base..base + hd], &q_norm, f64::from(eps));
+            rope(&mut q, position, theta);
+            let gate = &qg[base + hd..base + 2 * hd];
+            let scores: Vec<f64> = (0..=keys)
+                .map(|j| {
+                    let key = &new_k_cache[j * width + g * hd..j * width + (g + 1) * hd];
+                    q.iter().zip(key).map(|(a, &b)| a * f64::from(b)).sum::<f64>()
+                        / (hd as f64).sqrt()
+                })
+                .collect();
+            let max = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
+            let total: f64 = weights.iter().sum();
+            for i in 0..hd {
+                let value: f64 = (0..=keys)
+                    .map(|j| weights[j] / total * f64::from(new_v_cache[j * width + g * hd + i]))
+                    .sum();
+                let sigmoid = 1.0 / (1.0 + (-f64::from(gate[i])).exp());
+                out[r * heads * hd + h * hd + i] = (value * sigmoid) as f32;
+            }
+        }
+    }
+    let positions: Vec<usize> = (start..start + chunk).collect();
+    let [cos, sin_lo, sin_hi] = rotation_rows(&positions, theta);
+    let c = chunk as i64;
+    let rotation = |values: &[f32]| HostArray::f32([c, 128], values);
+    Ok(Case {
+        name,
+        kernel: kernels::attention_chunk(c, cache_len as i64, eps)?,
+        inputs: vec![
+            HostArray::s32([2], &[start as i32, count as i32])?,
+            HostArray::f32([c, (heads * 2 * hd) as i64], &qg)?,
+            HostArray::f32([c, width as i64], &k)?,
+            HostArray::f32([c, width as i64], &v)?,
+            HostArray::f32([1, hd as i64], &q_norm)?,
+            HostArray::f32([1, hd as i64], &k_norm)?,
+            rotation(&cos)?,
+            rotation(&sin_lo)?,
+            rotation(&sin_hi)?,
+            HostArray::f32([cache_len as i64, width as i64], &k_cache)?,
+            HostArray::f32([cache_len as i64, width as i64], &v_cache)?,
+        ],
+        expected: vec![out, new_k_cache, new_v_cache],
+        tolerance: 1e-4,
+    })
+}
+
 fn softplus(x: f64) -> f64 {
     if x > 20.0 { x } else { x.exp().ln_1p() }
 }
@@ -354,16 +487,214 @@ fn delta_case() -> Result<Case, Failure> {
     })
 }
 
+/// The inputs of one Gated DeltaNet token, and the state around it.
+struct DeltaInputs {
+    x: Vec<f32>,
+    z: Vec<f32>,
+    b: Vec<f32>,
+    a: Vec<f32>,
+}
+
+/// The parameters of a Gated DeltaNet layer.
+struct DeltaParams {
+    taps: Vec<Vec<f32>>,
+    a_log: Vec<f32>,
+    dt_bias: Vec<f32>,
+    norm: Vec<f32>,
+}
+
+/// The recurrent delta rule, one token: updates the three last inputs of
+/// the convolution and the memory, and returns the gated output.
+fn delta_token(
+    token: &DeltaInputs,
+    params: &DeltaParams,
+    conv_rows: &mut Vec<Vec<f32>>,
+    state: &mut [f32],
+) -> Vec<f32> {
+    let (heads, hd, conv) = (16usize, 128usize, 6144usize);
+    let section = heads * hd;
+    let mut y = vec![0.0f64; conv];
+    for c in 0..conv {
+        let sum =
+            (0..3).map(|j| f64::from(params.taps[j][c]) * f64::from(conv_rows[j][c])).sum::<f64>()
+                + f64::from(params.taps[3][c]) * f64::from(token.x[c]);
+        y[c] = silu(sum);
+    }
+    conv_rows.remove(0);
+    conv_rows.push(token.x.clone());
+    let l2 = |v: &[f64]| {
+        let inv = 1.0 / (v.iter().map(|x| x * x).sum::<f64>() + 1e-6).sqrt();
+        v.iter().map(|x| x * inv).collect::<Vec<_>>()
+    };
+    let mut out = vec![0.0f32; section];
+    for h in 0..heads {
+        let q: Vec<f64> =
+            l2(&y[h * hd..(h + 1) * hd]).iter().map(|v| v / (hd as f64).sqrt()).collect();
+        let k = l2(&y[section + h * hd..section + (h + 1) * hd]);
+        let v = &y[2 * section + h * hd..2 * section + (h + 1) * hd];
+        let g = -f64::from(params.a_log[h]).exp()
+            * softplus(f64::from(token.a[h]) + f64::from(params.dt_bias[h]));
+        let beta = 1.0 / (1.0 + (-f64::from(token.b[h])).exp());
+        let s = &mut state[h * hd * hd..(h + 1) * hd * hd];
+        for e in s.iter_mut() {
+            *e = (f64::from(*e) * g.exp()) as f32;
+        }
+        let recalled: Vec<f64> =
+            (0..hd).map(|j| (0..hd).map(|i| k[i] * f64::from(s[i * hd + j])).sum()).collect();
+        let delta: Vec<f64> = (0..hd).map(|j| (v[j] - recalled[j]) * beta).collect();
+        for i in 0..hd {
+            for j in 0..hd {
+                s[i * hd + j] = (f64::from(s[i * hd + j]) + k[i] * delta[j]) as f32;
+            }
+        }
+        let attended: Vec<f64> =
+            (0..hd).map(|j| (0..hd).map(|i| q[i] * f64::from(s[i * hd + j])).sum()).collect();
+        let inv = 1.0 / (attended.iter().map(|x| x * x).sum::<f64>() / hd as f64 + 1e-6).sqrt();
+        for j in 0..hd {
+            out[h * hd + j] = (attended[j]
+                * inv
+                * f64::from(params.norm[j])
+                * silu(f64::from(token.z[h * hd + j]))) as f32;
+        }
+    }
+    out
+}
+
+/// `delta_chunk` on `count` tokens (and padding rows), against the delta
+/// rule applied token by token.
+fn delta_chunk_case(name: &'static str, count: usize) -> Result<Case, Failure> {
+    let (chunk, heads, hd, conv) = (kernels::DELTA_CHUNK as usize, 16usize, 128usize, 6144usize);
+    let section = heads * hd;
+    let tokens: Vec<DeltaInputs> = (0..chunk as u64)
+        .map(|t| DeltaInputs {
+            x: pseudo_random(conv, 100 + t, 2.0),
+            z: pseudo_random(section, 300 + t, 2.0),
+            b: pseudo_random(128, 500 + t, 3.0),
+            a: pseudo_random(128, 700 + t, 3.0),
+        })
+        .collect();
+    let params = DeltaParams {
+        taps: (0..4).map(|j| pseudo_random(conv, 40 + j, 0.6)).collect(),
+        a_log: pseudo_random(128, 50, 1.5).iter().map(|v| v + 0.5).collect(),
+        dt_bias: pseudo_random(128, 51, 1.0),
+        norm: pseudo_random(128, 52, 0.5).iter().map(|v| 1.0 + v).collect(),
+    };
+    let previous: Vec<Vec<f32>> = (0..3).map(|j| pseudo_random(conv, 30 + j, 2.0)).collect();
+    let state = pseudo_random(heads * hd * hd, 53, 0.3);
+
+    let mut conv_rows = previous.clone();
+    let mut new_state = state.clone();
+    let mut out = Vec::new();
+    for token in &tokens[..count] {
+        out.extend(delta_token(token, &params, &mut conv_rows, &mut new_state));
+    }
+    let rows = ROWS as usize;
+    let stack = |rows_of: &dyn Fn(usize) -> Vec<f32>, n: usize| -> Vec<f32> {
+        (0..n).flat_map(rows_of).collect()
+    };
+    let conv_state = stack(&|r| conv_rows[r.min(2)].clone(), rows);
+    let old_state = stack(&|r| if r < 3 { previous[r].clone() } else { vec![0.0; conv] }, rows);
+    let conv_weight =
+        stack(&|r| if r < 4 { params.taps[r].clone() } else { vec![0.0; conv] }, rows);
+    let c = chunk as i64;
+    let chunk_of = |f: &dyn Fn(&DeltaInputs) -> &Vec<f32>| -> Vec<f32> {
+        tokens.iter().flat_map(|t| f(t).iter().copied()).collect()
+    };
+    Ok(Case {
+        name,
+        kernel: kernels::delta_chunk(1e-6)?,
+        inputs: vec![
+            HostArray::s32([1], &[count as i32])?,
+            HostArray::f32([c, conv as i64], &chunk_of(&|t| &t.x))?,
+            HostArray::f32([c, section as i64], &chunk_of(&|t| &t.z))?,
+            HostArray::f32([c, 128], &chunk_of(&|t| &t.b))?,
+            HostArray::f32([c, 128], &chunk_of(&|t| &t.a))?,
+            HostArray::f32([ROWS, conv as i64], &old_state)?,
+            HostArray::f32([ROWS, conv as i64], &conv_weight)?,
+            HostArray::f32([1, 128], &params.a_log)?,
+            HostArray::f32([1, 128], &params.dt_bias)?,
+            HostArray::f32([1, 128], &params.norm)?,
+            HostArray::f32([(heads * hd) as i64, hd as i64], &state)?,
+        ],
+        expected: vec![out, conv_state, new_state],
+        tolerance: 2e-3,
+    })
+}
+
+/// `pick` on random logits: the argmax of each row (with a tie the first
+/// index must win), or the Gumbel-max sample the host draws the same way.
+fn pick_case(
+    name: &'static str,
+    rows: usize,
+    vocab: usize,
+    sample: Option<(u32, f32)>,
+) -> Result<Case, Failure> {
+    let mut logits = pseudo_random(rows * vocab, 80 + rows as u64, 8.0);
+    for r in 0..rows {
+        // A tie for the maximum, across blocks.
+        let (first, second) = ((r * 7919) % vocab, (r * 104_729 + vocab / 2) % vocab);
+        logits[r * vocab + first] = 9.0;
+        logits[r * vocab + second] = 9.0;
+    }
+    let mut inputs = vec![HostArray::f32([rows as i64, vocab as i64], &logits)?];
+    let mut expected = Vec::with_capacity(rows * 128);
+    for r in 0..rows {
+        let row = &logits[r * vocab..(r + 1) * vocab];
+        let score = |i: usize| -> f64 {
+            match sample {
+                None => f64::from(row[i]),
+                Some((key, temperature)) => {
+                    let u = kernels::uniform_host((r * vocab + i) as u32, key);
+                    f64::from(row[i]) / f64::from(temperature) - (-f64::from(u).ln()).ln()
+                }
+            }
+        };
+        let mut best = 0;
+        for i in 1..vocab {
+            if score(i) > score(best) {
+                best = i;
+            }
+        }
+        expected.extend(std::iter::repeat_n(best as f32, 128));
+    }
+    if let Some((key, temperature)) = sample {
+        inputs.push(HostArray::s32([1], &[key as i32])?);
+        inputs.push(HostArray::f32([1], &[1.0 / temperature])?);
+    }
+    Ok(Case {
+        name,
+        kernel: kernels::pick(rows as i64, vocab as i64, sample.is_some())?,
+        inputs,
+        expected: vec![expected],
+        tolerance: 0.0,
+    })
+}
+
 fn cases() -> Result<Vec<Case>, Failure> {
     Ok(vec![
         embed_case()?,
-        rmsnorm_case()?,
-        linear_case("linear", 2048, 6144, false)?,
-        linear_case("linear_residual", 6144, 2048, true)?,
-        linear_case("linear_narrow", 2048, 128, false)?,
-        swiglu_case()?,
+        embed_chunk_case()?,
+        rmsnorm_case("rmsnorm", ROWS as usize)?,
+        rmsnorm_case("rmsnorm_chunk", 128)?,
+        linear_case("linear", ROWS as usize, 2048, 6144, false)?,
+        linear_case("linear_residual", ROWS as usize, 6144, 2048, true)?,
+        linear_case("linear_narrow", ROWS as usize, 2048, 128, false)?,
+        linear_case("linear_chunk", 128, 2048, 6144, false)?,
+        linear_case("linear_residual_chunk", 128, 6144, 2048, true)?,
+        swiglu_case("swiglu", ROWS as usize)?,
+        swiglu_case("swiglu_chunk", 128)?,
         attention_case()?,
+        attention_chunk_case("attention_chunk_decode", 16, 512, 300, 1)?,
+        attention_chunk_case("attention_chunk_prefill", 128, 512, 0, 128)?,
+        attention_chunk_case("attention_chunk_partial", 128, 512, 128, 37)?,
+        attention_chunk_case("attention_chunk_two", 16, 512, 141, 2)?,
         delta_case()?,
+        delta_chunk_case("delta_chunk_full", 128)?,
+        delta_chunk_case("delta_chunk_partial", 37)?,
+        delta_chunk_case("delta_chunk_two", 2)?,
+        pick_case("argmax", ROWS as usize, 248_320, None)?,
+        pick_case("argmax_chunk", 128, 24_832, None)?,
+        pick_case("sample", ROWS as usize, 248_320, Some((kernels::sample_key(7, 3), 0.8)))?,
     ])
 }
 

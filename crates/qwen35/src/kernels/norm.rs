@@ -3,18 +3,16 @@
 use tpu_kernel::{Kernel, KernelError, OperandSpec};
 use tpu_types::spec;
 
-use super::ROWS;
-
-/// `x / sqrt(mean(x^2) + eps) * scale` over the last axis of `f32[ROWS,
+/// `x / sqrt(mean(x^2) + eps) * scale` over the last axis of `f32[rows,
 /// width]`.
 ///
 /// Inputs: `x` and `scale` (`f32[1, width]`; for Qwen3.5 the checkpoint
-/// weight plus one, which the loader adds). Output: `f32[ROWS, width]`.
-pub fn rmsnorm(width: i64, eps: f32) -> Result<Kernel, KernelError> {
+/// weight plus one, which the loader adds). Output: `f32[rows, width]`.
+pub fn rmsnorm(rows: i64, width: i64, eps: f32) -> Result<Kernel, KernelError> {
     Kernel::builder("rmsnorm")
-        .input(OperandSpec::vmem(spec::f32([ROWS, width])))
+        .input(OperandSpec::vmem(spec::f32([rows, width])))
         .input(OperandSpec::vmem(spec::f32([1, width])))
-        .output(OperandSpec::vmem(spec::f32([ROWS, width])))
+        .output(OperandSpec::vmem(spec::f32([rows, width])))
         .build(move |b, args| {
             let x = b.load(&args.input(0)?)?;
             let scale = b.load(&args.input(1)?)?;

@@ -50,3 +50,65 @@ pub fn embed(vocab: i64, width: i64) -> Result<Kernel, KernelError> {
             b.store(&args.output(0)?, embedding)
         })
 }
+
+/// Rows of an output block of [`embed_chunk`]: one `f32` tile.
+const OUTPUT_BLOCK: i64 = 8;
+
+/// The embeddings of `chunk` tokens, as `f32[chunk, width]` with row `r`
+/// for token `r`.
+///
+/// The scalar-prefetch input is `s32[2 * chunk]`, `[token / 16, token % 16]`
+/// for each token in order (padding rows can name any token). Grid step `i`
+/// fetches the aligned table block of token `i` and writes its row into the
+/// 8-row output block, which stays in VMEM while consecutive steps fill it.
+pub fn embed_chunk(chunk: i64, vocab: i64, width: i64) -> Result<Kernel, KernelError> {
+    if vocab % TABLE_BLOCK != 0 || chunk % OUTPUT_BLOCK != 0 {
+        return Err(KernelError::Shape(format!(
+            "{vocab} embedding rows, {chunk} tokens: need multiples of 16 and 8"
+        )));
+    }
+    Kernel::builder("embed_chunk")
+        .grid(Grid::new([chunk]))
+        .scalar_prefetch(spec::s32([2 * chunk]))
+        .input(OperandSpec::blocked(
+            spec::bf16([vocab, width]),
+            [TABLE_BLOCK, width],
+            IndexMap::new(|ib, grid| {
+                let prefetch = ib.prefetch(0)?;
+                let at = ib.imul(grid[0], 2);
+                Ok(vec![ib.smem_load(&prefetch, &[at.into()])?, ib.constant(0)])
+            }),
+        ))
+        .output(OperandSpec::blocked(
+            spec::f32([chunk, width]),
+            [OUTPUT_BLOCK, width],
+            IndexMap::new(|ib, grid| {
+                Ok(vec![ib.idiv(grid[0], OUTPUT_BLOCK as i32), ib.constant(0)])
+            }),
+        ))
+        .build(move |b, args| {
+            let token = b.program_id(0)?;
+            let prefetch = args.prefetch(0)?;
+            let at = b.imul(token, 2);
+            let at = b.iadd(at, 1);
+            let row = b.smem_load(&prefetch, &[at.into()])?;
+            let block = b.load(&args.input(0)?)?;
+            let block = b.cast(block, DType::F32)?;
+            let rows = b.iota(&[TABLE_BLOCK, width], 0)?;
+            let wanted = b.broadcast(row, rows)?;
+            let is_row = b.compare_tiles(rows, Comparison::Eq, wanted)?;
+            let zero = b.splat(0.0, block)?;
+            let picked = b.select_tiles(is_row, block, zero)?;
+            let embedding = b.reduce_sum(picked, 0)?;
+            let embedding = b.broadcast_to(embedding, &[OUTPUT_BLOCK, width])?;
+            // Row `token % 8` of the output block.
+            let out = args.output(0)?;
+            let previous = b.load(&out)?;
+            let slot = b.irem(token, OUTPUT_BLOCK as i32);
+            let slots = b.iota(&[OUTPUT_BLOCK, width], 0)?;
+            let wanted = b.broadcast(slot, slots)?;
+            let is_slot = b.compare_tiles(slots, Comparison::Eq, wanted)?;
+            let updated = b.select_tiles(is_slot, embedding, previous)?;
+            b.store(&out, updated)
+        })
+}

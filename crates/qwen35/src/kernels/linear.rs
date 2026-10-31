@@ -6,8 +6,6 @@ use tpu_kernel::{
 };
 use tpu_types::spec;
 
-use super::ROWS;
-
 /// Largest weight block, in bytes. Mosaic pipelines two of them (two for
 /// `swiglu`, four), which must fit the scoped VMEM of the core.
 const MAX_BLOCK_BYTES: i64 = 2 << 20;
@@ -39,26 +37,26 @@ fn columns_of_activation() -> IndexMap {
     IndexMap::new(|ib, grid| Ok(vec![ib.constant(0), grid[0]]))
 }
 
-/// `x[ROWS, k] @ w[n, k].T` in `f32`, plus `residual[ROWS, n]` when asked.
+/// `x[rows, k] @ w[n, k].T` in `f32`, plus `residual[rows, n]` when asked.
 ///
 /// Inputs: `x` (`f32`), `w` (`bf16`), and the residual (`f32`) if any.
-/// Output: `f32[ROWS, n]`. `x` is rounded to `bf16` for the product, like
-/// the checkpoint's own `bf16` activations.
-pub fn linear(k: i64, n: i64, residual: bool) -> Result<Kernel, KernelError> {
+/// Output: `f32[rows, n]`. `x` is rounded to `bf16` for the product, like
+/// the checkpoint's own `bf16` activations. `rows` is a multiple of 16.
+pub fn linear(rows: i64, k: i64, n: i64, residual: bool) -> Result<Kernel, KernelError> {
     let bn = block_width(n, k)?;
     let mut builder = Kernel::builder(if residual { "linear_residual" } else { "linear" })
         .grid(Grid::new([n / bn]).semantics([Parallel]))
-        .input(OperandSpec::vmem(spec::f32([ROWS, k])))
+        .input(OperandSpec::vmem(spec::f32([rows, k])))
         .input(OperandSpec::blocked(spec::bf16([n, k]), [bn, k], rows_of_weight()));
     if residual {
         builder = builder.input(OperandSpec::blocked(
-            spec::f32([ROWS, n]),
-            [ROWS, bn],
+            spec::f32([rows, n]),
+            [rows, bn],
             columns_of_activation(),
         ));
     }
     builder
-        .output(OperandSpec::blocked(spec::f32([ROWS, n]), [ROWS, bn], columns_of_activation()))
+        .output(OperandSpec::blocked(spec::f32([rows, n]), [rows, bn], columns_of_activation()))
         .build(move |b, args| {
             let x = b.load(&args.input(0)?)?;
             let w = b.load(&args.input(1)?)?;
@@ -73,17 +71,17 @@ pub fn linear(k: i64, n: i64, residual: bool) -> Result<Kernel, KernelError> {
 
 /// `silu(x @ gate.T) * (x @ up.T)`: the gated MLP up-projection.
 ///
-/// Inputs: `x` (`f32[ROWS, k]`), `gate` and `up` (`bf16[n, k]`). Output:
-/// `f32[ROWS, n]`.
-pub fn swiglu(k: i64, n: i64) -> Result<Kernel, KernelError> {
+/// Inputs: `x` (`f32[rows, k]`), `gate` and `up` (`bf16[n, k]`). Output:
+/// `f32[rows, n]`.
+pub fn swiglu(rows: i64, k: i64, n: i64) -> Result<Kernel, KernelError> {
     // Two weight blocks per step: half the width of a plain product.
     let bn = block_width(n, 2 * k)?;
     Kernel::builder("swiglu")
         .grid(Grid::new([n / bn]).semantics([Parallel]))
-        .input(OperandSpec::vmem(spec::f32([ROWS, k])))
+        .input(OperandSpec::vmem(spec::f32([rows, k])))
         .input(OperandSpec::blocked(spec::bf16([n, k]), [bn, k], rows_of_weight()))
         .input(OperandSpec::blocked(spec::bf16([n, k]), [bn, k], rows_of_weight()))
-        .output(OperandSpec::blocked(spec::f32([ROWS, n]), [ROWS, bn], columns_of_activation()))
+        .output(OperandSpec::blocked(spec::f32([rows, n]), [rows, bn], columns_of_activation()))
         .build(|b, args| {
             let x = b.load(&args.input(0)?)?;
             let gate_w = b.load(&args.input(1)?)?;
