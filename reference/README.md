@@ -162,6 +162,23 @@ libtpu 0.0.50 (PJRT C API 0.116), torch_tpu 0.2.0rc4.
   `non_donatable_input_indices`; a kept one is copied into the output. A
   one-row DMA into an `f32` HBM array at row 5 works (`examples/cache_update`).
 
+## Qwen3.5 findings (v5e, libtpu 0.0.50)
+
+- Chunked Gated DeltaNet: `(I - A)^-1` for the strictly lower `A` of a
+  128-token chunk cannot be built as `(I + A)(I + A^2)(I + A^4)...`: with
+  repeated keys the powers reach `C(127, 63) ~ 1e37` and the product is off
+  by 1e29 (a 364-token prompt gave NaN). Recursive halving
+  (`[[T1, 0], [T2 A21 T1, T2]]`) keeps every intermediate a block of the
+  inverse and is exact to 2e-7.
+- A tanh-GELU in `f32` is within 3.5e-5 of `f64`, the TPU's `tanh`
+  approximation; the `f32` products alone (`precise` linear) are within
+  1.5e-6.
+- Integer division of `s32` vectors (`arith.divsi`) is exact on the indices
+  of a patch grid (`vision_attention` segments).
+- Speculative decoding: the 128-row kernels that check a guess round
+  differently from the 16-row decoding step; in one run of six a near tie
+  (" the" / " a", 159 tokens in) went the other way.
+
 ## Files
 
 - `mosaic/<k>.body.generic.mlir`: serialized body in generic form, the

@@ -9,7 +9,7 @@ use tpu_types::{DType, HostArray, TensorSpec};
 
 use crate::config::VisionConfig;
 use crate::error::{Error, Result};
-use crate::image::{self, Image, MERGE, PATCH, PATCH_VALUES};
+use crate::image::{self, Image, MERGE, PATCH, PATCH_VALUES, Patches, Video};
 use crate::kernels::{self, Activation, LinearOptions, PATCH_BLOCK};
 use crate::model::{Loader, array_error, one};
 
@@ -20,20 +20,29 @@ const ROPE_THETA: f64 = 10_000.0;
 /// Lanes of a tile.
 const LANES: usize = 128;
 
-/// An image after the vision tower, on the TPU.
+/// An image, or a video, after the vision tower, on the TPU.
 pub struct ImageEmbedding {
-    /// `f32[rows, text width]`, a row per token (and padding rows).
+    /// `f32[rows, text width]`, a row per token (and padding rows), the
+    /// tokens of each pair of frames after those of the previous pair.
     pub(crate) features: DeviceArray,
-    /// Tokens of the image.
-    pub(crate) tokens: usize,
+    /// Pairs of frames: 1 for an image.
+    pub(crate) frames: usize,
+    /// Tokens of each pair of frames.
+    pub(crate) tokens_per_frame: usize,
     /// Patches per column and per row.
     pub(crate) grid: (usize, usize),
 }
 
 impl ImageEmbedding {
-    /// Tokens the image takes in a prompt: one per 2x2 block of patches.
+    /// Tokens an image takes in a prompt (one per 2x2 block of patches), or
+    /// that a pair of video frames takes.
     pub fn tokens(&self) -> usize {
-        self.tokens
+        self.tokens_per_frame
+    }
+
+    /// Pairs of frames: 1 for an image.
+    pub fn frames(&self) -> usize {
+        self.frames
     }
 
     /// Patches per column and per row.
@@ -188,8 +197,18 @@ impl VisionTower {
 
     /// Runs the tower on `image`.
     pub(crate) fn encode(&self, runtime: &Runtime, image: &Image) -> Result<ImageEmbedding> {
-        let patches = image::patches(image)?;
+        self.run(runtime, &image::patches(image)?)
+    }
+
+    /// Runs the tower on the frames of `video`: each pair of frames attends
+    /// only to itself.
+    pub(crate) fn encode_video(&self, runtime: &Runtime, video: &Video) -> Result<ImageEmbedding> {
+        self.run(runtime, &image::video_patches(video)?)
+    }
+
+    fn run(&self, runtime: &Runtime, patches: &Patches) -> Result<ImageEmbedding> {
         let count = patches.positions.len();
+        let per_frame = patches.grid.0 * patches.grid.1;
         let rows = padded_rows(count);
         let h = self.config.hidden_size;
         let upload = |values: &[f32], dims: [i64; 2]| -> Result<DeviceArray> {
@@ -200,7 +219,7 @@ impl VisionTower {
         let r = rows as i64;
         let pixels = upload(&patches.values, [r, PATCH_VALUES as i64])?;
         let side = (self.config.num_position_embeddings as f64).sqrt() as usize;
-        let learned = image::position_embeddings(&self.positions, side, h, &patches);
+        let learned = image::position_embeddings(&self.positions, side, h, patches);
         let learned = upload(&learned, [r, h as i64])?;
         let tables = rotation_tables(&patches.positions);
         let tables = [
@@ -208,8 +227,9 @@ impl VisionTower {
             upload(&tables[1], [r, LANES as i64])?,
             upload(&tables[2], [r, LANES as i64])?,
         ];
-        let counted =
-            runtime.upload(&HostArray::s32([1], &[count as i32]).map_err(array_error)?)?;
+        let counted = runtime.upload(
+            &HostArray::s32([2], &[count as i32, per_frame as i32]).map_err(array_error)?,
+        )?;
 
         self.with_kernels(runtime, rows, |k| {
             let pe = &self.patch_embed;
@@ -239,7 +259,12 @@ impl VisionTower {
             let (fc1, fc2) = (&self.merger_fc1, &self.merger_fc2);
             let hidden = one(k.merger_fc1.run_device(&[&merged, &fc1.weight, &fc1.bias])?)?;
             let features = one(k.merger_fc2.run_device(&[&hidden, &fc2.weight, &fc2.bias])?)?;
-            Ok(ImageEmbedding { features, tokens: count / 4, grid: patches.grid })
+            Ok(ImageEmbedding {
+                features,
+                frames: patches.frames,
+                tokens_per_frame: per_frame / 4,
+                grid: patches.grid,
+            })
         })
     }
 

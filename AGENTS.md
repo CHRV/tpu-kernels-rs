@@ -150,7 +150,15 @@ PJRT calls.
   a 960x686 one (resized), logits within 0.1 (`tools/qwen35/get_images.py`,
   `reference_image.py`, `image_prompts.txt`). Speculative decoding reads text
   prompts only.
-- Not done: video inputs.
+- Video (`Video { frames, indices, fps }`, `sample_frames` (2 per second,
+  4 to 768, `np.linspace(...).round()`), `frame_times`, `Model::encode_video`,
+  `Segment::Video(embedding, pair)`, `generate --video DIR --fps F`): pairs of
+  frames become the patches' two frames, each pair attends only to itself in
+  the tower (`vision_attention` takes `[count, segment]`), and the prompt is
+  written like the processor of transformers: `<|vision_start|>`, then for
+  each pair `<T seconds><|vision_start|>`, its `<|video_pad|>` tokens (M-RoPE
+  positions of an image) and `<|vision_end|>`, then `<|vision_end|>`
+  (`tools/qwen35/get_video.py`, `reference_video.py`, `video_prompts.txt`).
 
 ## Authoring API (tpu-kernel)
 

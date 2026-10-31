@@ -61,6 +61,8 @@ pub struct Config {
     pub vision: Option<VisionConfig>,
     /// The placeholder token an image's features replace, one per token.
     pub image_token_id: u32,
+    /// The placeholder of a video's tokens.
+    pub video_token_id: u32,
     /// The tokens around an image.
     pub vision_start_token_id: u32,
     /// See [`Self::vision_start_token_id`].
@@ -99,6 +101,8 @@ struct RawFile {
     vision_config: Option<VisionConfig>,
     #[serde(default = "default_image_token")]
     image_token_id: u32,
+    #[serde(default = "default_video_token")]
+    video_token_id: u32,
     #[serde(default = "default_vision_start")]
     vision_start_token_id: u32,
     #[serde(default = "default_vision_end")]
@@ -107,6 +111,10 @@ struct RawFile {
 
 fn default_image_token() -> u32 {
     248_056
+}
+
+fn default_video_token() -> u32 {
+    248_057
 }
 
 fn default_vision_start() -> u32 {
@@ -198,6 +206,7 @@ impl Config {
             mrope_section: t.rope_parameters.mrope_section.unwrap_or([11, 11, 10]),
             vision: raw.vision_config,
             image_token_id: raw.image_token_id,
+            video_token_id: raw.video_token_id,
             vision_start_token_id: raw.vision_start_token_id,
             vision_end_token_id: raw.vision_end_token_id,
         })

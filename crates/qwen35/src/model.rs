@@ -10,7 +10,7 @@ use tpu_types::{DType, HostArray, TensorSpec};
 use crate::checkpoint::Checkpoint;
 use crate::config::{Config, LayerKind};
 use crate::error::{Error, Result};
-use crate::image::{self, Image};
+use crate::image::{self, Image, Video};
 use crate::kernels::{
     self, CACHE_BLOCK, CONV_TAPS, CONV_WIDTH, DELTA_CHUNK, DELTA_HEAD_DIM, DELTA_HEADS, ROWS,
 };
@@ -155,6 +155,27 @@ pub enum Segment<'a> {
     /// [`ImageEmbedding::tokens`] placeholder tokens, which the prompt
     /// usually puts between `<|vision_start|>` and `<|vision_end|>`.
     Image(&'a ImageEmbedding),
+    /// Pair of frames `.1` of a video from [`Model::encode_video`]. The
+    /// processor of transformers writes a video as `<|vision_start|>`, then
+    /// for each pair `<T seconds>` (see [`crate::frame_times`]),
+    /// `<|vision_start|>`, the pair and `<|vision_end|>`, then
+    /// `<|vision_end|>`.
+    Video(&'a ImageEmbedding, usize),
+}
+
+impl Segment<'_> {
+    /// Tokens of the segment in a prompt.
+    pub fn len(&self) -> usize {
+        match self {
+            Segment::Text(tokens) => tokens.len(),
+            Segment::Image(embedding) | Segment::Video(embedding, _) => embedding.tokens(),
+        }
+    }
+
+    /// Whether the segment has no tokens.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// The memory of a generation: recurrent states and key-value caches.
@@ -319,6 +340,14 @@ impl Model {
         vision.encode(&self.runtime, image)
     }
 
+    /// Runs the vision tower on the frames of `video` (see
+    /// [`crate::sample_frames`] for the frames the processor keeps).
+    pub fn encode_video(&self, video: &Video) -> Result<ImageEmbedding> {
+        let vision =
+            self.vision.as_ref().ok_or_else(|| Error::Request("the model has no vision".into()))?;
+        vision.encode_video(&self.runtime, video)
+    }
+
     /// Reads a prompt of text and images into a fresh `state`, [`CHUNK`]
     /// tokens at a time, and returns the hidden state of the last token.
     /// Image tokens get the M-RoPE positions of transformers (time, row,
@@ -335,10 +364,22 @@ impl Model {
                     positions.extend((next..next + tokens.len()).map(|p| [p; 3]));
                     next += tokens.len();
                 }
-                Segment::Image(embedding) => {
-                    images.push((ids.len(), *embedding));
+                Segment::Image(embedding) | Segment::Video(embedding, _) => {
+                    let (placeholder, frame) = match segment {
+                        Segment::Video(_, frame) => (self.config.video_token_id, *frame),
+                        _ => (self.config.image_token_id, 0),
+                    };
+                    if frame >= embedding.frames()
+                        || matches!(segment, Segment::Image(_)) && embedding.frames() != 1
+                    {
+                        return Err(Error::Request(format!(
+                            "frame {frame} of a video of {} pairs of frames",
+                            embedding.frames()
+                        )));
+                    }
+                    images.push((ids.len(), *embedding, frame * embedding.tokens()));
                     let (image_positions, after) = image::token_positions(next, embedding.grid());
-                    ids.extend(std::iter::repeat_n(self.config.image_token_id, embedding.tokens()));
+                    ids.extend(std::iter::repeat_n(placeholder, embedding.tokens()));
                     positions.extend(image_positions);
                     next = after;
                 }
@@ -350,7 +391,7 @@ impl Model {
         for (n, chunk) in ids.chunks(CHUNK).enumerate() {
             let at = n * CHUNK;
             let mut x = self.embed_chunk(chunk)?;
-            for &(start, embedding) in &images {
+            for &(start, embedding, offset) in &images {
                 let (first, end) =
                     (start.max(at), (start + embedding.tokens()).min(at + chunk.len()));
                 if first >= end {
@@ -360,7 +401,7 @@ impl Model {
                     vision.ok_or_else(|| Error::Request("the model has no vision".into()))?;
                 let span = self.ints(&[
                     (first - at) as i32,
-                    (first - start) as i32,
+                    (offset + first - start) as i32,
                     (end - first) as i32,
                 ])?;
                 x = vision.with_insert(&self.runtime, embedding, |insert| {
@@ -382,7 +423,7 @@ impl Model {
         segments: &[Segment<'_>],
         options: &GenerateOptions,
     ) -> Result<Generation> {
-        if !segments.iter().any(|s| matches!(s, Segment::Image(_))) {
+        if segments.iter().all(|s| matches!(s, Segment::Text(_))) {
             let mut tokens = Vec::new();
             for segment in segments {
                 if let Segment::Text(t) = segment {
@@ -397,13 +438,7 @@ impl Model {
         let started = Instant::now();
         let mut state = self.new_state()?;
         let hidden = self.read_segments(&mut state, segments)?;
-        let prompt_len = segments
-            .iter()
-            .map(|s| match s {
-                Segment::Text(t) => t.len(),
-                Segment::Image(e) => e.tokens(),
-            })
-            .sum();
+        let prompt_len = segments.iter().map(Segment::len).sum();
         self.continue_from(state, hidden, prompt_len, options, started)
     }
 

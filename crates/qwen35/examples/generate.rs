@@ -3,7 +3,7 @@
 //! ```text
 //! generate DIR "The capital of France is" [--tokens 16] [--max-len 256]
 //!     [--temperature T [--top-k K] [--top-p P] [--seed S]] [--stepwise]
-//!     [--speculative] [--image FILE]
+//!     [--speculative] [--image FILE | --video DIR --fps F]
 //! generate DIR --prompts tools/qwen35/prompts.txt [...]
 //! ```
 //!
@@ -14,14 +14,20 @@
 //! the multi-token prediction head (greedy only), which must too. With
 //! `--image` (PNG or JPEG), each prompt is `<|vision_start|>`, the image,
 //! `<|vision_end|>`, then the text, as `tools/qwen35/reference_image.py`
-//! builds it.
+//! builds it. With `--video`, the frames are the image files of `DIR` in
+//! name order, from a source at `F` frames per second; the frames transformers
+//! would sample are kept, and the prompt is written the way its processor
+//! writes it (`tools/qwen35/reference_video.py`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Instant;
 
-use qwen35::{GenerateOptions, Image, ImageEmbedding, Model, Sampling, Segment, Tokenizer};
+use qwen35::{
+    GenerateOptions, Image, ImageEmbedding, Model, Sampling, Segment, Tokenizer, Video,
+    frame_times, sample_frames,
+};
 use tpu_runtime::Runtime;
 
 type Failure = Box<dyn std::error::Error>;
@@ -73,16 +79,61 @@ fn run() -> Result<(), Failure> {
     let started = Instant::now();
     let model = Model::load(Runtime::from_env()?, &dir, max_len)?;
     println!("loaded in {:.1}s", started.elapsed().as_secs_f32());
-    let image = match args.iter().position(|a| a == "--image").and_then(|i| args.get(i + 1)) {
-        Some(path) => Some(encode_image(&model, path)?),
-        None => None,
+    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
+    let media = match (value("--image"), value("--video")) {
+        (Some(path), _) => Some(Media::Image(encode_image(&model, path)?)),
+        (None, Some(dir)) => {
+            let (embedding, times) = encode_video(&model, dir, flag(&args, "--fps", 24.0))?;
+            Some(Media::Video(embedding, times))
+        }
+        (None, None) => None,
     };
     for (new_tokens, prompt) in prompts(&args)? {
         println!("=== prompt: {}", prompt.chars().take(60).collect::<String>());
         options.max_new = new_tokens;
-        report(&model, &tokenizer, &tokenizer.encode(&prompt)?, image.as_ref(), &options)?;
+        report(&model, &tokenizer, &tokenizer.encode(&prompt)?, media.as_ref(), &options)?;
     }
     Ok(())
+}
+
+/// What the prompt shows the model.
+enum Media {
+    Image(ImageEmbedding),
+    /// A video and the time of each pair of frames.
+    Video(ImageEmbedding, Vec<f64>),
+}
+
+/// Reads the frames of a video from the image files of `dir`, keeps the
+/// ones transformers samples, and runs the vision tower on them.
+fn encode_video(model: &Model, dir: &str, fps: f64) -> Result<(ImageEmbedding, Vec<f64>), Failure> {
+    let mut paths: Vec<_> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "png" || x == "jpg"))
+        .collect();
+    paths.sort();
+    let indices = sample_frames(paths.len(), fps);
+    let frames = indices
+        .iter()
+        .map(|&i| {
+            let decoded = image::open(&paths[i])?.to_rgb8();
+            let (width, height) = (decoded.width() as usize, decoded.height() as usize);
+            Ok(Image::new(width, height, decoded.into_raw())?)
+        })
+        .collect::<Result<Vec<_>, Failure>>()?;
+    let video = Video { frames, indices: indices.clone(), fps };
+    let times = frame_times(&video);
+    let started = Instant::now();
+    let embedding = model.encode_video(&video)?;
+    let (rows, columns) = embedding.grid();
+    println!(
+        "video of {} frames, sampled {indices:?}: {} pairs of {rows}x{columns} patches, {} tokens \
+         each, encoded in {:.1} ms",
+        paths.len(),
+        embedding.frames(),
+        embedding.tokens(),
+        1000.0 * started.elapsed().as_secs_f32()
+    );
+    Ok((embedding, times))
 }
 
 /// Reads an image file and runs the vision tower on it.
@@ -105,16 +156,36 @@ fn report(
     model: &Model,
     tokenizer: &Tokenizer,
     ids: &[u32],
-    image: Option<&ImageEmbedding>,
+    media: Option<&Media>,
     options: &GenerateOptions,
 ) -> Result<(), Failure> {
-    let generation = match image {
-        Some(image) => {
-            let c = model.config();
-            let (start, end) = ([c.vision_start_token_id], [c.vision_end_token_id]);
-            let mut after = end.to_vec();
+    let c = model.config();
+    let (start, end) = (c.vision_start_token_id, c.vision_end_token_id);
+    let generation = match media {
+        Some(Media::Image(image)) => {
+            let mut after = vec![end];
             after.extend_from_slice(ids);
-            let segments = [Segment::Text(&start), Segment::Image(image), Segment::Text(&after)];
+            let segments = [Segment::Text(&[start]), Segment::Image(image), Segment::Text(&after)];
+            model.generate_segments(&segments, options)?
+        }
+        Some(Media::Video(video, times)) => {
+            // `<|vision_start|>`, then `<T seconds><|vision_start|>` pair
+            // `<|vision_end|>` for each pair, then `<|vision_end|>`.
+            let mut texts = Vec::new();
+            for (i, time) in times.iter().enumerate() {
+                let mut text = if i == 0 { vec![start] } else { vec![end] };
+                text.extend(tokenizer.encode(&format!("<{time:.1} seconds>"))?);
+                text.push(start);
+                texts.push(text);
+            }
+            let mut after = vec![end, end];
+            after.extend_from_slice(ids);
+            let mut segments = Vec::new();
+            for (i, text) in texts.iter().enumerate() {
+                segments.push(Segment::Text(text));
+                segments.push(Segment::Video(video, i));
+            }
+            segments.push(Segment::Text(&after));
             model.generate_segments(&segments, options)?
         }
         None => model.generate(ids, options)?,

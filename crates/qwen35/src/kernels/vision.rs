@@ -122,11 +122,14 @@ pub fn vision_rope(rows: i64, width: i64) -> Result<Kernel, KernelError> {
         })
 }
 
-/// Full (non-causal) attention between the patches of one image, heads of
-/// [`VISION_HEAD_DIM`] lanes, two per lane tile.
+/// Full (non-causal) attention between the patches of one image, or of one
+/// pair of video frames, heads of [`VISION_HEAD_DIM`] lanes, two per lane
+/// tile.
 ///
-/// The scalar-prefetch input is `s32[1] = [count]`: rows at and beyond
-/// `count` are padding, which no row attends to. Inputs: the rotated queries
+/// The scalar-prefetch input is `s32[2] = [count, segment]`: rows at and
+/// beyond `count` are padding, which no row attends to, and a row attends
+/// only to the rows of its own `segment` rows (an image is one segment; a
+/// video has one per pair of frames). Inputs: the rotated queries
 /// and keys (`f32[rows, width]`, from [`vision_rope`]) and `qkv` (for the
 /// values, columns `2 * width..`). Output: `f32[rows, width]`, each head's
 /// output in its lanes. The grid is (query block, pair of heads); each step
@@ -149,7 +152,7 @@ pub fn vision_attention(rows: i64, width: i64) -> Result<Kernel, KernelError> {
     };
     Kernel::builder("vision_attention")
         .grid(Grid::new([rows / PATCH_BLOCK, pairs]).semantics([Parallel, Parallel]))
-        .scalar_prefetch(spec::s32([1]))
+        .scalar_prefetch(spec::s32([2]))
         .input(OperandSpec::blocked(spec::f32([rows, width]), [PATCH_BLOCK, LANES], tile(0)))
         .input(OperandSpec::blocked(spec::f32([rows, width]), [rows, LANES], column(0)))
         .input(OperandSpec::blocked(spec::f32([rows, 3 * width]), [rows, LANES], column(2 * pairs)))
@@ -157,8 +160,17 @@ pub fn vision_attention(rows: i64, width: i64) -> Result<Kernel, KernelError> {
         .build(move |b, args| {
             let prefetch = args.prefetch(0)?;
             let count = b.smem_load(&prefetch, &[0.into()])?;
+            let segment = b.smem_load(&prefetch, &[1.into()])?;
             let q = b.load(&args.input(0)?)?;
             let (keys, values) = (args.input(1)?, args.input(2)?);
+            // The segment of each query row.
+            let query_rows = b.iota(&[PATCH_BLOCK, LANES], 0)?;
+            let first_query = b.program_id(0)?;
+            let first_query = b.imul(first_query, PATCH_BLOCK as i32);
+            let first_query = b.broadcast(first_query, query_rows)?;
+            let query_index = b.add(query_rows, first_query)?;
+            let segments = b.broadcast(segment, query_rows)?;
+            let query_segment = b.div(query_index, segments)?;
             let lanes = b.iota(&[PATCH_BLOCK, LANES], 1)?;
             let half = b.splat(VISION_HEAD_DIM as f64, lanes)?;
             let first_head = b.compare_tiles(lanes, Comparison::Lt, half)?;
@@ -191,6 +203,9 @@ pub fn vision_attention(rows: i64, width: i64) -> Result<Kernel, KernelError> {
                     let offset = b.broadcast(first, columns)?;
                     let key_index = b.add(columns, offset)?;
                     let padding = b.compare_tiles(key_index, Comparison::Ge, counts)?;
+                    let key_segment = b.div(key_index, segments)?;
+                    let elsewhere = b.compare_tiles(key_segment, Comparison::Ne, query_segment)?;
+                    let padding = b.mask_or(padding, elsewhere)?;
                     let mut heads = Vec::new();
                     for (query, max, sum) in [(qa, max_a, sum_a), (qb, max_b, sum_b)] {
                         let scores = b.dot_with(query, k, scores_options)?;

@@ -763,7 +763,9 @@ fn vision_rope_case() -> Result<Case, Failure> {
     })
 }
 
-fn vision_attention_case() -> Result<Case, Failure> {
+/// `vision_attention` with `count` real rows in segments of `segment`
+/// rows: a row attends to the real rows of its own segment.
+fn vision_attention_case(name: &'static str, segment: usize) -> Result<Case, Failure> {
     let (rows, width, count, hd) = (256usize, 1024usize, 200usize, 64usize);
     let q = pseudo_random(rows * width, 98, 2.0);
     let k = pseudo_random(rows * width, 99, 2.0);
@@ -774,8 +776,11 @@ fn vision_attention_case() -> Result<Case, Failure> {
             let at = |m: &[f32], row: usize, stride: usize, i: usize| {
                 f64::from(m[row * stride + h * hd + i])
             };
-            let scores: Vec<f64> = (0..count)
-                .map(|j| {
+            // The real rows of the row's segment.
+            let keys: Vec<usize> = (0..count).filter(|&j| j / segment == r / segment).collect();
+            let scores: Vec<f64> = keys
+                .iter()
+                .map(|&j| {
                     (0..hd).map(|i| at(&q, r, width, i) * at(&k, j, width, i)).sum::<f64>() / 8.0
                 })
                 .collect();
@@ -783,20 +788,24 @@ fn vision_attention_case() -> Result<Case, Failure> {
             let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
             let total: f64 = weights.iter().sum();
             for i in 0..hd {
-                let value: f64 = (0..count)
-                    .map(|j| {
-                        weights[j] / total * f64::from(qkv[j * 3 * width + 2 * width + h * hd + i])
+                let value: f64 = keys
+                    .iter()
+                    .zip(&weights)
+                    .map(|(&j, w)| {
+                        w / total * f64::from(qkv[j * 3 * width + 2 * width + h * hd + i])
                     })
                     .sum();
                 out[r * width + h * hd + i] = value as f32;
             }
         }
     }
+    // Rows past `count` attend to nothing real: only real rows are checked.
+    out.truncate(count * width);
     Ok(Case {
-        name: "vision_attention",
+        name,
         kernel: kernels::vision_attention(rows as i64, width as i64)?,
         inputs: vec![
-            HostArray::s32([1], &[count as i32])?,
+            HostArray::s32([2], &[count as i32, segment as i32])?,
             HostArray::f32([rows as i64, width as i64], &q)?,
             HostArray::f32([rows as i64, width as i64], &k)?,
             HostArray::f32([rows as i64, 3 * width as i64], &qkv)?,
@@ -902,7 +911,8 @@ fn cases() -> Result<Vec<Case>, Failure> {
         )?,
         layernorm_case()?,
         vision_rope_case()?,
-        vision_attention_case()?,
+        vision_attention_case("vision_attention", 200)?,
+        vision_attention_case("vision_attention_frames", 64)?,
         merge_rows_case()?,
         insert_rows_case()?,
     ])

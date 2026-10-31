@@ -17,7 +17,7 @@ mod vision;
 pub use checkpoint::Checkpoint;
 pub use config::{Config, LayerKind, VisionConfig};
 pub use error::{Error, Result};
-pub use image::{Image, smart_resize};
+pub use image::{Image, Video, frame_times, sample_frames, smart_resize};
 pub use model::{CHUNK, GenerateOptions, Generation, Hidden, Model, Segment, State};
 pub use sampling::Sampling;
 pub use tokenizer::Tokenizer;

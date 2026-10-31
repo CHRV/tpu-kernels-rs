@@ -42,11 +42,67 @@ impl Image {
     }
 }
 
-/// An image cut into patches.
+/// A video as the frames to show the model: `frames[i]` is frame
+/// `indices[i]` of a source played at `fps` frames per second.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Video {
+    /// The frames, all of the same size.
+    pub frames: Vec<Image>,
+    /// Their frame numbers in the source, for the timestamps.
+    pub indices: Vec<usize>,
+    /// Frames per second of the source.
+    pub fps: f64,
+}
+
+/// Frames a video sample aims at per second, and its bounds
+/// (`Qwen3VLVideoProcessor`).
+const VIDEO_FPS: f64 = 2.0;
+const MIN_FRAMES: usize = 4;
+const MAX_FRAMES: usize = 768;
+/// `size.shortest_edge` and `size.longest_edge` of the video processor.
+const VIDEO_MIN_PIXELS: usize = 4096;
+const VIDEO_MAX_PIXELS: usize = 25_165_824;
+
+/// The frames the processor keeps of a video of `total` frames at `fps`:
+/// two per second, at least 4 and at most 768 (and at most `total`), evenly
+/// spread (`sample_frames` of transformers).
+pub fn sample_frames(total: usize, fps: f64) -> Vec<usize> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let wanted = (total as f64 / fps * VIDEO_FPS) as usize;
+    let count = wanted.clamp(MIN_FRAMES, MAX_FRAMES).min(total);
+    if count == 1 {
+        return vec![0];
+    }
+    (0..count)
+        .map(|i| round_half_even(i as f64 * (total - 1) as f64 / (count - 1) as f64) as usize)
+        .collect()
+}
+
+/// The time of each pair of frames the patches span: the mean of the
+/// times of its first and last frame, the last frame repeated when the count
+/// is odd (`_calculate_timestamps` of transformers).
+pub fn frame_times(video: &Video) -> Vec<f64> {
+    let mut indices = video.indices.clone();
+    if let Some(&last) = indices.last()
+        && !indices.len().is_multiple_of(FRAMES)
+    {
+        indices.push(last);
+    }
+    indices
+        .chunks(FRAMES)
+        .map(|pair| (pair[0] as f64 / video.fps + pair[FRAMES - 1] as f64 / video.fps) / 2.0)
+        .collect()
+}
+
+/// An image, or a video, cut into patches.
 pub(crate) struct Patches {
     /// `f32[count, PATCH_VALUES]`, each patch `(channel, frame, row,
     /// column)`.
     pub(crate) values: Vec<f32>,
+    /// Pairs of frames: 1 for an image.
+    pub(crate) frames: usize,
     /// Patches per column and per row.
     pub(crate) grid: (usize, usize),
     /// The `(row, column)` of each patch, in patches.
@@ -154,10 +210,75 @@ fn resize(image: &Image, width: usize, height: usize) -> Vec<f32> {
     out
 }
 
-/// Resizes, normalizes and cuts `image` into patches.
+/// Resizes, normalizes and cuts `image` into patches: one pair of frames,
+/// both the image.
 pub(crate) fn patches(image: &Image) -> Result<Patches> {
     let (height, width) = smart_resize(image.height, image.width, PATCH * MERGE)?;
     let pixels = resize(image, width, height);
+    Ok(cut(&[&pixels, &pixels], width, height))
+}
+
+/// The size the video processor resizes `frames` frames of `height x
+/// width` to (its `smart_resize`, whose pixel bounds count every frame).
+fn video_size(frames: usize, height: usize, width: usize) -> Result<(usize, usize)> {
+    let f = (PATCH * MERGE) as f64;
+    let (mut h, mut w) = (height as f64, width as f64);
+    if h < f || w < f {
+        let scale = (f / h).max(f / w);
+        h = (h * scale).floor();
+        w = (w * scale).floor();
+    }
+    if h.max(w) / h.min(w) > 200.0 {
+        return Err(Error::Request(format!("a {width}x{height} video is too elongated")));
+    }
+    let t = frames as f64;
+    let mut h_bar = round_half_even(h / f) * f;
+    let mut w_bar = round_half_even(w / f) * f;
+    let t_bar = round_half_even(t / FRAMES as f64) * FRAMES as f64;
+    if t_bar * h_bar * w_bar > VIDEO_MAX_PIXELS as f64 {
+        let beta = (t * h * w / VIDEO_MAX_PIXELS as f64).sqrt();
+        h_bar = ((h / beta / f).floor() * f).max(f);
+        w_bar = ((w / beta / f).floor() * f).max(f);
+    } else if t_bar * h_bar * w_bar < VIDEO_MIN_PIXELS as f64 {
+        let beta = (VIDEO_MIN_PIXELS as f64 / (t * h * w)).sqrt();
+        h_bar = (h * beta / f).ceil() * f;
+        w_bar = (w * beta / f).ceil() * f;
+    }
+    Ok((h_bar as usize, w_bar as usize))
+}
+
+/// Resizes, normalizes and cuts the frames of `video` into patches, a pair
+/// of frames per temporal step (the last frame repeated if they are odd).
+pub(crate) fn video_patches(video: &Video) -> Result<Patches> {
+    let first =
+        video.frames.first().ok_or_else(|| Error::Request("a video needs frames".into()))?;
+    if video.frames.len() < FRAMES
+        || video.frames.iter().any(|f| (f.width, f.height) != (first.width, first.height))
+    {
+        return Err(Error::Request("a video needs two or more frames of one size".into()));
+    }
+    let (height, width) = video_size(video.frames.len(), first.height, first.width)?;
+    let mut frames: Vec<Vec<f32>> =
+        video.frames.iter().map(|frame| resize(frame, width, height)).collect();
+    if !frames.len().is_multiple_of(FRAMES)
+        && let Some(last) = frames.last().cloned()
+    {
+        frames.push(last);
+    }
+    let mut all = Patches { values: Vec::new(), frames: 0, grid: (0, 0), positions: Vec::new() };
+    for pair in frames.chunks(FRAMES) {
+        let part = cut(&[&pair[0], &pair[1]], width, height);
+        all.values.extend(part.values);
+        all.positions.extend(part.positions);
+        all.grid = part.grid;
+        all.frames += 1;
+    }
+    Ok(all)
+}
+
+/// Patches of a pair of resized frames (`f32` RGB in `[0, 255]`), in
+/// 2x2-block order, normalized.
+fn cut(frames: &[&Vec<f32>; FRAMES], width: usize, height: usize) -> Patches {
     let (grid_h, grid_w) = (height / PATCH, width / PATCH);
     let mut values = Vec::with_capacity(grid_h * grid_w * PATCH_VALUES);
     let mut positions = Vec::with_capacity(grid_h * grid_w);
@@ -169,7 +290,7 @@ pub(crate) fn patches(image: &Image) -> Result<Patches> {
                     let column = block_column * MERGE + inner_column;
                     positions.push((row, column));
                     for c in 0..3 {
-                        for _frame in 0..FRAMES {
+                        for pixels in frames {
                             for py in 0..PATCH {
                                 for px in 0..PATCH {
                                     let (y, x) = (row * PATCH + py, column * PATCH + px);
@@ -184,7 +305,7 @@ pub(crate) fn patches(image: &Image) -> Result<Patches> {
             }
         }
     }
-    Ok(Patches { values, grid: (grid_h, grid_w), positions })
+    Patches { values, frames: 1, grid: (grid_h, grid_w), positions }
 }
 
 /// The learned position embedding of each patch: the `side x side` table
@@ -267,6 +388,29 @@ mod tests {
         // Patch 2 is the block's second row: pixel (16, 0), red channel.
         let pixel = (((16 * w) * 3) % 251) as f32;
         assert_eq!(patches.values[2 * PATCH_VALUES], (pixel * (1.0 / 255.0) - 0.5) / 0.5);
+    }
+
+    #[test]
+    fn frames_are_sampled_like_transformers() {
+        // `np.linspace(0, total - 1, n).round()`, n = total / fps * 2 within
+        // [4, 768].
+        assert_eq!(sample_frames(30, 30.0), vec![0, 10, 19, 29]);
+        assert_eq!(
+            sample_frames(300, 30.0),
+            vec![
+                0, 16, 31, 47, 63, 79, 94, 110, 126, 142, 157, 173, 189, 205, 220, 236, 252, 268,
+                283, 299
+            ]
+        );
+        assert_eq!(sample_frames(13, 4.0), vec![0, 2, 5, 7, 10, 12]);
+        assert_eq!(sample_frames(3, 30.0), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn pairs_of_frames_get_their_mean_time() {
+        let frame = Image::new(1, 1, vec![0, 0, 0]).unwrap();
+        let video = Video { frames: vec![frame; 3], indices: vec![0, 2, 4], fps: 4.0 };
+        assert_eq!(frame_times(&video), vec![0.25, 1.0]);
     }
 
     #[test]
