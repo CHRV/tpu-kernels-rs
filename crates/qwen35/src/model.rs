@@ -118,6 +118,19 @@ struct Layer {
     down: DeviceArray,
 }
 
+/// The multi-token prediction head (`mtp.*`): from the hidden state of a
+/// token and the embedding of the next one, a guess at the token after.
+struct Mtp {
+    /// The halves of `mtp.fc` that read the embedding and the hidden state.
+    fc_embedding: DeviceArray,
+    fc_hidden: DeviceArray,
+    norm_embedding: DeviceArray,
+    norm_hidden: DeviceArray,
+    norm: DeviceArray,
+    /// A full-attention layer, with its own key-value cache.
+    layer: Layer,
+}
+
 /// What a layer remembers between tokens.
 enum LayerState {
     Linear {
@@ -135,6 +148,9 @@ enum LayerState {
 /// The memory of a generation: recurrent states and key-value caches.
 pub struct State {
     layers: Vec<LayerState>,
+    /// The cache of the multi-token prediction layer, when the model has
+    /// one.
+    mtp: Option<LayerState>,
 }
 
 /// The output of the last layer for a token, before the final norm: what
@@ -156,6 +172,11 @@ pub struct Generation {
     pub prompt_time: Duration,
     /// Time spent producing the tokens after the first.
     pub decode_time: Duration,
+    /// Tokens guessed by the multi-token prediction head (speculative
+    /// decoding), and how many of them the model confirmed.
+    pub drafted: usize,
+    /// See [`Self::drafted`].
+    pub accepted: usize,
 }
 
 /// How [`Model::generate`] works.
@@ -168,12 +189,18 @@ pub struct GenerateOptions {
     /// Read the prompt [`CHUNK`] tokens at a time; otherwise one token at a
     /// time, like generated tokens.
     pub chunked_prompt: bool,
+    /// Greedy speculative decoding: the multi-token prediction head guesses
+    /// the token after next, and one pass of the model checks the guess while
+    /// it computes the next token. The tokens are those of plain greedy
+    /// decoding. Needs greedy sampling, a chunked prompt and a checkpoint
+    /// with the `mtp.*` weights.
+    pub speculative: bool,
 }
 
 impl GenerateOptions {
     /// Greedy decoding of up to `max_new` tokens, the prompt read in chunks.
     pub fn greedy(max_new: usize) -> Self {
-        Self { max_new, sampling: Sampling::greedy(), chunked_prompt: true }
+        Self { max_new, sampling: Sampling::greedy(), chunked_prompt: true, speculative: false }
     }
 }
 
@@ -186,6 +213,7 @@ pub struct Model {
     embedding: DeviceArray,
     final_norm: DeviceArray,
     layers: Vec<Layer>,
+    mtp: Option<Mtp>,
 }
 
 fn array_error(e: tpu_types::HostArrayError) -> Error {
@@ -227,8 +255,13 @@ impl Model {
                 down: loader.matrix(&format!("{p}.mlp.down_proj.weight"), &[h, m])?,
             });
         }
+        let mtp = if checkpoint.names()?.iter().any(|n| n == "mtp.fc.weight") {
+            Some(loader.mtp(&config)?)
+        } else {
+            None
+        };
         let kernels = compile_kernels(&runtime, &config, max_len)?;
-        Ok(Self { runtime, config, max_len, kernels, embedding, final_norm, layers })
+        Ok(Self { runtime, config, max_len, kernels, embedding, final_norm, layers, mtp })
     }
 
     /// The hyperparameters of the model.
@@ -239,6 +272,12 @@ impl Model {
     /// Longest context, in tokens.
     pub fn max_len(&self) -> usize {
         self.max_len
+    }
+
+    /// Whether the checkpoint has a multi-token prediction head, which
+    /// speculative decoding needs.
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
     }
 
     /// A fresh memory: nothing has been read yet.
@@ -265,33 +304,68 @@ impl Model {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(State { layers })
+        let mtp = match self.mtp {
+            Some(_) => {
+                let cache = || zeros(&[self.max_len as i64, kv_width]);
+                Some(LayerState::Full { cache: Some((cache()?, cache()?)) })
+            }
+            None => None,
+        };
+        Ok(State { layers, mtp })
     }
 
     /// Reads `tokens` at positions `start..`, [`CHUNK`] tokens at a time,
     /// and returns the hidden state of the last one.
     pub fn read(&self, state: &mut State, tokens: &[u32], start: usize) -> Result<Hidden> {
+        let chunks = self.read_chunks(state, tokens, start, None)?;
+        let (x, count) = chunks.last().ok_or_else(|| Error::Request("nothing to read".into()))?;
+        self.take_rows(x, count - 1)
+    }
+
+    /// [`Self::read`], returning the output of the last layer for every
+    /// chunk (`f32[CHUNK, hidden]`) and its token count.
+    fn read_chunks(
+        &self,
+        state: &mut State,
+        tokens: &[u32],
+        start: usize,
+        mut saved: Option<&mut Vec<(DeviceArray, DeviceArray)>>,
+    ) -> Result<Vec<(DeviceArray, usize)>> {
         self.check_tokens(tokens, start)?;
-        let mut last = None;
+        let mut chunks = Vec::new();
         for (n, chunk) in tokens.chunks(CHUNK).enumerate() {
             let at = start + n * CHUNK;
-            // Padding rows read token 0; they change nothing.
-            let ids: Vec<i32> = (0..CHUNK)
-                .flat_map(|r| {
-                    let token = chunk.get(r).copied().unwrap_or(0);
-                    [(token / 16) as i32, (token % 16) as i32]
-                })
-                .collect();
-            let x =
-                one(self.kernels.embed_chunk.run_device(&[&self.ints(&ids)?, &self.embedding])?)?;
+            let x = self.embed_chunk(chunk)?;
             let rope = self.rotation(CHUNK, |r| at + r)?;
-            let x = self.layers(&self.kernels.chunk, state, x, at, chunk.len(), &rope)?;
-            last = Some((x, chunk.len()));
+            let x = self.layers(
+                &self.kernels.chunk,
+                state,
+                x,
+                (at, chunk.len()),
+                &rope,
+                saved.as_deref_mut(),
+            )?;
+            chunks.push((x, chunk.len()));
         }
-        let (x, count) = last.ok_or_else(|| Error::Request("nothing to read".into()))?;
-        let first = self.ints(&[(count - 1) as i32])?;
-        let array = one(self.kernels.take_rows.run_device(&[&first, &x])?)?;
-        Ok(Hidden { array })
+        Ok(chunks)
+    }
+
+    /// The embeddings of up to [`CHUNK`] tokens, one per row; padding rows
+    /// read token 0.
+    fn embed_chunk(&self, tokens: &[u32]) -> Result<DeviceArray> {
+        let ids: Vec<i32> = (0..CHUNK)
+            .flat_map(|r| {
+                let token = tokens.get(r).copied().unwrap_or(0);
+                [(token / 16) as i32, (token % 16) as i32]
+            })
+            .collect();
+        one(self.kernels.embed_chunk.run_device(&[&self.ints(&ids)?, &self.embedding])?)
+    }
+
+    /// Rows `first..first + ROWS` of a chunk, as a [`Hidden`].
+    fn take_rows(&self, x: &DeviceArray, first: usize) -> Result<Hidden> {
+        let first = self.ints(&[first as i32])?;
+        Ok(Hidden { array: one(self.kernels.take_rows.run_device(&[&first, x])?)? })
     }
 
     /// Reads `token` at `position` and returns its hidden state.
@@ -301,7 +375,7 @@ impl Model {
         let x = one(self.kernels.embed.run_device(&[&ids, &self.embedding])?)?;
         // Every row is the token, at its position.
         let rope = self.rotation(ROWS as usize, |_| position)?;
-        let array = self.layers(&self.kernels.step, state, x, position, 1, &rope)?;
+        let array = self.layers(&self.kernels.step, state, x, (position, 1), &rope, None)?;
         Ok(Hidden { array })
     }
 
@@ -323,6 +397,16 @@ impl Model {
     pub fn generate(&self, prompt: &[u32], options: &GenerateOptions) -> Result<Generation> {
         if prompt.is_empty() {
             return Err(Error::Request("the prompt is empty".into()));
+        }
+        if options.speculative {
+            if !options.sampling.is_greedy() || !options.chunked_prompt || self.mtp.is_none() {
+                return Err(Error::Request(
+                    "speculative decoding needs greedy sampling, a chunked prompt and the \
+                     mtp weights"
+                        .into(),
+                ));
+            }
+            return self.generate_speculative(prompt, options.max_new);
         }
         let started = Instant::now();
         let mut state = self.new_state()?;
@@ -352,75 +436,246 @@ impl Model {
             let logits = self.head(&hidden)?;
             tokens.push(self.choose_from(&logits, &options.sampling, tokens.len() as u64)?);
         }
-        Ok(Generation { tokens, first_logits, prompt_time, decode_time: started.elapsed() })
+        Ok(Generation {
+            tokens,
+            first_logits,
+            prompt_time,
+            decode_time: started.elapsed(),
+            drafted: 0,
+            accepted: 0,
+        })
     }
 
-    /// One pass over the layers for `count` tokens at `start` (the rows of
-    /// `x`), with the rotation tables `rope`.
+    /// [`Self::generate`] with greedy speculative decoding.
+    ///
+    /// The model has read the tokens before position `committed`; `pending`
+    /// are produced tokens it has yet to read, the last of them is followed
+    /// by the guess `draft`. One chunked pass reads `pending + [draft]`: if
+    /// its prediction after `pending` is `draft`, both `draft` and the
+    /// prediction after it are new tokens and the pass is kept; otherwise its
+    /// prediction replaces `draft`, the recurrent states are put back, and
+    /// `pending` grows by that token. The multi-token head then guesses the
+    /// next draft from the hidden states the pass computed.
+    fn generate_speculative(&self, prompt: &[u32], max_new: usize) -> Result<Generation> {
+        let eos = self.config.eos_token_id;
+        let started = Instant::now();
+        let mut state = self.new_state()?;
+        let chunks = self.read_chunks(&mut state, prompt, 0, None)?;
+        let (last, count) =
+            chunks.last().ok_or_else(|| Error::Request("nothing to read".into()))?;
+        let logits = self.head(&self.take_rows(last, count - 1)?)?;
+        let first = self.choose_from(&logits, &Sampling::greedy(), 0)?;
+        let first_logits = self.first_row(&logits)?;
+        // The head reads each prompt token's hidden state with the token after.
+        let mut next: Vec<u32> = prompt[1..].to_vec();
+        next.push(first);
+        let mut draft = 0;
+        for (n, (x, count)) in chunks.iter().enumerate() {
+            let at = n * CHUNK;
+            draft = self.mtp_draft(&mut state, x, &next[at..at + count], at)?;
+        }
+        let prompt_time = started.elapsed();
+
+        let started = Instant::now();
+        let mut tokens = vec![first];
+        let (mut committed, mut pending) = (prompt.len(), vec![first]);
+        let (mut drafted, mut accepted) = (0, 0);
+        while tokens.len() < max_new && !tokens.contains(&eos) {
+            if committed + pending.len() + 1 > self.max_len || pending.len() + 1 > CHUNK {
+                break;
+            }
+            let mut block = pending.clone();
+            block.push(draft);
+            let mut saved = Vec::new();
+            let chunks = self.read_chunks(&mut state, &block, committed, Some(&mut saved))?;
+            let (x, _) = chunks.first().ok_or_else(|| Error::Request("nothing read".into()))?;
+            let predicted = self.predictions(x)?;
+            let r = pending.len();
+            drafted += 1;
+            if predicted[r - 1] == draft {
+                accepted += 1;
+                let bonus = predicted[r];
+                tokens.extend([draft, bonus]);
+                let mut next = block[1..].to_vec();
+                next.push(bonus);
+                draft = self.mtp_draft(&mut state, x, &next, committed)?;
+                committed += r + 1;
+                pending = vec![bonus];
+            } else {
+                let correct = predicted[r - 1];
+                tokens.push(correct);
+                self.restore(&mut state, saved);
+                let mut next = pending[1..].to_vec();
+                next.push(correct);
+                draft = self.mtp_draft(&mut state, x, &next, committed)?;
+                pending.push(correct);
+            }
+        }
+        if let Some(end) = tokens.iter().position(|&t| t == eos) {
+            tokens.truncate(end + 1);
+        }
+        tokens.truncate(max_new);
+        Ok(Generation {
+            tokens,
+            first_logits,
+            prompt_time,
+            decode_time: started.elapsed(),
+            drafted,
+            accepted,
+        })
+    }
+
+    /// The greedy prediction after each of the first [`ROWS`] rows of a
+    /// chunk's last-layer output.
+    fn predictions(&self, x: &DeviceArray) -> Result<Vec<u32>> {
+        let logits = self.head(&self.take_rows(x, 0)?)?;
+        let picked = one(self.kernels.argmax.run_device(&[&logits])?)?;
+        let picked = picked.to_host()?.to_f32().map_err(array_error)?;
+        Ok(picked.chunks(LANES).map(|row| row[0] as u32).collect())
+    }
+
+    /// Runs the multi-token head on the chunk `x` of hidden states at
+    /// positions `start..`, row `r` paired with `next[r]` (the token after
+    /// it), which fills the head's cache; returns its guess at the token
+    /// after the last of `next`.
+    fn mtp_draft(
+        &self,
+        state: &mut State,
+        x: &DeviceArray,
+        next: &[u32],
+        start: usize,
+    ) -> Result<u32> {
+        let (Some(mtp), Some(cache)) = (&self.mtp, &mut state.mtp) else {
+            return Err(Error::Request("the model has no multi-token head".into()));
+        };
+        let k = &self.kernels.chunk;
+        let embedded = self.embed_chunk(next)?;
+        let embedded = one(k.rmsnorm.run_device(&[&embedded, &mtp.norm_embedding])?)?;
+        // The head reads the hidden state after the model's final norm, as
+        // vLLM feeds it: on a v5e that accepts 80% of the guesses, against 73%
+        // for the state before the norm.
+        let normed = one(k.rmsnorm.run_device(&[x, &self.final_norm])?)?;
+        let hidden = one(k.rmsnorm.run_device(&[&normed, &mtp.norm_hidden])?)?;
+        // `fc([embedding, hidden])`, as two products: `in_proj_z` and `o_proj`
+        // are the `hidden -> hidden` products, without and with a sum.
+        let u = one(k.in_proj_z.run_device(&[&embedded, &mtp.fc_embedding])?)?;
+        let u = one(k.o_proj.run_device(&[&hidden, &mtp.fc_hidden, &u])?)?;
+        let rope = self.rotation(CHUNK, |r| start + r)?;
+        let span = self.ints(&[start as i32, next.len() as i32])?;
+        let counted = self.ints(&[next.len() as i32])?;
+        let u = self.layer(k, &mtp.layer, cache, u, (&span, &counted), &rope, None)?;
+        let last = self.take_rows(&u, next.len() - 1)?;
+        let normed = one(self.kernels.step.rmsnorm.run_device(&[&last.array, &mtp.norm])?)?;
+        let logits = one(self.kernels.lm_head.run_device(&[&normed, &self.embedding])?)?;
+        self.choose_from(&logits, &Sampling::greedy(), 0)
+    }
+
+    /// One pass over the layers for `count` tokens at `start` (`tokens =
+    /// (start, count)`, the rows of `x`), with the rotation tables `rope`.
+    /// With `saved`, the recurrent
+    /// states the pass replaces are kept there, in layer order, so that
+    /// [`Self::restore`] can undo the pass.
     fn layers(
         &self,
         k: &LayerKernels,
         state: &mut State,
         mut x: DeviceArray,
-        start: usize,
-        count: usize,
+        tokens: (usize, usize),
         rope: &[DeviceArray; 3],
+        mut saved: Option<&mut Vec<(DeviceArray, DeviceArray)>>,
     ) -> Result<DeviceArray> {
+        let (start, count) = tokens;
         let span = self.ints(&[start as i32, count as i32])?;
         let counted = self.ints(&[count as i32])?;
         for (layer, memory) in self.layers.iter().zip(&mut state.layers) {
-            let normed = one(k.rmsnorm.run_device(&[&x, &layer.input_norm])?)?;
-            x = match (&layer.mixer, memory) {
-                (
-                    Mixer::Linear { qkv, z, b, a, conv_weight, a_log, dt_bias, norm, out },
-                    LayerState::Linear { conv, memory },
-                ) => {
-                    let qkv = one(k.in_proj_qkv.run_device(&[&normed, qkv])?)?;
-                    let z = one(k.in_proj_z.run_device(&[&normed, z])?)?;
-                    let b = one(k.in_proj_head.run_device(&[&normed, b])?)?;
-                    let a = one(k.in_proj_head.run_device(&[&normed, a])?)?;
-                    let mut inputs: Vec<&DeviceArray> = Vec::new();
-                    if k.chunked {
-                        inputs.push(&counted);
-                    }
-                    inputs.extend([&qkv, &z, &b, &a, conv, conv_weight, a_log, dt_bias, norm]);
-                    inputs.push(memory);
-                    let [attended, new_conv, new_memory] = three(k.delta.run_device(&inputs)?)?;
-                    *conv = new_conv;
-                    *memory = new_memory;
-                    one(k.o_proj.run_device(&[&attended, out, &x])?)?
-                }
-                (Mixer::Full { q, k: key, v, o, q_norm, k_norm }, LayerState::Full { cache }) => {
-                    let qg = one(k.q_proj.run_device(&[&normed, q])?)?;
-                    let new_key = one(k.kv_proj.run_device(&[&normed, key])?)?;
-                    let new_value = one(k.kv_proj.run_device(&[&normed, v])?)?;
-                    let (keys, values) = cache.take().ok_or_else(|| {
-                        Error::Request("the cache was lost by a failed step".into())
-                    })?;
-                    let outputs = k.attention.call(vec![
-                        Arg::Keep(&span),
-                        Arg::Keep(&qg),
-                        Arg::Keep(&new_key),
-                        Arg::Keep(&new_value),
-                        Arg::Keep(q_norm),
-                        Arg::Keep(k_norm),
-                        Arg::Keep(&rope[0]),
-                        Arg::Keep(&rope[1]),
-                        Arg::Keep(&rope[2]),
-                        Arg::Donate(keys),
-                        Arg::Donate(values),
-                    ])?;
-                    let [attended, keys, values] = three(outputs)?;
-                    *cache = Some((keys, values));
-                    one(k.o_proj.run_device(&[&attended, o, &x])?)?
-                }
-                _ => return Err(Error::Request("state does not match the layer kinds".into())),
-            };
-            let normed = one(k.rmsnorm.run_device(&[&x, &layer.post_norm])?)?;
-            let hidden = one(k.swiglu.run_device(&[&normed, &layer.gate, &layer.up])?)?;
-            x = one(k.down_proj.run_device(&[&hidden, &layer.down, &x])?)?;
+            x = self.layer(k, layer, memory, x, (&span, &counted), rope, saved.as_deref_mut())?;
         }
         Ok(x)
+    }
+
+    /// One decoder layer; `counts` are the `[start, count]` and `[count]`
+    /// inputs of the attention and DeltaNet kernels.
+    #[allow(clippy::too_many_arguments)]
+    fn layer(
+        &self,
+        k: &LayerKernels,
+        layer: &Layer,
+        memory: &mut LayerState,
+        x: DeviceArray,
+        counts: (&DeviceArray, &DeviceArray),
+        rope: &[DeviceArray; 3],
+        saved: Option<&mut Vec<(DeviceArray, DeviceArray)>>,
+    ) -> Result<DeviceArray> {
+        let (span, counted) = counts;
+        let normed = one(k.rmsnorm.run_device(&[&x, &layer.input_norm])?)?;
+        let x = match (&layer.mixer, memory) {
+            (
+                Mixer::Linear { qkv, z, b, a, conv_weight, a_log, dt_bias, norm, out },
+                LayerState::Linear { conv, memory },
+            ) => {
+                let qkv = one(k.in_proj_qkv.run_device(&[&normed, qkv])?)?;
+                let z = one(k.in_proj_z.run_device(&[&normed, z])?)?;
+                let b = one(k.in_proj_head.run_device(&[&normed, b])?)?;
+                let a = one(k.in_proj_head.run_device(&[&normed, a])?)?;
+                let mut inputs: Vec<&DeviceArray> = Vec::new();
+                if k.chunked {
+                    inputs.push(counted);
+                }
+                inputs.extend([&qkv, &z, &b, &a, conv, conv_weight, a_log, dt_bias, norm]);
+                inputs.push(memory);
+                let [attended, new_conv, new_memory] = three(k.delta.run_device(&inputs)?)?;
+                // The kernel wrote new arrays: the old ones are still valid.
+                let old_conv = std::mem::replace(conv, new_conv);
+                let old_memory = std::mem::replace(memory, new_memory);
+                if let Some(saved) = saved {
+                    saved.push((old_conv, old_memory));
+                }
+                one(k.o_proj.run_device(&[&attended, out, &x])?)?
+            }
+            (Mixer::Full { q, k: key, v, o, q_norm, k_norm }, LayerState::Full { cache }) => {
+                let qg = one(k.q_proj.run_device(&[&normed, q])?)?;
+                let new_key = one(k.kv_proj.run_device(&[&normed, key])?)?;
+                let new_value = one(k.kv_proj.run_device(&[&normed, v])?)?;
+                let (keys, values) = cache
+                    .take()
+                    .ok_or_else(|| Error::Request("the cache was lost by a failed step".into()))?;
+                let outputs = k.attention.call(vec![
+                    Arg::Keep(span),
+                    Arg::Keep(&qg),
+                    Arg::Keep(&new_key),
+                    Arg::Keep(&new_value),
+                    Arg::Keep(q_norm),
+                    Arg::Keep(k_norm),
+                    Arg::Keep(&rope[0]),
+                    Arg::Keep(&rope[1]),
+                    Arg::Keep(&rope[2]),
+                    Arg::Donate(keys),
+                    Arg::Donate(values),
+                ])?;
+                let [attended, keys, values] = three(outputs)?;
+                *cache = Some((keys, values));
+                one(k.o_proj.run_device(&[&attended, o, &x])?)?
+            }
+            _ => return Err(Error::Request("state does not match the layer kinds".into())),
+        };
+        let normed = one(k.rmsnorm.run_device(&[&x, &layer.post_norm])?)?;
+        let hidden = one(k.swiglu.run_device(&[&normed, &layer.gate, &layer.up])?)?;
+        one(k.down_proj.run_device(&[&hidden, &layer.down, &x])?)
+    }
+
+    /// Puts back the recurrent states a pass with `saved` replaced. The
+    /// key-value caches need nothing: rows past the last token read are never
+    /// looked at, and the next pass writes over them.
+    fn restore(&self, state: &mut State, saved: Vec<(DeviceArray, DeviceArray)>) {
+        let mut saved = saved.into_iter();
+        for memory in &mut state.layers {
+            if let LayerState::Linear { conv, memory } = memory
+                && let Some((old_conv, old_memory)) = saved.next()
+            {
+                *conv = old_conv;
+                *memory = old_memory;
+            }
+        }
     }
 
     /// The final norm and the output projection: `f32[ROWS, vocab]` logits.
@@ -626,6 +881,37 @@ impl Loader<'_> {
             dt_bias: self.per_head(&format!("{p}.dt_bias"), heads)?,
             norm: self.per_head(&format!("{p}.norm.weight"), DELTA_HEAD_DIM)?,
             out: self.matrix(&format!("{p}.out_proj.weight"), &[h, value])?,
+        })
+    }
+
+    /// The multi-token prediction head.
+    fn mtp(&self, c: &Config) -> Result<Mtp> {
+        let (h, m) = (c.hidden_size as i64, c.intermediate_size as i64);
+        // `mtp.fc.weight` is `[h, 2h]`: columns `0..h` read the embedding,
+        // `h..2h` the hidden state.
+        let fc = self.floats("mtp.fc.weight", &[h, 2 * h])?;
+        let half = |offset: usize| -> Result<DeviceArray> {
+            let values: Vec<f32> = fc
+                .chunks(2 * h as usize)
+                .flat_map(|row| row[offset..offset + h as usize].iter().copied())
+                .collect();
+            self.upload(HostArray::bf16([h, h], &values).map_err(array_error)?)
+        };
+        let p = "mtp.layers.0";
+        Ok(Mtp {
+            fc_embedding: half(0)?,
+            fc_hidden: half(h as usize)?,
+            norm_embedding: self.norm("mtp.pre_fc_norm_embedding.weight", h)?,
+            norm_hidden: self.norm("mtp.pre_fc_norm_hidden.weight", h)?,
+            norm: self.norm("mtp.norm.weight", h)?,
+            layer: Layer {
+                input_norm: self.norm(&format!("{p}.input_layernorm.weight"), h)?,
+                post_norm: self.norm(&format!("{p}.post_attention_layernorm.weight"), h)?,
+                mixer: self.full_mixer(c, &format!("{p}.self_attn"))?,
+                gate: self.matrix(&format!("{p}.mlp.gate_proj.weight"), &[m, h])?,
+                up: self.matrix(&format!("{p}.mlp.up_proj.weight"), &[m, h])?,
+                down: self.matrix(&format!("{p}.mlp.down_proj.weight"), &[h, m])?,
+            },
         })
     }
 

@@ -3,13 +3,15 @@
 //! ```text
 //! generate DIR "The capital of France is" [--tokens 16] [--max-len 256]
 //!     [--temperature T [--top-k K] [--top-p P] [--seed S]] [--stepwise]
+//!     [--speculative]
 //! generate DIR --prompts tools/qwen35/prompts.txt [...]
 //! ```
 //!
 //! Greedy by default. Prints the new token ids, the text, and the five best
 //! logits of the first new token, the format `tools/qwen35/reference.py`
 //! prints too. `--stepwise` reads the prompt one token at a time instead of
-//! in chunks, which must give the same tokens.
+//! in chunks, which must give the same tokens; `--speculative` decodes with
+//! the multi-token prediction head (greedy only), which must too.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -61,6 +63,7 @@ fn run() -> Result<(), Failure> {
             seed: flag(&args, "--seed", 0),
         },
         chunked_prompt: !args.iter().any(|a| a == "--stepwise"),
+        speculative: args.iter().any(|a| a == "--speculative"),
     };
 
     let tokenizer = Tokenizer::from_dir(&dir)?;
@@ -91,6 +94,9 @@ fn report(
         tokens.len(),
         decode_ms / tokens.len().saturating_sub(1).max(1) as f32
     );
+    if generation.drafted > 0 {
+        println!("speculative: {} of {} guesses accepted", generation.accepted, generation.drafted);
+    }
     println!("prompt ids: {ids:?}");
     println!("tokens: {tokens:?}");
     println!("text: {:?}", tokenizer.decode(tokens)?);

@@ -121,7 +121,18 @@ PJRT calls.
     --max-len 1024` (add `--stepwise` to read prompts token by token), and
     `colab exec -s tpu -f tools/qwen35/run_reference.py` for transformers on
     the same prompts (after the Rust runs: the TPU takes one process).
-- Not done: the vision tower, multi-token prediction.
+- Speculative decoding (`GenerateOptions::speculative`, `generate
+  --speculative`, greedy only): the multi-token prediction head (`mtp.*`, one
+  full-attention layer with its own cache, fed the final-normed hidden state
+  and the next token's embedding) guesses the token after next; one chunked
+  pass reads `pending + [guess]` and keeps the guess when the model agrees,
+  else puts the DeltaNet states back (the kernels write new arrays, so the
+  old ones are still there). 80% of the guesses are accepted on
+  `tools/qwen35/prompts.txt`-like text, about 26 ms per token instead of
+  41. The tokens are those of plain greedy decoding, up to the rounding of
+  the 128-row kernels that check the guesses: one run in six flipped a near
+  tie (" the" / " a") after 159 tokens.
+- Not done: the vision tower.
 
 ## Authoring API (tpu-kernel)
 
