@@ -2,9 +2,13 @@
 //!
 //! libtpu runs a Mosaic kernel through an XLA custom call named
 //! `tpu_custom_call`. The serialized kernel travels base64-encoded inside the
-//! JSON `backend_config` of that call. This crate prints the smallest StableHLO
-//! module that does this, in MLIR text form, which PJRT accepts as a program in
-//! the `"mlir"` format (verified on TPU v5e, see `reference/README.md`).
+//! JSON `backend_config` of that call. This crate prints, in MLIR text form,
+//! which PJRT accepts as a program in the `"mlir"` format (verified on TPU
+//! v5e, see `reference/README.md`), the smallest StableHLO module that does
+//! this ([`MosaicCall::to_stablehlo`]), and modules that chain several kernel
+//! calls ([`Graph`]), so that one PJRT execution runs them all.
+//!
+//! It must not depend on the IR stack (pliron): kernels arrive serialized.
 
 use std::fmt::Write as _;
 
@@ -12,11 +16,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use tpu_types::TensorSpec;
 
+mod graph;
+
+pub use graph::{Graph, GraphError, Groups, ReduceOp, Value};
+
 /// Name of the XLA custom call target that executes Mosaic kernels.
 pub const TPU_CUSTOM_CALL_TARGET: &str = "tpu_custom_call";
 
 /// A single Mosaic kernel invocation, as seen from StableHLO.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MosaicCall {
     /// Kernel name, used by XLA for profiling and error messages.
     pub kernel_name: String,
@@ -41,6 +49,12 @@ pub struct MosaicCall {
     /// donated to that result in `@main`, as `jax.jit(donate_argnums=...)`
     /// does, so that XLA need not copy it.
     pub aliases: Vec<(usize, usize)>,
+    /// Scoped VMEM the kernel may use, in bytes, instead of libtpu's
+    /// default (Pallas' `vmem_limit_bytes`).
+    pub vmem_limit_bytes: Option<u64>,
+    /// Whether libtpu must legalize StableHLO ops in the kernel body
+    /// (`jax_mosaic_allow_hlo`, Kiln's spliced StableHLO).
+    pub needs_hlo_passes: bool,
 }
 
 impl MosaicCall {
@@ -60,6 +74,8 @@ impl MosaicCall {
             has_communication: false,
             collective_id: None,
             aliases: Vec::new(),
+            vmem_limit_bytes: None,
+            needs_hlo_passes: false,
         }
     }
 
@@ -72,14 +88,28 @@ impl MosaicCall {
         if let Some(id) = self.collective_id {
             let _ = write!(communication, r#""collective_id": {id}, "#);
         }
+        // Where `jax._src.tpu_custom_call` writes it: before the
+        // serialization format, and only when set.
+        if self.needs_hlo_passes {
+            communication.push_str(r#""needs_hlo_passes": true, "#);
+        }
+        // Written as `jax._src.tpu_custom_call` does, after the call's own
+        // config: memory space 1 is VMEM.
+        let scoped = match self.vmem_limit_bytes {
+            Some(bytes) => format!(
+                r#", "scoped_memory_configs": [{{"memory_space":1, "offset": 0, "size": {bytes}}}]"#
+            ),
+            None => String::new(),
+        };
         format!(
             concat!(
                 r#"{{"custom_call_config": {{"body": "{}", {}"#,
-                r#""serialization_format": 1, "needs_layout_passes": {}}}}}"#
+                r#""serialization_format": 1, "needs_layout_passes": {}}}{}}}"#
             ),
             BASE64.encode(&self.body),
             communication,
             self.needs_layout_passes,
+            scoped,
         )
     }
 
@@ -98,17 +128,39 @@ impl MosaicCall {
             })
             .collect();
         let arg_names: Vec<String> = (0..self.operands.len()).map(|i| format!("%arg{i}")).collect();
+        let result_types: Vec<String> = self.results.iter().map(tensor_type).collect();
+
+        let mut out = String::new();
+        // `write!` into a `String` cannot fail.
+        let _ = writeln!(out, "{}", module_header(module_name, 1));
+        let _ = writeln!(
+            out,
+            "  func.func public @main({}) -> {} {{",
+            args.join(", "),
+            result_list(&result_types)
+        );
+        let _ = writeln!(out, "    {}", self.custom_call_op("0", &arg_names));
+        let _ = writeln!(
+            out,
+            "    return {} : {}",
+            self.result_values("0").join(", "),
+            result_types.join(", ")
+        );
+        let _ = writeln!(out, "  }}");
+        let _ = writeln!(out, "}}");
+        out
+    }
+
+    /// The `stablehlo.custom_call` op that runs the kernel on `operands`
+    /// (SSA names), its results named after `%name`.
+    pub(crate) fn custom_call_op(&self, name: &str, operands: &[String]) -> String {
         let operand_types: Vec<String> = self.operands.iter().map(tensor_type).collect();
         let result_types: Vec<String> = self.results.iter().map(tensor_type).collect();
-        let results = result_list(&result_types);
-        let result_values: Vec<String> =
-            (0..self.results.len()).map(|i| format!("%0#{i}")).collect();
-        let (defined, returned) = if self.results.len() == 1 {
-            ("%0".to_owned(), "%0".to_owned())
+        let defined = if self.results.len() == 1 {
+            format!("%{name}")
         } else {
-            (format!("%0:{}", self.results.len()), result_values.join(", "))
+            format!("%{name}:{}", self.results.len())
         };
-
         let mut aliases = String::new();
         if !self.aliases.is_empty() {
             let pairs: Vec<String> = self
@@ -126,29 +178,34 @@ impl MosaicCall {
                 .collect();
             aliases = format!(", output_operand_aliases = [{}]", pairs.join(", "));
         }
-
-        let mut out = String::new();
-        // `write!` into a `String` cannot fail.
-        let _ = writeln!(
-            out,
-            "module @{module_name} attributes {{mhlo.num_partitions = 1 : i32, \
-             mhlo.num_replicas = 1 : i32}} {{"
-        );
-        let _ = writeln!(out, "  func.func public @main({}) -> {results} {{", args.join(", "));
-        let _ = writeln!(
-            out,
-            "    {defined} = stablehlo.custom_call @{TPU_CUSTOM_CALL_TARGET}({}) \
-             {{backend_config = {}, kernel_name = {}{aliases}}} : ({}) -> {results}",
-            arg_names.join(", "),
+        format!(
+            "{defined} = stablehlo.custom_call @{TPU_CUSTOM_CALL_TARGET}({}) \
+             {{backend_config = {}, kernel_name = {}{aliases}}} : ({}) -> {}",
+            operands.join(", "),
             mlir_string(&self.backend_config()),
             mlir_string(&self.kernel_name),
             operand_types.join(", "),
-        );
-        let _ = writeln!(out, "    return {returned} : {}", result_types.join(", "));
-        let _ = writeln!(out, "  }}");
-        let _ = writeln!(out, "}}");
-        out
+            result_list(&result_types),
+        )
     }
+
+    /// The SSA names of the results of an op defining `%name` with the
+    /// kernel's results.
+    pub(crate) fn result_values(&self, name: &str) -> Vec<String> {
+        if self.results.len() == 1 {
+            vec![format!("%{name}")]
+        } else {
+            (0..self.results.len()).map(|i| format!("%{name}#{i}")).collect()
+        }
+    }
+}
+
+/// The first line of a module that `replicas` devices run.
+pub(crate) fn module_header(module_name: &str, replicas: usize) -> String {
+    format!(
+        "module @{module_name} attributes {{mhlo.num_partitions = 1 : i32, \
+         mhlo.num_replicas = {replicas} : i32}} {{"
+    )
 }
 
 /// Prints a StableHLO ranked tensor type, e.g. `tensor<8x128xf32>`.
@@ -160,7 +217,7 @@ pub fn tensor_type(spec: &TensorSpec) -> String {
     }
 }
 
-fn result_list(types: &[String]) -> String {
+pub(crate) fn result_list(types: &[String]) -> String {
     if types.len() == 1 { types[0].clone() } else { format!("({})", types.join(", ")) }
 }
 
@@ -216,6 +273,34 @@ mod tests {
             concat!(
                 r#"{"custom_call_config": {"body": "aGk=", "has_communication": true, "#,
                 r#""collective_id": 3, "serialization_format": 1, "needs_layout_passes": true}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn backend_config_asks_for_hlo_passes() {
+        let mut call = MosaicCall::new("k", b"hi".to_vec(), vec![], vec![]);
+        call.needs_hlo_passes = true;
+        assert_eq!(
+            call.backend_config(),
+            concat!(
+                r#"{"custom_call_config": {"body": "aGk=", "needs_hlo_passes": true, "#,
+                r#""serialization_format": 1, "needs_layout_passes": true}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn backend_config_sets_the_scoped_vmem() {
+        let mut call = MosaicCall::new("k", b"hi".to_vec(), vec![], vec![]);
+        call.vmem_limit_bytes = Some(100 << 20);
+        // `pltpu.CompilerParams(vmem_limit_bytes=100 << 20)` in jax 0.11.
+        assert_eq!(
+            call.backend_config(),
+            concat!(
+                r#"{"custom_call_config": {"body": "aGk=", "serialization_format": 1, "#,
+                r#""needs_layout_passes": true}, "scoped_memory_configs": "#,
+                r#"[{"memory_space":1, "offset": 0, "size": 104857600}]}"#
             )
         );
     }

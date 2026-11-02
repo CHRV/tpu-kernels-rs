@@ -13,6 +13,9 @@ pub struct CompileOptions {
     pub num_partitions: i64,
     /// Device the program is compiled for, or -1 to let PJRT choose.
     pub device_ordinal: i64,
+    /// The id of the device of each replica ([`crate::Device::id`]), or
+    /// `None` for PJRT's default assignment.
+    pub device_assignment: Option<Vec<i64>>,
 }
 
 // CompileOptionsProto.executable_build_options.
@@ -21,6 +24,12 @@ const COMPILE_OPTIONS_EXECUTABLE_BUILD_OPTIONS: u32 = 3;
 const BUILD_OPTIONS_DEVICE_ORDINAL: u32 = 1;
 const BUILD_OPTIONS_NUM_REPLICAS: u32 = 4;
 const BUILD_OPTIONS_NUM_PARTITIONS: u32 = 5;
+const BUILD_OPTIONS_DEVICE_ASSIGNMENT: u32 = 9;
+// xla.DeviceAssignmentProto fields, and ComputationDevice's.
+const ASSIGNMENT_REPLICA_COUNT: u32 = 1;
+const ASSIGNMENT_COMPUTATION_COUNT: u32 = 2;
+const ASSIGNMENT_COMPUTATION_DEVICES: u32 = 3;
+const COMPUTATION_REPLICA_DEVICE_IDS: u32 = 1;
 
 const WIRE_VARINT: u32 = 0;
 const WIRE_LEN: u32 = 2;
@@ -31,14 +40,30 @@ impl CompileOptions {
     /// libtpu rejects empty options (`replica_count=0`), so replicas and
     /// partitions are always set explicitly.
     pub fn single_device() -> Self {
-        Self { num_replicas: 1, num_partitions: 1, device_ordinal: -1 }
+        Self { num_replicas: 1, num_partitions: 1, device_ordinal: -1, device_assignment: None }
     }
 
     /// Options for the same program running on `devices` devices, one
     /// replica per device (SPMD). A kernel that talks to other devices
     /// addresses them by replica index.
     pub fn replicated(devices: i64) -> Self {
-        Self { num_replicas: devices, num_partitions: 1, device_ordinal: -1 }
+        Self {
+            num_replicas: devices,
+            num_partitions: 1,
+            device_ordinal: -1,
+            device_assignment: None,
+        }
+    }
+
+    /// Options for one replica per device of `ids` (device ids, see
+    /// [`crate::Device::id`]): replica `r` runs on device `ids[r]`.
+    pub fn on_devices(ids: &[i64]) -> Self {
+        Self {
+            num_replicas: ids.len() as i64,
+            num_partitions: 1,
+            device_ordinal: -1,
+            device_assignment: Some(ids.to_vec()),
+        }
     }
 
     /// Serializes the options as a `CompileOptionsProto`.
@@ -47,6 +72,20 @@ impl CompileOptions {
         put_varint_field(&mut build, BUILD_OPTIONS_DEVICE_ORDINAL, self.device_ordinal);
         put_varint_field(&mut build, BUILD_OPTIONS_NUM_REPLICAS, self.num_replicas);
         put_varint_field(&mut build, BUILD_OPTIONS_NUM_PARTITIONS, self.num_partitions);
+        if let Some(ids) = &self.device_assignment {
+            // One computation (partition), holding the device of each replica.
+            let mut packed = Vec::new();
+            for &id in ids {
+                put_varint(&mut packed, id as u64);
+            }
+            let mut computation = Vec::new();
+            put_len_field(&mut computation, COMPUTATION_REPLICA_DEVICE_IDS, &packed);
+            let mut assignment = Vec::new();
+            put_varint_field(&mut assignment, ASSIGNMENT_REPLICA_COUNT, ids.len() as i64);
+            put_varint_field(&mut assignment, ASSIGNMENT_COMPUTATION_COUNT, 1);
+            put_len_field(&mut assignment, ASSIGNMENT_COMPUTATION_DEVICES, &computation);
+            put_len_field(&mut build, BUILD_OPTIONS_DEVICE_ASSIGNMENT, &assignment);
+        }
         let mut out = Vec::new();
         put_len_field(&mut out, COMPILE_OPTIONS_EXECUTABLE_BUILD_OPTIONS, &build);
         out
@@ -110,6 +149,20 @@ mod tests {
         let replicas = four.iter().position(|&b| b == 0x20).map(|i| four[i + 1]);
         assert_eq!(replicas, Some(4));
         assert_eq!(single[..single.len() - 4], four[..four.len() - 4].to_vec()[..single.len() - 4]);
+    }
+
+    #[test]
+    fn device_assignment_follows_the_replica_count() {
+        let encoded = CompileOptions::on_devices(&[0, 1, 3, 2]).encode();
+        let plain = CompileOptions::replicated(4).encode();
+        // The build options grow by the assignment: tag 0x4a (field 9, LEN),
+        // its length, replica count 4, one computation, and its device ids.
+        let assignment =
+            [0x4a, 0x0c, 0x08, 0x04, 0x10, 0x01, 0x1a, 0x06, 0x0a, 0x04, 0x00, 0x01, 0x03, 0x02];
+        assert_eq!(encoded[0], 0x1a);
+        assert_eq!(usize::from(encoded[1]), plain.len() - 2 + assignment.len());
+        assert_eq!(encoded[2..plain.len()], plain[2..]);
+        assert_eq!(encoded[plain.len()..], assignment);
     }
 
     #[test]

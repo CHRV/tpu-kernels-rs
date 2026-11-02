@@ -27,8 +27,29 @@ pub(crate) struct ClientInner {
 #[derive(Clone)]
 pub struct Device {
     // Keeps the client, which owns the device, alive.
-    _client: Rc<ClientInner>,
+    client: Rc<ClientInner>,
     pub(crate) raw: *mut sys::PJRT_Device,
+}
+
+impl Device {
+    /// The device's global id: what a device assignment names it by.
+    pub fn id(&self) -> Result<i32> {
+        let plugin = &self.client.plugin.inner;
+        let mut get_args = sys::PJRT_Device_GetDescription_Args {
+            struct_size: sys::PJRT_Device_GetDescription_Args_STRUCT_SIZE as usize,
+            device: self.raw,
+            ..Default::default()
+        };
+        pjrt_call!(plugin, PJRT_Device_GetDescription, &mut get_args)?;
+        // The description is owned by the device and lives as long as it.
+        let mut id_args = sys::PJRT_DeviceDescription_Id_Args {
+            struct_size: sys::PJRT_DeviceDescription_Id_Args_STRUCT_SIZE as usize,
+            device_description: get_args.device_description,
+            ..Default::default()
+        };
+        pjrt_call!(plugin, PJRT_DeviceDescription_Id, &mut id_args)?;
+        Ok(id_args.id)
+    }
 }
 
 impl Client {
@@ -58,7 +79,25 @@ impl Client {
         let raw = unsafe {
             std::slice::from_raw_parts(args.addressable_devices, args.num_addressable_devices)
         };
-        Ok(raw.iter().map(|&raw| Device { _client: self.inner.clone(), raw }).collect())
+        Ok(raw.iter().map(|&raw| Device { client: self.inner.clone(), raw }).collect())
+    }
+
+    /// The ids of the devices PJRT runs `replicas` replicas on by default,
+    /// replica by replica (one partition): an order that follows the chips'
+    /// interconnect, not necessarily that of [`Client::addressable_devices`].
+    pub fn default_device_assignment(&self, replicas: usize) -> Result<Vec<i32>> {
+        let mut assignment = vec![0; replicas];
+        let mut args = sys::PJRT_Client_DefaultDeviceAssignment_Args {
+            struct_size: sys::PJRT_Client_DefaultDeviceAssignment_Args_STRUCT_SIZE as usize,
+            client: self.inner.raw,
+            num_replicas: replicas as i32,
+            num_partitions: 1,
+            default_assignment_size: replicas,
+            default_assignment: assignment.as_mut_ptr(),
+            ..Default::default()
+        };
+        pjrt_call!(&self.inner.plugin.inner, PJRT_Client_DefaultDeviceAssignment, &mut args)?;
+        Ok(assignment)
     }
 
     /// Compiles an MLIR program (StableHLO, as text or bytecode) for one
@@ -91,6 +130,20 @@ impl Client {
         };
         pjrt_call!(&self.inner.plugin.inner, PJRT_Client_Compile, &mut args)?;
         Ok(LoadedExecutable::new(self.inner.clone(), args.executable))
+    }
+
+    /// Loads a program serialized by [`LoadedExecutable::serialize`] (with
+    /// the same plugin), on the devices it was compiled for.
+    pub fn deserialize(&self, serialized: &[u8]) -> Result<LoadedExecutable> {
+        let mut args = sys::PJRT_Executable_DeserializeAndLoad_Args {
+            struct_size: sys::PJRT_Executable_DeserializeAndLoad_Args_STRUCT_SIZE as usize,
+            client: self.inner.raw,
+            serialized_executable: serialized.as_ptr().cast(),
+            serialized_executable_size: serialized.len(),
+            ..Default::default()
+        };
+        pjrt_call!(&self.inner.plugin.inner, PJRT_Executable_DeserializeAndLoad, &mut args)?;
+        Ok(LoadedExecutable::new(self.inner.clone(), args.loaded_executable))
     }
 
     /// Copies a dense row-major host array to `device` and waits until the

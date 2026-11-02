@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Builds and runs examples of the workspace on a Kaggle TPU notebook (v5e-8).
+#
+#   scripts/kaggle-run-example.sh [package] [examples] [args]
+#
+# Like scripts/colab-run-example.sh, through the notebook's Jupyter proxy
+# (tools/kaggle/jupyter.py): JUPYTER_URL or JUPYTER_URL_FILE gives the
+# notebook's connect URL, `https://...jupyter-proxy.kaggle.net?token=...`.
+# PYTHON names a Python with `websocket-client` (default python3).
+#
+# Defaults: package `tpu-runtime`, every example of the package. Sources go
+# to /kaggle/tmp/tpu-src, the build to /kaggle/tmp/tpu-target (kept between
+# runs), and the examples run against libtpu 0.0.50, installed once in
+# /kaggle/tmp/libtpu050 (the notebook's own libtpu is another release), with
+# compiled programs kept in /kaggle/tmp/tpu-cache (TPU_COMPILATION_CACHE_DIR).
+# The TPU accepts one process at a time: do not import jax in the notebook.
+# KAGGLE_TIMEOUT (seconds, default 900) bounds the whole run.
+set -euo pipefail
+
+package="${1:-tpu-runtime}"
+examples="${2:-}"
+args="${3:-}"
+root="$(cd "$(dirname "$0")/.." && pwd)"
+python="${PYTHON:-python3}"
+client="$root/tools/kaggle/jupyter.py"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+tar -C "$root" -czf "$work/src.tgz" \
+  --exclude=target --exclude=.git \
+  Cargo.toml Cargo.lock rustfmt.toml clippy.toml crates reference
+
+cat >"$work/run.py" <<EOF
+import os, subprocess
+
+def sh(cmd):
+    print("\$ " + cmd, flush=True)
+    r = subprocess.run(["bash", "-lc", cmd], capture_output=True, text=True)
+    print(r.stdout[-6000:], r.stderr[-6000:], sep="", flush=True)
+    if r.returncode != 0:
+        raise SystemExit(f"command failed with exit code {r.returncode}")
+
+lib = "/kaggle/tmp/libtpu050/libtpu/libtpu.so"
+if not os.path.exists(lib):
+    sh("pip install -q --no-deps --target /kaggle/tmp/libtpu050 libtpu==0.0.50")
+sh("command -v cargo || ~/.cargo/bin/cargo --version || "
+   "(curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal)")
+sh("rm -rf /kaggle/tmp/tpu-src && mkdir -p /kaggle/tmp/tpu-src && "
+   "tar -xzf /kaggle/working/tpu-src.tgz -C /kaggle/tmp/tpu-src && rm /kaggle/working/tpu-src.tgz")
+names = "$examples".split() or sorted(
+    os.path.splitext(f)[0] for f in os.listdir("/kaggle/tmp/tpu-src/crates/$package/examples")
+    if f.endswith(".rs"))
+sh("cd /kaggle/tmp/tpu-src && CARGO_TARGET_DIR=/kaggle/tmp/tpu-target ~/.cargo/bin/cargo build -q --release -p $package --examples")
+failed = []
+for name in names:
+    try:
+        sh(f"cd /kaggle/tmp/tpu-src && TPU_LIBRARY_PATH={lib} TPU_STDERR_LOG_LEVEL=3 "
+           f"TPU_COMPILATION_CACHE_DIR=/kaggle/tmp/tpu-cache "
+           f"/kaggle/tmp/tpu-target/release/examples/{name} $args")
+    except SystemExit:
+        failed.append(name)
+print("FAILED: " + " ".join(failed) if failed else "all examples passed")
+EOF
+
+"$python" -I "$client" upload "$work/src.tgz" tpu-src.tgz
+"$python" -I "$client" exec -f "$work/run.py" --timeout "${KAGGLE_TIMEOUT:-900}"

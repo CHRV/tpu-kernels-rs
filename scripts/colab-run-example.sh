@@ -13,6 +13,7 @@
 #
 # The TPU accepts one process at a time: do not import jax in the session's
 # Jupyter kernel before running this (or `colab restart-kernel` first).
+# COLAB_TIMEOUT (seconds, default 900) bounds the whole run.
 set -euo pipefail
 
 session="${1:-tpu}"
@@ -59,4 +60,4 @@ print("FAILED: " + " ".join(failed) if failed else "all examples passed")
 EOF
 
 colab upload -s "$session" "$work/src.tgz" /content/tpu-src.tgz
-colab exec -s "$session" -f "$work/run.py" --timeout 900
+colab exec -s "$session" -f "$work/run.py" --timeout "${COLAB_TIMEOUT:-900}"

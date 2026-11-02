@@ -7,19 +7,31 @@
 //! * [`Runtime::compile`] / [`CompiledKernel::run`]: compile that module with
 //!   the PJRT plugin of libtpu and execute it.
 //!
+//! Several kernels can also run as one program: [`lower_call`] (or
+//! [`Runtime::lower_kernel`]) gives each kernel's call, a [`Graph`] chains them, and
+//! [`Runtime::compile_graph`] compiles the whole chain into a
+//! [`CompiledProgram`], which one PJRT execution runs.
+//!
 //! The plugin path comes from `TPU_LIBRARY_PATH`, the variable JAX uses for
-//! the same purpose.
+//! the same purpose. Compiled programs can be kept on disk
+//! ([`Runtime::with_compilation_cache`], `TPU_COMPILATION_CACHE_DIR`).
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
 
-use mosaic_export::{ExportError, ExportOptions, export};
-use tpu_hlo::MosaicCall;
+pub use mosaic_export::ExportOptions;
+use mosaic_export::{ExportError, export};
+pub use tpu_hlo::{Graph, GraphError, Groups, MosaicCall, ReduceOp, Value};
 use tpu_kernel::{Kernel, OperandSpec};
 use tpu_pjrt::{Client, CompileOptions, Device, LoadedExecutable, Plugin};
 use tpu_types::{HostArray, TensorSpec};
 
 /// Environment variable holding the path of `libtpu.so`.
 pub const TPU_LIBRARY_PATH: &str = "TPU_LIBRARY_PATH";
+
+/// Environment variable naming a directory where [`Runtime::from_env`] keeps
+/// compiled programs ([`Runtime::with_compilation_cache`]).
+pub const TPU_COMPILATION_CACHE_DIR: &str = "TPU_COMPILATION_CACHE_DIR";
 
 /// Errors of the runtime.
 #[derive(Debug, thiserror::Error)]
@@ -30,6 +42,9 @@ pub enum Error {
     /// A PJRT call failed.
     #[error(transparent)]
     Pjrt(#[from] tpu_pjrt::Error),
+    /// A program was put together wrongly.
+    #[error(transparent)]
+    Graph(#[from] GraphError),
     /// `TPU_LIBRARY_PATH` is not set.
     #[error("set {TPU_LIBRARY_PATH} to the path of libtpu.so")]
     NoLibrary,
@@ -68,6 +83,26 @@ pub fn lower_for(
     inputs: &[TensorSpec],
     outputs: &[TensorSpec],
 ) -> Result<Lowered> {
+    let (mosaic, call) = kernel_call(kernel, options, inputs, outputs)?;
+    let stablehlo = call.to_stablehlo(&format!("{}_module", kernel.name()));
+    Ok(Lowered { mosaic, stablehlo })
+}
+
+/// Lowers `kernel` (static shapes only) to the call a [`Graph`] takes,
+/// without touching any device.
+pub fn lower_call(kernel: &Kernel, options: ExportOptions) -> Result<MosaicCall> {
+    let inputs: Vec<TensorSpec> = kernel.inputs().iter().map(|s| s.array.clone()).collect();
+    let outputs: Vec<TensorSpec> = kernel.outputs().iter().map(|s| s.array.clone()).collect();
+    Ok(kernel_call(kernel, options, &inputs, &outputs)?.1)
+}
+
+/// The Mosaic text of `kernel` and its `tpu_custom_call`.
+fn kernel_call(
+    kernel: &Kernel,
+    options: ExportOptions,
+    inputs: &[TensorSpec],
+    outputs: &[TensorSpec],
+) -> Result<(String, MosaicCall)> {
     check_shapes("input", kernel.inputs(), inputs)?;
     check_shapes("output", kernel.outputs(), outputs)?;
     let mosaic = export(kernel.context(), kernel.module(), options)?;
@@ -80,8 +115,9 @@ pub fn lower_for(
     call.has_communication = kernel.has_communication();
     call.collective_id = kernel.collective_id();
     call.aliases = kernel.aliases().to_vec();
-    let stablehlo = call.to_stablehlo(&format!("{}_module", kernel.name()));
-    Ok(Lowered { mosaic, stablehlo })
+    call.vmem_limit_bytes = kernel.vmem_limit();
+    call.needs_hlo_passes = kernel.needs_hlo_passes();
+    Ok((mosaic, call))
 }
 
 fn check_shapes(role: &str, declared: &[OperandSpec], given: &[TensorSpec]) -> Result<()> {
@@ -112,36 +148,105 @@ fn check_shapes(role: &str, declared: &[OperandSpec], given: &[TensorSpec]) -> R
     Ok(())
 }
 
-/// A PJRT client. Arrays and single-device kernels use the first TPU core;
-/// replicated kernels use the first `n`.
+/// A PJRT client. Arrays, kernels and programs use the first TPU core, or
+/// the first `n` ([`Runtime::with_cores`]); replicated kernels use the
+/// first `n` they are compiled for, replica `r` on core `r`.
 pub struct Runtime {
     client: Client,
+    /// The cores, in the order of PJRT's default assignment for all of them.
     devices: Vec<Device>,
+    /// Their device ids.
+    ids: Vec<i64>,
+    /// The cores arrays are uploaded to and kernels compiled for.
+    cores: usize,
     export_options: ExportOptions,
+    /// The plugin's path, part of the cache keys.
+    library: OsString,
+    /// Where compiled programs are kept, if anywhere.
+    cache: Option<PathBuf>,
 }
 
 impl Runtime {
-    /// Loads the plugin at `libtpu` and selects its first device.
+    /// Loads the plugin at `libtpu` and selects its devices. They are
+    /// numbered in the order PJRT would run one replica on each, which
+    /// follows the chips' interconnect (on a v5e-8 it differs from the
+    /// order the client lists them in).
     pub fn new(libtpu: impl AsRef<OsStr>) -> Result<Self> {
+        let library = libtpu.as_ref().to_owned();
         let plugin = Plugin::load(libtpu)?;
         let client = plugin.create_client()?;
-        let devices = client.addressable_devices()?;
+        let mut devices = client.addressable_devices()?;
         if devices.is_empty() {
             return Err(Error::Arguments("the plugin exposes no device".to_owned()));
         }
-        Ok(Self { client, devices, export_options: ExportOptions::default() })
+        let mut ids =
+            devices.iter().map(|d| d.id().map(i64::from)).collect::<Result<Vec<_>, _>>()?;
+        let order = client.default_device_assignment(devices.len())?;
+        let position = |id: i64| order.iter().position(|&o| i64::from(o) == id);
+        if ids.iter().all(|&id| position(id).is_some()) {
+            let mut paired: Vec<(Device, i64)> = devices.into_iter().zip(ids).collect();
+            paired.sort_by_key(|&(_, id)| position(id));
+            (devices, ids) = paired.into_iter().unzip();
+        }
+        Ok(Self {
+            client,
+            devices,
+            ids,
+            cores: 1,
+            export_options: ExportOptions::default(),
+            library,
+            cache: None,
+        })
     }
 
-    /// Like [`Runtime::new`], with the path taken from `TPU_LIBRARY_PATH`.
+    /// Keeps every program compiled from now on in `dir`, and loads it from
+    /// there instead of compiling it again (in this process or a later one):
+    /// a large model's passes take minutes to compile. A program is found by
+    /// a hash of its StableHLO, its compile options and the plugin's path.
+    pub fn with_compilation_cache(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cache = Some(dir.into());
+        self
+    }
+
+    /// Runs everything on the first `cores` cores, the same program on each
+    /// (SPMD): [`Runtime::upload`] puts an array on each, kernels are
+    /// compiled for each, and a [`DeviceArray`] has a buffer on each, which
+    /// a kernel reads and writes on its own core only. Collectives of a
+    /// program ([`Graph::all_reduce_sum`]) combine the cores' buffers.
+    pub fn with_cores(mut self, cores: usize) -> Result<Self> {
+        if cores == 0 || cores > self.devices.len() {
+            return Err(no_such_device(cores.saturating_sub(1), &self.devices));
+        }
+        self.cores = cores;
+        Ok(self)
+    }
+
+    /// Number of cores arrays and kernels use (1 unless
+    /// [`Runtime::with_cores`] says otherwise).
+    pub fn cores(&self) -> usize {
+        self.cores
+    }
+
+    /// Like [`Runtime::new`], with the path taken from `TPU_LIBRARY_PATH`,
+    /// and a compilation cache in `TPU_COMPILATION_CACHE_DIR` if it is set.
     pub fn from_env() -> Result<Self> {
         let path = std::env::var_os(TPU_LIBRARY_PATH).ok_or(Error::NoLibrary)?;
-        Self::new(path)
+        let runtime = Self::new(path)?;
+        Ok(match std::env::var_os(TPU_COMPILATION_CACHE_DIR) {
+            Some(dir) => runtime.with_compilation_cache(dir),
+            None => runtime,
+        })
     }
 
     /// Sets the Mosaic version kernels are exported with.
     pub fn with_export_options(mut self, options: ExportOptions) -> Self {
         self.export_options = options;
         self
+    }
+
+    /// The Mosaic version kernels are exported with.
+    pub fn export_options(&self) -> ExportOptions {
+        self.export_options
     }
 
     /// The loaded plugin.
@@ -154,13 +259,39 @@ impl Runtime {
         self.devices.len()
     }
 
-    /// Copies `array` to the first TPU core. The result stays in device
-    /// memory until it is dropped or read with [`DeviceArray::to_host`].
+    /// Copies `array` to the first TPU core, or to each of the
+    /// [`Runtime::cores`]. The result stays in device memory until it is
+    /// dropped or read with [`DeviceArray::to_host`].
     pub fn upload(&self, array: &HostArray) -> Result<DeviceArray> {
-        self.upload_to(0, array)
+        replicate(&self.client, &self.devices[..self.cores], array)
     }
 
-    /// Copies `array` to core number `device`.
+    /// Copies `shards[r]` to core `r`, one per core of [`Runtime::cores`]:
+    /// one array, with each core's own values. The shards must have the
+    /// same type.
+    pub fn upload_shards(&self, shards: &[HostArray]) -> Result<DeviceArray> {
+        let Some(first) = shards.first() else {
+            return Err(Error::Arguments("no shard to upload".to_owned()));
+        };
+        if shards.len() != self.cores || shards.iter().any(|s| s.spec() != first.spec()) {
+            return Err(Error::Arguments(format!(
+                "{} shards for {} cores, or shards of different types",
+                shards.len(),
+                self.cores
+            )));
+        }
+        let buffers = shards
+            .iter()
+            .zip(&self.devices)
+            .map(|(shard, device)| {
+                let spec = shard.spec();
+                Ok(self.client.buffer_from_bytes(spec.dtype, shard.bytes(), &spec.dims, device)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(DeviceArray { buffers, spec: first.spec().clone() })
+    }
+
+    /// Copies `array` to core number `device` only.
     pub fn upload_to(&self, device: usize, array: &HostArray) -> Result<DeviceArray> {
         let device =
             self.devices.get(device).ok_or_else(|| no_such_device(device, &self.devices))?;
@@ -184,7 +315,7 @@ impl Runtime {
         inputs: &[TensorSpec],
         outputs: &[TensorSpec],
     ) -> Result<CompiledKernel> {
-        self.compile_on(kernel, 1, inputs, outputs)
+        self.compile_on(kernel, self.cores, inputs, outputs)
     }
 
     /// Lowers and compiles `kernel` to run on the first `devices` cores at
@@ -195,6 +326,40 @@ impl Runtime {
         let inputs: Vec<TensorSpec> = kernel.inputs().iter().map(|s| s.array.clone()).collect();
         let outputs: Vec<TensorSpec> = kernel.outputs().iter().map(|s| s.array.clone()).collect();
         self.compile_on(kernel, devices, &inputs, &outputs)
+    }
+
+    /// Lowers `kernel` (static shapes only) to the call a [`Graph`] takes.
+    pub fn lower_kernel(&self, kernel: &Kernel) -> Result<MosaicCall> {
+        lower_call(kernel, self.export_options)
+    }
+
+    /// Compiles `graph` for the first [`Graph::replicas`] cores, or, for a
+    /// graph of one replica, for the [`Runtime::cores`]. Its arguments are the program's inputs, in
+    /// order; the donated ones ([`Graph::donate`]) can be given up with
+    /// [`Arg::Donate`].
+    pub fn compile_graph(&self, graph: &Graph, name: &str) -> Result<CompiledProgram> {
+        // A program without collectives runs on each core alone.
+        let devices = if graph.replicas() > 1 { graph.replicas() } else { self.cores };
+        if devices > self.devices.len() {
+            return Err(Error::Arguments(format!(
+                "a program of {devices} replicas needs that many cores; the client has {}",
+                self.devices.len()
+            )));
+        }
+        let stablehlo = graph.to_stablehlo(name);
+        let options = CompileOptions::on_devices(&self.ids[..devices]);
+        let executable = self.compile_text(&stablehlo, &options)?;
+        Ok(CompiledProgram {
+            executable: Executable {
+                client: self.client.clone(),
+                devices: self.devices[..devices].to_vec(),
+                executable,
+                inputs: graph.arguments().to_vec(),
+                outputs: graph.output_specs(),
+                aliases: graph.donations().to_vec(),
+            },
+            stablehlo,
+        })
     }
 
     fn compile_on(
@@ -211,33 +376,120 @@ impl Runtime {
             )));
         }
         let lowered = lower_for(kernel, self.export_options, inputs, outputs)?;
-        let options = if devices == 1 {
-            CompileOptions::single_device()
-        } else {
-            CompileOptions::replicated(devices as i64)
-        };
-        let executable = self.client.compile_mlir(&lowered.stablehlo, &options)?;
+        let options = CompileOptions::on_devices(&self.ids[..devices]);
+        let executable = self.compile_text(&lowered.stablehlo, &options)?;
         Ok(CompiledKernel {
-            client: self.client.clone(),
-            devices: self.devices[..devices].to_vec(),
-            executable,
-            inputs: inputs.to_vec(),
-            outputs: outputs.to_vec(),
-            aliases: kernel.aliases().to_vec(),
+            executable: Executable {
+                client: self.client.clone(),
+                devices: self.devices[..devices].to_vec(),
+                executable,
+                inputs: inputs.to_vec(),
+                outputs: outputs.to_vec(),
+                aliases: kernel.aliases().to_vec(),
+            },
             lowered,
         })
     }
 }
 
-/// A kernel compiled for one TPU core, or for several (replicated).
-pub struct CompiledKernel {
+impl Runtime {
+    /// Compiles `stablehlo`, or loads it from the compilation cache.
+    fn compile_text(&self, stablehlo: &str, options: &CompileOptions) -> Result<LoadedExecutable> {
+        let Some(dir) = &self.cache else {
+            return Ok(self.client.compile_mlir(stablehlo, options)?);
+        };
+        let encoded = options.encode();
+        let key = cache_key(&[self.library.as_encoded_bytes(), stablehlo.as_bytes(), &encoded]);
+        let path = dir.join(format!("{key:032x}.pjrt"));
+        if let Ok(bytes) = std::fs::read(&path)
+            && let Ok(executable) = self.client.deserialize(&bytes)
+        {
+            return Ok(executable);
+        }
+        let executable = self.client.compile_mlir(stablehlo, options)?;
+        // A cache that cannot be written only costs a later compilation.
+        if let Ok(bytes) = executable.serialize()
+            && std::fs::create_dir_all(dir).is_ok()
+        {
+            let partial = path.with_extension("partial");
+            if std::fs::write(&partial, bytes).is_ok() {
+                let _ = std::fs::rename(&partial, &path);
+            }
+        }
+        Ok(executable)
+    }
+}
+
+/// A 128-bit FNV-1a hash of `parts`, each preceded by its length.
+fn cache_key(parts: &[&[u8]]) -> u128 {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET;
+    for part in parts {
+        for &byte in (part.len() as u64).to_le_bytes().iter().chain(part.iter()) {
+            hash ^= u128::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    }
+    hash
+}
+
+/// A compiled module and the signature it was compiled for: what kernels and
+/// programs share.
+struct Executable {
     client: Client,
     devices: Vec<Device>,
     executable: LoadedExecutable,
     inputs: Vec<TensorSpec>,
     outputs: Vec<TensorSpec>,
+    /// Pairs `(input, output)` whose buffers can be shared.
     aliases: Vec<(usize, usize)>,
+}
+
+/// A kernel compiled for one TPU core, or for several (replicated).
+pub struct CompiledKernel {
+    executable: Executable,
     lowered: Lowered,
+}
+
+/// A [`Graph`] of kernels compiled for one TPU core, or for each of
+/// [`Graph::replicas`] cores.
+pub struct CompiledProgram {
+    executable: Executable,
+    stablehlo: String,
+}
+
+impl CompiledProgram {
+    /// The StableHLO module the program was compiled from.
+    pub fn stablehlo(&self) -> &str {
+        &self.stablehlo
+    }
+
+    /// Runs the program on arrays that already live on the TPU, and leaves
+    /// the outputs there. On several cores, each array has a buffer on each
+    /// of them (see [`Runtime::with_cores`]), and so do the outputs.
+    pub fn run_device(&self, inputs: &[&DeviceArray]) -> Result<Vec<DeviceArray>> {
+        self.executable.call(inputs.iter().map(|&a| Arg::Keep(a)).collect())
+    }
+
+    /// Runs the program, donating the inputs marked [`Arg::Donate`] to the
+    /// outputs [`Graph::donate`] gave them.
+    pub fn call(&self, inputs: Vec<Arg<'_>>) -> Result<Vec<DeviceArray>> {
+        self.executable.call(inputs)
+    }
+
+    /// Number of cores the program runs on.
+    pub fn num_devices(&self) -> usize {
+        self.executable.devices.len()
+    }
+
+    /// Runs a replicated program on arrays of one buffer each: `inputs[r]`
+    /// are the arguments of core `r` (arrays uploaded to it with
+    /// [`Runtime::upload_to`]), donated the same way on every core. Returns
+    /// the outputs of every core.
+    pub fn call_devices(&self, inputs: Vec<Vec<Arg<'_>>>) -> Result<Vec<Vec<DeviceArray>>> {
+        self.executable.call_devices(inputs)
+    }
 }
 
 /// An input of [`CompiledKernel::call`].
@@ -272,26 +524,34 @@ impl CompiledKernel {
 
     /// Number of cores the kernel runs on.
     pub fn num_devices(&self) -> usize {
-        self.devices.len()
+        self.executable.devices.len()
     }
 
     /// Runs the kernel and returns its outputs. Each input must match the
-    /// element type and dimensions the kernel declares.
+    /// element type and dimensions the kernel declares. A kernel compiled
+    /// for several cores gets the inputs on each, and the outputs are the
+    /// first core's.
     pub fn run(&self, inputs: &[HostArray]) -> Result<Vec<HostArray>> {
-        let mut outputs = self.run_replicated(&[inputs.to_vec()])?;
-        Ok(outputs.remove(0))
+        let e = &self.executable;
+        let uploaded = inputs
+            .iter()
+            .map(|a| replicate(&e.client, &e.devices, a))
+            .collect::<Result<Vec<_>>>()?;
+        let arguments: Vec<&DeviceArray> = uploaded.iter().collect();
+        self.run_device(&arguments)?.iter().map(DeviceArray::to_host).collect()
     }
 
     /// Runs a replicated kernel: `inputs[r]` are the arguments of core `r`,
     /// and the result holds the outputs of every core. There must be one list
     /// per core the kernel was compiled for.
     pub fn run_replicated(&self, inputs: &[Vec<HostArray>]) -> Result<Vec<Vec<HostArray>>> {
+        let e = &self.executable;
         let uploaded = inputs
             .iter()
             .enumerate()
             .map(|(r, list)| {
-                let device = self.devices.get(r).ok_or_else(|| no_such_device(r, &self.devices))?;
-                list.iter().map(|a| upload(&self.client, device, a)).collect::<Result<Vec<_>>>()
+                let device = e.devices.get(r).ok_or_else(|| no_such_device(r, &e.devices))?;
+                list.iter().map(|a| upload(&e.client, device, a)).collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?;
         let arguments: Vec<Vec<&DeviceArray>> =
@@ -304,71 +564,123 @@ impl CompiledKernel {
 
     /// Runs the kernel on arrays that already live on the TPU, and leaves
     /// the outputs there. Each input must match the element type and
-    /// dimensions the kernel declares.
+    /// dimensions the kernel declares, and have a buffer on each core the
+    /// kernel runs on.
     pub fn run_device(&self, inputs: &[&DeviceArray]) -> Result<Vec<DeviceArray>> {
-        let mut outputs = self.run_devices(&[inputs.to_vec()])?;
-        Ok(outputs.remove(0))
+        self.executable.call(inputs.iter().map(|&a| Arg::Keep(a)).collect())
     }
 
     /// [`Self::run_replicated`] on arrays that already live on the TPU:
     /// `inputs[r]` must have been uploaded to core `r`.
     pub fn run_devices(&self, inputs: &[Vec<&DeviceArray>]) -> Result<Vec<Vec<DeviceArray>>> {
+        let lists = inputs.iter().map(|l| l.iter().map(|&a| Arg::Keep(a)).collect()).collect();
+        self.executable.call_devices(lists)
+    }
+
+    /// Runs the kernel, donating the inputs marked [`Arg::Donate`]: their
+    /// outputs (see [`tpu_kernel::KernelDef::alias`]) are written in place,
+    /// which is how a cache is updated without copying it.
+    pub fn call(&self, inputs: Vec<Arg<'_>>) -> Result<Vec<DeviceArray>> {
+        self.executable.call(inputs)
+    }
+}
+
+impl Executable {
+    /// Runs on arrays with a buffer on each core of the executable: core `r`
+    /// gets buffer `r` of every input, and the outputs have one buffer per
+    /// core.
+    fn call(&self, inputs: Vec<Arg<'_>>) -> Result<Vec<DeviceArray>> {
+        let cores = self.devices.len();
+        if let Some(i) = inputs.iter().position(|a| a.array().buffers.len() != cores) {
+            return Err(Error::Arguments(format!(
+                "input {i} is on {} cores but the program runs on {cores}",
+                inputs[i].array().buffers.len()
+            )));
+        }
+        let arrays: Vec<&DeviceArray> = inputs.iter().map(Arg::array).collect();
+        self.check_inputs(&arrays)?;
+        let donated = self.donated(&inputs)?;
+        let buffers: Vec<Vec<&tpu_pjrt::Buffer>> =
+            (0..cores).map(|r| arrays.iter().map(|a| &a.buffers[r]).collect()).collect();
+        let per_core = self.executable.execute_donating(&buffers, &donated)?;
+        // The donated arrays are dropped here, after the execution consumed
+        // them.
+        drop(inputs);
+        let mut outputs: Vec<Vec<tpu_pjrt::Buffer>> =
+            self.outputs.iter().map(|_| Vec::new()).collect();
+        for list in per_core {
+            for (output, buffer) in outputs.iter_mut().zip(list) {
+                output.push(buffer);
+            }
+        }
+        Ok(outputs
+            .into_iter()
+            .zip(&self.outputs)
+            .map(|(buffers, spec)| DeviceArray { buffers, spec: spec.clone() })
+            .collect())
+    }
+
+    /// One argument list per core, of arrays of one buffer each; every list
+    /// donates the same positions.
+    fn call_devices(&self, inputs: Vec<Vec<Arg<'_>>>) -> Result<Vec<Vec<DeviceArray>>> {
         if inputs.len() != self.devices.len() {
             return Err(Error::Arguments(format!(
-                "the kernel runs on {} devices but {} argument lists were given",
+                "the program runs on {} devices but {} argument lists were given",
                 self.devices.len(),
                 inputs.len()
             )));
         }
-        for list in inputs {
+        let donated =
+            inputs.first().map(|list| self.donated(list)).transpose()?.unwrap_or_default();
+        for list in &inputs {
+            if self.donated(list)? != donated {
+                return Err(Error::Arguments(
+                    "every device must donate the same inputs".to_owned(),
+                ));
+            }
+            if list.iter().any(|a| a.array().buffers.len() != 1) {
+                return Err(Error::Arguments(
+                    "per-core argument lists take arrays on one core".to_owned(),
+                ));
+            }
+        }
+        let arrays: Vec<Vec<&DeviceArray>> =
+            inputs.iter().map(|list| list.iter().map(Arg::array).collect()).collect();
+        for list in &arrays {
             self.check_inputs(list)?;
         }
-        let arguments: Vec<Vec<&tpu_pjrt::Buffer>> =
-            inputs.iter().map(|l| l.iter().map(|a| &a.buffer).collect()).collect();
-        let outputs = self.executable.execute_replicated(&arguments)?;
+        let buffers: Vec<Vec<&tpu_pjrt::Buffer>> =
+            arrays.iter().map(|list| list.iter().map(|a| &a.buffers[0]).collect()).collect();
+        let outputs = self.executable.execute_donating(&buffers, &donated)?;
+        // The donated arrays are dropped here, after the execution consumed
+        // them.
+        drop(inputs);
         Ok(outputs
             .into_iter()
             .map(|list| {
                 list.into_iter()
                     .zip(&self.outputs)
-                    .map(|(buffer, spec)| DeviceArray { buffer, spec: spec.clone() })
+                    .map(|(buffer, spec)| DeviceArray { buffers: vec![buffer], spec: spec.clone() })
                     .collect()
             })
             .collect())
     }
 
-    /// Runs the kernel on one core, donating the inputs marked
-    /// [`Arg::Donate`]: their outputs (see [`tpu_kernel::KernelDef::alias`])
-    /// are written in place, which is how a cache is updated without
-    /// copying it.
-    pub fn call(&self, inputs: Vec<Arg<'_>>) -> Result<Vec<DeviceArray>> {
-        if self.devices.len() != 1 {
-            return Err(Error::Arguments("`call` runs kernels compiled for one core".to_owned()));
+    /// The positions of the donated inputs, which must have an output
+    /// aliased to them.
+    fn donated(&self, inputs: &[Arg<'_>]) -> Result<Vec<usize>> {
+        let donated: Vec<usize> = inputs
+            .iter()
+            .enumerate()
+            .filter(|(_, input)| matches!(input, Arg::Donate(_)))
+            .map(|(i, _)| i)
+            .collect();
+        if let Some(&i) = donated.iter().find(|&&i| !self.aliases.iter().any(|&(a, _)| a == i)) {
+            return Err(Error::Arguments(format!(
+                "input {i} is donated but no output is aliased to it"
+            )));
         }
-        let mut donated = Vec::new();
-        for (i, input) in inputs.iter().enumerate() {
-            if matches!(input, Arg::Donate(_)) {
-                if !self.aliases.iter().any(|&(operand, _)| operand == i) {
-                    return Err(Error::Arguments(format!(
-                        "input {i} is donated but no output is aliased to it"
-                    )));
-                }
-                donated.push(i);
-            }
-        }
-        let arrays: Vec<&DeviceArray> = inputs.iter().map(Arg::array).collect();
-        self.check_inputs(&arrays)?;
-        let buffers: Vec<&tpu_pjrt::Buffer> = arrays.iter().map(|a| &a.buffer).collect();
-        let mut outputs = self.executable.execute_donating(&[buffers], &donated)?;
-        // The donated arrays are dropped here, after the execution consumed
-        // them.
-        drop(inputs);
-        Ok(outputs
-            .remove(0)
-            .into_iter()
-            .zip(&self.outputs)
-            .map(|(buffer, spec)| DeviceArray { buffer, spec: spec.clone() })
-            .collect())
+        Ok(donated)
     }
 
     fn check_inputs(&self, inputs: &[&DeviceArray]) -> Result<()> {
@@ -397,7 +709,17 @@ impl CompiledKernel {
 fn upload(client: &Client, device: &Device, array: &HostArray) -> Result<DeviceArray> {
     let spec = array.spec();
     let buffer = client.buffer_from_bytes(spec.dtype, array.bytes(), &spec.dims, device)?;
-    Ok(DeviceArray { buffer, spec: spec.clone() })
+    Ok(DeviceArray { buffers: vec![buffer], spec: spec.clone() })
+}
+
+/// `array` on each of `devices`.
+fn replicate(client: &Client, devices: &[Device], array: &HostArray) -> Result<DeviceArray> {
+    let spec = array.spec();
+    let buffers = devices
+        .iter()
+        .map(|d| Ok(client.buffer_from_bytes(spec.dtype, array.bytes(), &spec.dims, d)?))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(DeviceArray { buffers, spec: spec.clone() })
 }
 
 fn no_such_device(index: usize, devices: &[Device]) -> Error {
@@ -406,8 +728,12 @@ fn no_such_device(index: usize, devices: &[Device]) -> Error {
 
 /// An array in TPU memory: the weights of a model, or the activations
 /// passed from one kernel to the next without going through the host.
+///
+/// It has a buffer on each core it lives on, of the same type: the same
+/// values on each ([`Runtime::upload`] on several cores), or each core's own
+/// ([`Runtime::upload_shards`], and what the cores of a program compute).
 pub struct DeviceArray {
-    buffer: tpu_pjrt::Buffer,
+    buffers: Vec<tpu_pjrt::Buffer>,
     spec: TensorSpec,
 }
 
@@ -417,9 +743,27 @@ impl DeviceArray {
         &self.spec
     }
 
-    /// Copies the array back to the host.
+    /// Number of cores the array has a buffer on.
+    pub fn cores(&self) -> usize {
+        self.buffers.len()
+    }
+
+    /// Copies the array back to the host: the buffer of its first core.
     pub fn to_host(&self) -> Result<HostArray> {
-        HostArray::from_bytes(self.spec.clone(), self.buffer.to_bytes()?)
+        self.shard_to_host(0)
+    }
+
+    /// Copies the buffer of each core back to the host.
+    pub fn to_host_shards(&self) -> Result<Vec<HostArray>> {
+        (0..self.buffers.len()).map(|r| self.shard_to_host(r)).collect()
+    }
+
+    fn shard_to_host(&self, core: usize) -> Result<HostArray> {
+        let buffer = self
+            .buffers
+            .get(core)
+            .ok_or_else(|| Error::Arguments(format!("the array has no buffer on core {core}")))?;
+        HostArray::from_bytes(self.spec.clone(), buffer.to_bytes()?)
             .map_err(|e| Error::Arguments(e.to_string()))
     }
 }

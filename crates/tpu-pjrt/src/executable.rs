@@ -48,6 +48,54 @@ impl LoadedExecutable {
         Ok(num_args.num_outputs)
     }
 
+    /// The compiled program as bytes, for [`crate::Client::deserialize`]
+    /// (a compilation cache).
+    pub fn serialize(&self) -> Result<Vec<u8>> {
+        let plugin = &self.client.plugin.inner;
+        let mut get_args = sys::PJRT_LoadedExecutable_GetExecutable_Args {
+            struct_size: sys::PJRT_LoadedExecutable_GetExecutable_Args_STRUCT_SIZE as usize,
+            loaded_executable: self.raw,
+            ..Default::default()
+        };
+        pjrt_call!(plugin, PJRT_LoadedExecutable_GetExecutable, &mut get_args)?;
+        let executable = get_args.executable;
+        let mut args = sys::PJRT_Executable_Serialize_Args {
+            struct_size: sys::PJRT_Executable_Serialize_Args_STRUCT_SIZE as usize,
+            executable,
+            ..Default::default()
+        };
+        let serialized = pjrt_call!(plugin, PJRT_Executable_Serialize, &mut args).map(|()| {
+            if args.serialized_bytes.is_null() {
+                return Vec::new();
+            }
+            // SAFETY: On success `serialized_bytes` points to
+            // `serialized_bytes_size` bytes owned by `serialized_executable`,
+            // which is only freed by its deleter below.
+            unsafe {
+                std::slice::from_raw_parts(
+                    args.serialized_bytes.cast::<u8>(),
+                    args.serialized_bytes_size,
+                )
+            }
+            .to_vec()
+        });
+        if let Some(deleter) = args.serialized_executable_deleter {
+            // SAFETY: The deleter is the plugin's own, called once on the
+            // object it returned; the bytes were copied out above.
+            unsafe { deleter(args.serialized_executable) };
+        }
+        // The executable returned by `GetExecutable` is owned by the caller.
+        let mut destroy_args = sys::PJRT_Executable_Destroy_Args {
+            struct_size: sys::PJRT_Executable_Destroy_Args_STRUCT_SIZE as usize,
+            executable,
+            ..Default::default()
+        };
+        let destroyed = pjrt_call!(plugin, PJRT_Executable_Destroy, &mut destroy_args);
+        let serialized = serialized?;
+        destroyed?;
+        Ok(serialized)
+    }
+
     /// Runs the program on its single device and waits for completion.
     pub fn execute(&self, arguments: &[&Buffer]) -> Result<Vec<Buffer>> {
         let mut outputs = self.execute_replicated(&[arguments.to_vec()])?;
