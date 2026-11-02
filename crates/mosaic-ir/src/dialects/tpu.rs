@@ -387,6 +387,32 @@ impl SemBarrierOp {
     }
 }
 
+/// `tpu.device_id`: the logical id of the device running the kernel, an
+/// `i32`: its position in the device assignment, the id remote DMAs and
+/// signals address. Pallas lowers `jax.lax.axis_index` of a mesh axis to it
+/// (`(id / minor) % size`, `minor` the product of the later axes).
+#[pliron_op(
+    name = "tpu.device_id",
+    format,
+    interfaces = [NOpdsInterface<0>, OneResultInterface],
+    verifier = "succ"
+)]
+pub struct DeviceIdOp;
+
+impl DeviceIdOp {
+    /// Reads the device's logical id.
+    pub fn new(ctx: &mut Context) -> Self {
+        let i32_ty: TypeHandle = IntegerType::get(ctx, 32, Signedness::Signless).into();
+        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![i32_ty], vec![], vec![], 0);
+        Self { op }
+    }
+
+    /// The id.
+    pub fn result(&self, ctx: &Context) -> Value {
+        self.op.deref(ctx).get_result(0)
+    }
+}
+
 /// `tpu.transpose`: permutes the axes of a vector.
 #[pliron_op(
     name = "tpu.transpose",

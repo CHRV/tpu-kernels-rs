@@ -14,6 +14,8 @@ use mosaic_ir::dialects::tpu::{
     AssumeMultipleOp, EnqueueDmaOp, MemRefSliceOp, MemRefSqueezeOp, VectorStoreOp, WaitDma2Op,
 };
 use mosaic_ir::dialects::vector::{LoadOp, ShapeCastOp};
+use mosaic_ir::pliron::basic_block::BasicBlock;
+use mosaic_ir::pliron::context::Ptr;
 use mosaic_ir::pliron::r#type::TypeHandle;
 use mosaic_ir::pliron::value::Value;
 use mosaic_ir::types::scalar_type;
@@ -513,6 +515,193 @@ impl KernelBuilder<'_> {
         Ok((slots, semaphores))
     }
 
+    /// Starts streaming `sources` one after the other through `pairs` of
+    /// VMEM slots (Pallas' manual double buffering, carried across arrays):
+    /// source `j` is cut into chunks of `sources[j].rows` rows along its
+    /// first dimension, which go through pair `sources[j].pair` (each pair a
+    /// `[2, rows, ...]` buffer, at least as many rows as its sources' chunks,
+    /// and two semaphores).
+    ///
+    /// The copy of the first chunk starts now; each [`Self::stream_next`]
+    /// then works on the chunks of the next source while copying the chunk
+    /// after, which for its last chunk is the first of the following source.
+    /// Whatever the kernel does between two `stream_next` calls overlaps that
+    /// copy too. [`Self::finish_stream`] gives the pairs back once every
+    /// source was streamed.
+    pub fn chunk_stream(
+        &mut self,
+        pairs: Vec<(VmemBuffer, DmaSemaphores)>,
+        sources: Vec<StreamSource>,
+    ) -> Result<ChunkStream, KernelError> {
+        if sources.is_empty() {
+            return Err(KernelError::Shape("a chunk stream needs a source".to_owned()));
+        }
+        let mut infos = Vec::with_capacity(sources.len());
+        for (j, source) in sources.into_iter().enumerate() {
+            let (slots, semaphores) = pairs.get(source.pair).ok_or_else(|| {
+                KernelError::Shape(format!("source {j} uses pair {}, which is absent", source.pair))
+            })?;
+            let slot_dims = self.dims_of(slots.access.tile_ty);
+            let view_dims = self.view_sizes(&source.view)?;
+            let fits = match (slot_dims.as_slice(), view_dims.as_slice()) {
+                ([2, slot_rows, rest @ ..], [total, view_rest @ ..]) => {
+                    rest == view_rest
+                        && source.rows > 0
+                        && source.rows <= *slot_rows
+                        && total % source.rows == 0
+                }
+                _ => false,
+            };
+            if !fits || semaphores.len != 2 {
+                return Err(KernelError::Shape(format!(
+                    "source {j} ({view_dims:?}, chunks of {} rows) does not fit pair {} \
+                     (slots {slot_dims:?}, {} semaphores)",
+                    source.rows, source.pair, semaphores.len
+                )));
+            }
+            let rows = i32::try_from(source.rows)
+                .map_err(|_| KernelError::Shape("chunk too large".to_owned()))?;
+            let chunks = i32::try_from(view_dims[0] / source.rows)
+                .map_err(|_| KernelError::Shape("too many chunks".to_owned()))?;
+            let (value, ty) = self.memref_view(
+                source.view.base.value,
+                source.view.base.memref_ty,
+                &source.view.index,
+            )?;
+            let partial = source.rows < slot_dims[1];
+            infos.push(StreamedSource { value, ty, rows, chunks, pair: source.pair, partial });
+        }
+        let block = self.insertion_block();
+        let stream =
+            ChunkStream { used: vec![0; pairs.len()], pairs, sources: infos, next: 0, block };
+        let first = &stream.sources[0];
+        let (slots, semaphores) = &stream.pairs[first.pair];
+        self.start_streamed(first, slots, semaphores, ScalarArg::Const(0), ScalarArg::Const(0))?;
+        self.dmas_in_flight += 1;
+        Ok(stream)
+    }
+
+    /// Works on every chunk of the next source of `stream`: `body(k, i,
+    /// chunk)` gets chunk `i` (a view of the slot holding it, `[rows, ...]`)
+    /// while the next chunk is copied. It must be called where the stream
+    /// was started, not inside a region (`when`, a loop, `run_scoped`) of
+    /// that place.
+    pub fn stream_next(
+        &mut self,
+        stream: &mut ChunkStream,
+        body: impl FnOnce(&mut Self, Scalar, &VmemSlice<'_>) -> Result<(), KernelError>,
+    ) -> Result<(), KernelError> {
+        // A copy started in a region and waited for outside it (or the
+        // reverse) would hang when the region does not run.
+        if self.insertion_block() != stream.block {
+            return Err(KernelError::DmaCrossesRegion);
+        }
+        let j = stream.next;
+        let Some(source) = stream.sources.get(j) else {
+            return Err(KernelError::Shape("every source of the stream was streamed".to_owned()));
+        };
+        let base = stream.used[source.pair];
+        let following = stream.sources.get(j + 1);
+        // The slot the first chunk of the following source goes to.
+        let following_slot = following.map(|f| {
+            let used = stream.used[f.pair] + if f.pair == source.pair { source.chunks } else { 0 };
+            used % 2
+        });
+        let (slots, semaphores) = &stream.pairs[source.pair];
+        let chunks = source.chunks;
+        let pairs = &stream.pairs;
+        self.fori_loop(0, chunks, (), |k, i, ()| {
+            let shifted = k.iadd(i, base % 2);
+            let slot = k.irem(shifted, 2);
+            let next = k.iadd(i, 1);
+            let more = k.compare(next, crate::CmpIPredicate::Slt, chunks);
+            let same = |k: &mut Self| -> Result<(), KernelError> {
+                let other = k.isub(1, slot);
+                k.start_streamed(source, slots, semaphores, next.into(), other.into())
+            };
+            match (following, following_slot) {
+                (Some(f), Some(f_slot)) => k.when_else(more, same, |k| {
+                    let (f_slots, f_semaphores) = &pairs[f.pair];
+                    let (chunk, slot) = (ScalarArg::Const(0), ScalarArg::Const(f_slot));
+                    k.start_streamed(f, f_slots, f_semaphores, chunk, slot)
+                })?,
+                _ => k.when(more, same)?,
+            }
+            let (rows, buffer, semaphore) =
+                k.streamed_operands(source, slots, semaphores, i.into(), slot.into())?;
+            let op = WaitDma2Op::new(k.ctx, semaphore, rows, buffer);
+            k.push(op);
+            let chunk = if source.partial {
+                slots.at([Ix::at(slot), Ix::ds(0, i64::from(source.rows))])
+            } else {
+                slots.at([Ix::at(slot)])
+            };
+            body(k, i, &chunk)
+        })?;
+        stream.used[source.pair] += chunks;
+        stream.next += 1;
+        if stream.next == stream.sources.len() {
+            // The last chunk was waited for; nothing is in flight any more.
+            self.dmas_in_flight -= 1;
+        }
+        Ok(())
+    }
+
+    /// Gives back the pairs of a stream whose every source was streamed.
+    pub fn finish_stream(
+        &mut self,
+        stream: ChunkStream,
+    ) -> Result<Vec<(VmemBuffer, DmaSemaphores)>, KernelError> {
+        if stream.next != stream.sources.len() {
+            return Err(KernelError::Shape(format!(
+                "{} of the {} sources of the stream were not streamed",
+                stream.sources.len() - stream.next,
+                stream.sources.len()
+            )));
+        }
+        Ok(stream.pairs)
+    }
+
+    /// DMA operands of chunk `chunk` of `src` into slot `slot`: (source
+    /// rows, slot or its first rows, semaphore).
+    fn streamed_operands(
+        &mut self,
+        src: &StreamedSource,
+        slots: &VmemBuffer,
+        semaphores: &DmaSemaphores,
+        chunk: ScalarArg,
+        slot: ScalarArg,
+    ) -> Result<(Value, Value, Value), KernelError> {
+        let first_row = match chunk {
+            ScalarArg::Const(c) => ScalarArg::Const(c * src.rows),
+            ScalarArg::Value(c) => self.imul(c, src.rows).into(),
+        };
+        let rows = i64::from(src.rows);
+        let (source, _) = self.memref_view(src.value, src.ty, &[Ix::ds(first_row, rows)])?;
+        let mut index = vec![Ix::At(slot)];
+        if src.partial {
+            index.push(Ix::ds(0, rows));
+        }
+        let (buffer, _) = self.memref_view(slots.access.value, slots.memref_ty, &index)?;
+        let semaphore = self.dma_semaphore_at(semaphores, slot)?;
+        Ok((source, buffer, semaphore))
+    }
+
+    fn start_streamed(
+        &mut self,
+        src: &StreamedSource,
+        slots: &VmemBuffer,
+        semaphores: &DmaSemaphores,
+        chunk: ScalarArg,
+        slot: ScalarArg,
+    ) -> Result<(), KernelError> {
+        let (rows, buffer, semaphore) =
+            self.streamed_operands(src, slots, semaphores, chunk, slot)?;
+        let op = EnqueueDmaOp::new(self.ctx, rows, buffer, semaphore);
+        self.push(op);
+        Ok(())
+    }
+
     /// `dst` cut in chunks matching `slots`, and the number of chunks.
     fn chunked_hbm(
         &mut self,
@@ -702,6 +891,61 @@ impl KernelBuilder<'_> {
         let value = self.grid_element(grid.value, &grid.dims, elem, indices)?;
         Ok(Semaphore { value })
     }
+}
+
+/// One array of a [`ChunkStream`]: `view` cut into chunks of `rows` rows
+/// along its first dimension, streamed through pair `pair`.
+#[derive(Clone, Debug)]
+pub struct StreamSource {
+    /// The array, or a part of it.
+    pub view: HbmView,
+    /// The pair of slots, an index into the pairs given to
+    /// [`KernelBuilder::chunk_stream`].
+    pub pair: usize,
+    /// Rows per chunk.
+    pub rows: i64,
+}
+
+impl StreamSource {
+    /// `view` in chunks of `rows` rows, through pair `pair`.
+    pub fn new(view: impl Into<HbmView>, pair: usize, rows: i64) -> Self {
+        Self { view: view.into(), pair, rows }
+    }
+}
+
+/// HBM arrays streamed through VMEM one after the other, see
+/// [`KernelBuilder::chunk_stream`]. It owns its slots and semaphores until
+/// [`KernelBuilder::finish_stream`] returns them; a copy is in flight from
+/// the start until the last source is streamed.
+#[derive(Debug)]
+pub struct ChunkStream {
+    pairs: Vec<(VmemBuffer, DmaSemaphores)>,
+    sources: Vec<StreamedSource>,
+    /// Chunks streamed through each pair so far: the parity of the next
+    /// slot.
+    used: Vec<i32>,
+    /// The source the next [`KernelBuilder::stream_next`] works on.
+    next: usize,
+    /// Where the stream was started: every `stream_next` is recorded there.
+    block: Option<Ptr<BasicBlock>>,
+}
+
+impl ChunkStream {
+    /// Sources not streamed yet.
+    pub fn remaining(&self) -> usize {
+        self.sources.len() - self.next
+    }
+}
+
+#[derive(Debug)]
+struct StreamedSource {
+    value: Value,
+    ty: TypeHandle,
+    rows: i32,
+    chunks: i32,
+    pair: usize,
+    /// Whether a chunk fills only the first rows of a slot.
+    partial: bool,
 }
 
 /// The source of [`KernelBuilder::stream_in`], cut in chunks of `rows`.

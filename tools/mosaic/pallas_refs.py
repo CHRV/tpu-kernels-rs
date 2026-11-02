@@ -20,8 +20,9 @@ import os
 import re
 import sys
 
-# Two host devices give `remote_copy` a mesh to be lowered against.
-os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=2")
+# Host devices give `remote_copy` (2) and the mesh kernels (8) a mesh to be
+# lowered against.
+os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
 
 import jax
 import jax.numpy as jnp
@@ -723,6 +724,100 @@ def remote_copy():
     return fn, (f32(16, 128),)
 
 
+def mesh_ring():
+    """A ring over a 1D mesh of 8 devices, addressed by mesh coordinate.
+
+    As torch_tpu's `jax_1d_mesh_kernel`: `axis_index` of the axis, then a remote
+    copy to `{"x": right}` (`DeviceIdType.MESH`), without barrier.
+    """
+
+    def mesh_ring_kernel(x_hbm, o_hbm, send_sem, recv_sem):
+        me = jax.lax.axis_index("x")
+        right = jax.lax.rem(me + 1, jax.lax.axis_size("x"))
+        copy = pltpu.make_async_remote_copy(
+            x_hbm, o_hbm, send_sem, recv_sem, device_id={"x": right},
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+        copy.start()
+        copy.wait()
+
+    def fn(x):
+        mesh = Mesh(jax.devices()[:8], ("x",))
+
+        def per_device(block):
+            return pl.pallas_call(
+                mesh_ring_kernel,
+                out_shape=f32(8, 128),
+                in_specs=[pl.BlockSpec(memory_space=ANY)],
+                out_specs=pl.BlockSpec(memory_space=ANY),
+                scratch_shapes=[pltpu.SemaphoreType.DMA, pltpu.SemaphoreType.DMA],
+            )(block)
+
+        return jax.shard_map(
+            per_device, mesh=mesh, in_specs=P("x"), out_specs=P("x"), check_vma=False
+        )(x)
+
+    return fn, (f32(64, 128),)
+
+
+def mesh_2d():
+    """A (dp, tp) = (2, 4) mesh: an exchange along each axis.
+
+    The barrier is signaled by mesh coordinate (a dict naming one axis, the
+    other being the device's own); the copy along `tp` names one axis, the
+    copy along `dp` gives both coordinates (a tuple).
+    """
+
+    def mesh_2d_kernel(x_hbm, tp_hbm, dp_hbm, sems):
+        dp = jax.lax.axis_index("dp")
+        tp = jax.lax.axis_index("tp")
+        tp_right = jax.lax.rem(tp + 1, 4)
+        tp_left = jax.lax.rem(tp + 3, 4)
+        dp_other = 1 - dp
+        barrier = pltpu.get_barrier_semaphore()
+        pl.semaphore_signal(
+            barrier, 1, device_id={"tp": tp_left}, device_id_type=pl.DeviceIdType.MESH
+        )
+        pl.semaphore_signal(
+            barrier, 1, device_id={"dp": dp_other}, device_id_type=pl.DeviceIdType.MESH
+        )
+        pl.semaphore_wait(barrier, 2)
+        along_tp = pltpu.make_async_remote_copy(
+            x_hbm, tp_hbm, sems.at[0], sems.at[1], device_id={"tp": tp_right},
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+        along_dp = pltpu.make_async_remote_copy(
+            x_hbm, dp_hbm, sems.at[2], sems.at[3], device_id=(dp_other, tp),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+        along_tp.start()
+        along_dp.start()
+        along_tp.wait()
+        along_dp.wait()
+
+    def fn(x):
+        import numpy as np
+
+        mesh = Mesh(np.array(jax.devices()[:8]).reshape(2, 4), ("dp", "tp"))
+        both = P(("dp", "tp"))
+
+        def per_device(block):
+            return pl.pallas_call(
+                mesh_2d_kernel,
+                out_shape=(f32(8, 128), f32(8, 128)),
+                in_specs=[pl.BlockSpec(memory_space=ANY)],
+                out_specs=(pl.BlockSpec(memory_space=ANY), pl.BlockSpec(memory_space=ANY)),
+                scratch_shapes=[pltpu.SemaphoreType.DMA((4,))],
+                compiler_params=pltpu.CompilerParams(collective_id=0),
+            )(block)
+
+        return jax.shard_map(
+            per_device, mesh=mesh, in_specs=both, out_specs=(both, both), check_vma=False
+        )(x)
+
+    return fn, (f32(64, 128),)
+
+
 def narrow_casts():
     """Conversions between 8/16-bit integers, f16, f32, bf16 and s32."""
 
@@ -869,6 +964,8 @@ KERNELS = {
     "narrow_casts": narrow_casts,
     "narrow_arith": narrow_arith,
     "int8_dot": int8_dot,
+    "mesh_ring": mesh_ring,
+    "mesh_2d": mesh_2d,
 }
 
 

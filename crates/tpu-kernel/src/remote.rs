@@ -2,28 +2,32 @@
 //! signals and remote DMAs (Kiln's `DeviceId`, `AsyncRemoteCopyDescriptor`
 //! and `GetBarrierSemaphore`).
 //!
-//! Devices are named by their logical id, the position in the device
-//! assignment of the call. A kernel that uses any of this is marked as
-//! communicating, and one that uses the barrier semaphore must declare a
-//! [`crate::KernelDef::collective_id`].
+//! Devices are [`Peer`]s: a logical id, the position in the device
+//! assignment of the call, or coordinates of a [`crate::Mesh`]. A kernel
+//! that uses any of this is marked as communicating, and one that uses the
+//! barrier semaphore must declare a [`crate::KernelDef::collective_id`].
+
+use std::marker::PhantomData;
 
 use mosaic_ir::dialects::tpu::{EnqueueDmaOp, SemBarrierOp, SemSignalOp, WaitDma2Op};
 use mosaic_ir::pliron::value::Value;
 
 use crate::KernelError;
 use crate::builder::KernelBuilder;
-use crate::values::{DmaSemaphore, HbmView, ScalarArg, Semaphore};
+use crate::devices::{Peer, RemoteView};
+use crate::values::{DmaSemaphore, ScalarArg, Semaphore};
 
-/// A DMA to another device in flight. It owns both semaphores until
-/// [`KernelBuilder::wait_remote`] returns them.
+/// A DMA to another device in flight. It owns both semaphores, and borrows
+/// its VMEM sides, until [`KernelBuilder::wait_remote`] returns them.
 #[must_use = "a remote DMA must be waited for with KernelBuilder::wait_remote"]
 #[derive(Debug)]
-pub struct RemoteDma {
+pub struct RemoteDma<'a> {
     send: DmaSemaphore,
     receive: DmaSemaphore,
     source: Value,
     target: Value,
-    device: Value,
+    peer: Peer,
+    _views: PhantomData<&'a ()>,
 }
 
 impl KernelBuilder<'_> {
@@ -41,55 +45,57 @@ impl KernelBuilder<'_> {
         Ok(Semaphore { value: self.push(op).result(self.ctx) })
     }
 
-    /// Adds `amount` to `semaphore` on `device` (`pl.semaphore_signal` with
-    /// `device_id`).
+    /// Adds `amount` to `semaphore` on `peer` (`pl.semaphore_signal` with
+    /// `device_id`): a logical id, or mesh coordinates.
     pub fn signal_remote(
         &mut self,
         semaphore: Semaphore,
         amount: impl Into<ScalarArg>,
-        device: impl Into<ScalarArg>,
+        peer: impl Into<Peer>,
     ) {
         self.communicates = true;
-        let (amount, device) = (self.scalar(amount), self.scalar(device));
+        let amount = self.scalar(amount);
+        let device = self.peer_id(&peer.into());
         let op =
             SemSignalOp::remote(self.ctx, semaphore.value, amount.value, Some(device.value), None);
         self.push(op);
     }
 
-    /// Starts copying `source` to `target` on `device` (`make_async_remote_copy`
-    /// then `.start()`). Both are HBM arrays of the same shape: `source` is
-    /// local, `target` is the peer's. `send` counts what leaves, `receive`
-    /// what arrives from peers running the same kernel.
-    pub fn copy_remote(
+    /// Starts copying `source` to `target` on `peer` (`make_async_remote_copy`
+    /// then `.start()`). Both have the same shape and element type, each in
+    /// HBM or VMEM: `source` is local, `target` the peer's instance of the
+    /// memref. `send` counts what leaves, `receive` what arrives from the
+    /// peers running the same kernel (the peer's `receive` for this DMA).
+    pub fn copy_remote<'a>(
         &mut self,
-        source: impl Into<HbmView>,
-        target: impl Into<HbmView>,
+        source: impl Into<RemoteView<'a>>,
+        target: impl Into<RemoteView<'a>>,
         send: DmaSemaphore,
         receive: DmaSemaphore,
-        device: impl Into<ScalarArg>,
-    ) -> Result<RemoteDma, KernelError> {
-        let (source, source_ty) = {
-            let view = source.into();
-            self.memref_view(view.base.value, view.base.memref_ty, &view.index)?
-        };
-        let (target, target_ty) = {
-            let view = target.into();
-            self.memref_view(view.base.value, view.base.memref_ty, &view.index)?
-        };
+        peer: impl Into<Peer>,
+    ) -> Result<RemoteDma<'a>, KernelError> {
+        let (source, target, peer) = (source.into(), target.into(), peer.into());
+        // Pallas computes the peer's id, then slices the refs, the target
+        // first.
+        let device = self.peer_id(&peer);
+        let (target, target_ty) = self.remote_side(&target)?;
+        let (source, source_ty) = self.remote_side(&source)?;
         self.check_dma_shapes(source_ty, target_ty)?;
         self.communicates = true;
-        let device = self.scalar(device).value;
-        let op = EnqueueDmaOp::remote(self.ctx, source, send.value, target, receive.value, device);
+        let op =
+            EnqueueDmaOp::remote(self.ctx, source, send.value, target, receive.value, device.value);
         self.push(op);
         self.dmas_in_flight += 1;
-        Ok(RemoteDma { send, receive, source, target, device })
+        Ok(RemoteDma { send, receive, source, target, peer, _views: PhantomData })
     }
 
     /// Waits until `dma` has left this device and the peers' data has
     /// arrived, and gives back the semaphores (`.wait()` on the descriptor).
-    pub fn wait_remote(&mut self, dma: RemoteDma) -> (DmaSemaphore, DmaSemaphore) {
-        // Pallas waits for the send on the local side, then for the data
-        // sent by the peer, which carries the peer's id.
+    pub fn wait_remote(&mut self, dma: RemoteDma<'_>) -> (DmaSemaphore, DmaSemaphore) {
+        // Pallas waits for the send on the local side (device and core 0;
+        // the peer's literals are materialized, then dropped), then for the
+        // data sent by the peer, naming the peer again.
+        self.peer_literals(&dma.peer);
         let local = self.constant(0).value;
         let op = WaitDma2Op::remote(
             self.ctx,
@@ -100,12 +106,13 @@ impl KernelBuilder<'_> {
             Some(local),
         );
         self.push(op);
+        let device = self.peer_id(&dma.peer);
         let op = WaitDma2Op::remote(
             self.ctx,
             dma.receive.value,
             dma.source,
             dma.target,
-            Some(dma.device),
+            Some(device.value),
             None,
         );
         self.push(op);

@@ -90,9 +90,12 @@
 //! [`KernelBuilder::stream_out`], which own the two slots and their
 //! semaphores while they stream.
 
+mod all_reduce;
 mod builder;
+mod devices;
 mod index_map;
 mod kernel;
+mod pipeline;
 mod remote;
 mod scalar;
 mod scalar_ext;
@@ -100,17 +103,22 @@ mod scratch;
 mod slicing;
 mod smem;
 mod spec;
+mod splice;
 mod tile_ops;
 mod tile_shapes;
 mod values;
 
+pub use all_reduce::{AllReduce, AllReduceStrategy, IdSource};
 pub use builder::{DotOptions, KernelBuilder};
+pub use devices::{Mesh, Peer, RemoteView};
 pub use index_map::IndexBuilder;
 pub use kernel::{Args, Kernel, KernelDef};
 pub use mosaic_ir::attributes::{ContractPrecision, DimensionSemantics};
 pub use mosaic_ir::dialects::arith::CmpIPredicate;
+pub use pipeline::{BlockRegion, PipelineOperand, PipelineStep};
 pub use remote::RemoteDma;
 pub use scratch::Scratch;
+pub use slicing::{ChunkStream, StreamSource};
 pub use spec::{Grid, IndexMap, OperandSpec, Placement, ScratchSpec};
 pub use tile_ops::Comparison;
 pub use tpu_types::DType;
@@ -170,4 +178,8 @@ pub enum KernelError {
     /// A DMA was started inside a `when` region and not waited for in it.
     #[error("a DMA started inside `when` must be waited for inside it")]
     DmaCrossesRegion,
+    /// StableHLO given to [`KernelBuilder::splice_stablehlo`] cannot be
+    /// spliced.
+    #[error("stablehlo: {0}")]
+    Stablehlo(String),
 }

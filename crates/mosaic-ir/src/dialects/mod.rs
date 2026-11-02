@@ -9,6 +9,8 @@ pub mod func;
 pub mod math;
 pub mod memref;
 pub mod scf;
+pub mod stablehlo;
+pub mod tensor;
 pub mod tpu;
 pub mod vector;
 

@@ -645,3 +645,62 @@ fn aliases_count_scalar_prefetch_operands() {
         .unwrap();
     assert_eq!(kernel.aliases(), &[(1, 0)]);
 }
+
+/// Two `f32[64, 128]` HBM inputs streamed through one pair of
+/// `f32[2, 32, 128]` slots by `chunk_stream`; `body` drives the stream.
+fn chunk_stream_kernel(
+    rows: i64,
+    body: impl FnOnce(
+        &mut tpu_kernel::KernelBuilder<'_>,
+        tpu_kernel::ChunkStream,
+    ) -> Result<(), KernelError>,
+) -> Result<Kernel, KernelError> {
+    Kernel::builder("chunks")
+        .input(OperandSpec::hbm(spec::f32([64, 128])))
+        .input(OperandSpec::hbm(spec::f32([64, 128])))
+        .scratch(ScratchSpec::Vmem(spec::f32([2, 32, 128])))
+        .scratch(ScratchSpec::DmaSemaphores(2))
+        .build(|k, args| {
+            let pairs = vec![(args.take_vmem(0)?, args.take_semaphores(1)?)];
+            let sources = vec![
+                tpu_kernel::StreamSource::new(args.hbm_input(0)?, 0, rows),
+                tpu_kernel::StreamSource::new(args.hbm_input(1)?, 0, 16),
+            ];
+            let stream = k.chunk_stream(pairs, sources)?;
+            body(k, stream)
+        })
+}
+
+#[test]
+fn chunk_stream_builds_when_every_source_is_streamed() {
+    let result = chunk_stream_kernel(32, |k, mut stream| {
+        for _ in 0..2 {
+            k.stream_next(&mut stream, |k, _, chunk| k.load(chunk).map(|_| ()))?;
+        }
+        k.finish_stream(stream).map(|_| ())
+    });
+    assert!(result.is_ok(), "{:?}", result.err());
+}
+
+#[test]
+fn chunk_stream_checks_chunks_and_regions() {
+    // Chunks taller than the slots, or that do not divide the source.
+    for rows in [64, 24] {
+        let result = chunk_stream_kernel(rows, |_, _| Ok(()));
+        assert!(matches!(result, Err(KernelError::Shape(_))), "{rows}");
+    }
+    // A source left unstreamed leaves its first chunk in flight.
+    let result = chunk_stream_kernel(32, |k, mut stream| {
+        k.stream_next(&mut stream, |_, _, _| Ok(()))?;
+        assert!(matches!(k.finish_stream(stream), Err(KernelError::Shape(_))));
+        Ok(())
+    });
+    assert!(matches!(result, Err(KernelError::UnawaitedDma(1))), "{:?}", result.err());
+    // The stream advances only where it was started.
+    let result = chunk_stream_kernel(32, |k, mut stream| {
+        let always = k.constant(1);
+        let always = k.compare(always, tpu_kernel::CmpIPredicate::Eq, 1);
+        k.when(always, |k| k.stream_next(&mut stream, |_, _, _| Ok(())))
+    });
+    assert!(matches!(result, Err(KernelError::DmaCrossesRegion)), "{:?}", result.err());
+}

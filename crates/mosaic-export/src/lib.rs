@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use mosaic_ir::attr_names::mlir_attr_name;
+use mosaic_ir::dialects::stablehlo::{HLO_OP_NAME_KEY, mlir_op_name};
 use mosaic_ir::pliron::basic_block::BasicBlock;
 use mosaic_ir::pliron::builtin::ops::ModuleOp;
 use mosaic_ir::pliron::context::{Context, Ptr};
@@ -154,7 +155,8 @@ impl Printer<'_> {
 
     fn print_op(&mut self, op: Ptr<Operation>, level: usize) -> Result<(), ExportError> {
         let ctx = self.ctx;
-        let name = Operation::get_opid(op, ctx).to_string();
+        // Spliced StableHLO ops carry their name (`stablehlo.add`).
+        let name = mlir_op_name(op, ctx);
 
         let operation = op.deref(ctx);
         let operands: Vec<Value> = operation.operands().collect();
@@ -163,8 +165,9 @@ impl Printer<'_> {
         let mut attributes: Vec<(String, String)> = Vec::new();
         for (key, attr) in operation.attributes.0.iter() {
             let key = key.to_string();
-            // pliron bookkeeping (symbol names, given names...) is not MLIR.
-            if key.starts_with("builtin_") {
+            // pliron bookkeeping (symbol names, given names...) is not MLIR,
+            // nor is the name a spliced op carries.
+            if key.starts_with("builtin_") || key == HLO_OP_NAME_KEY {
                 continue;
             }
             attributes.push((mlir_attr_name(&key), attr_syntax(&**attr, ctx)?));

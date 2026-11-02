@@ -103,6 +103,15 @@ impl<'a> KernelBuilder<'a> {
         op.deref(self.ctx).get_result(0)
     }
 
+    /// The block operations are recorded into: the kernel's, or the one of
+    /// the region being built.
+    pub(crate) fn insertion_block(&self) -> Option<Ptr<BasicBlock>> {
+        match self.at {
+            At::End(block) => Some(block),
+            At::Before(mark) => mark.deref(self.ctx).get_parent_block(),
+        }
+    }
+
     pub(crate) fn push<T: Op>(&mut self, op: T) -> T {
         match self.at {
             At::End(block) => op.get_operation().insert_at_back(block, self.ctx),
@@ -144,6 +153,11 @@ impl<'a> KernelBuilder<'a> {
     /// Dimensions of `tile`.
     pub fn dims(&self, tile: Tile) -> Vec<i64> {
         self.dims_of(tile.ty)
+    }
+
+    /// Element type of a VMEM ref or buffer (for a slice, of its buffer).
+    pub fn vmem_dtype(&self, x: &impl Vmem) -> DType {
+        x.access().dtype
     }
 
     // Grid.

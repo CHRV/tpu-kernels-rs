@@ -7,13 +7,18 @@ use mosaic_ir::attributes::{
 };
 use mosaic_ir::dialects::func::{FuncOp, ReturnOp};
 use mosaic_ir::dialects::set_attr;
+use mosaic_ir::dialects::stablehlo;
 use mosaic_ir::pliron::attribute::AttrObj;
+use mosaic_ir::pliron::basic_block::BasicBlock;
 use mosaic_ir::pliron::builtin::attributes::{DictAttr, VecAttr};
 use mosaic_ir::pliron::builtin::op_interfaces::SingleBlockRegionInterface;
 use mosaic_ir::pliron::builtin::ops::ModuleOp;
 use mosaic_ir::pliron::builtin::types::{FunctionType, IntegerType, Signedness};
-use mosaic_ir::pliron::context::Context;
+use mosaic_ir::pliron::context::{Context, Ptr};
+use mosaic_ir::pliron::linked_list::ContainsLinkedList;
 use mosaic_ir::pliron::op::Op;
+use mosaic_ir::pliron::operation::Operation;
+use mosaic_ir::pliron::region::Region;
 use mosaic_ir::pliron::r#type::TypeHandle;
 use mosaic_ir::types::MemorySpace;
 use tpu_types::TensorSpec;
@@ -37,6 +42,8 @@ pub struct Kernel {
     collective_id: Option<u32>,
     communicates: bool,
     aliases: Vec<(usize, usize)>,
+    vmem_limit: Option<u64>,
+    needs_hlo_passes: bool,
 }
 
 /// Declaration of a kernel being assembled; see [`Kernel::builder`].
@@ -50,6 +57,8 @@ pub struct KernelDef {
     prefetch: Vec<TensorSpec>,
     collective_id: Option<u32>,
     aliases: Vec<(usize, usize)>,
+    vmem_limit: Option<u64>,
+    needs_hlo_passes: bool,
 }
 
 /// What the body receives: one handle per operand and scratch buffer.
@@ -206,6 +215,8 @@ impl Kernel {
             prefetch: Vec::new(),
             collective_id: None,
             aliases: Vec::new(),
+            vmem_limit: None,
+            needs_hlo_passes: false,
         }
     }
 
@@ -249,6 +260,20 @@ impl Kernel {
     /// prefetch arrays count).
     pub fn aliases(&self) -> &[(usize, usize)] {
         &self.aliases
+    }
+
+    /// The scoped VMEM the kernel may use, in bytes, when it asks for more
+    /// than libtpu's default ([`KernelDef::vmem_limit`]).
+    pub fn vmem_limit(&self) -> Option<u64> {
+        self.vmem_limit
+    }
+
+    /// Whether libtpu must legalize StableHLO in the kernel body
+    /// (`"needs_hlo_passes": true` in the custom call): the body holds ops
+    /// spliced with [`crate::KernelBuilder::splice_stablehlo`], or the
+    /// declaration asked for it ([`KernelDef::needs_hlo_passes`]).
+    pub fn needs_hlo_passes(&self) -> bool {
+        self.needs_hlo_passes
     }
 }
 
@@ -295,6 +320,22 @@ impl KernelDef {
     /// the caller donates the input, nothing is copied.
     pub fn alias(mut self, input: usize, output: usize) -> Self {
         self.aliases.push((input, output));
+        self
+    }
+
+    /// Lets the kernel use `bytes` of scoped VMEM, its scratch and its
+    /// pipelined blocks (Pallas' `CompilerParams(vmem_limit_bytes=...)`),
+    /// instead of libtpu's default (16 MiB on a v5e, whose VMEM is 128 MiB).
+    pub fn vmem_limit(mut self, bytes: u64) -> Self {
+        self.vmem_limit = Some(bytes);
+        self
+    }
+
+    /// Asks libtpu to run its HLO passes on the kernel body, as for a body
+    /// holding StableHLO (Kiln's `needs_hlo_passes`). A kernel that splices
+    /// StableHLO needs no call: [`Kernel::needs_hlo_passes`] notices it.
+    pub fn needs_hlo_passes(mut self, needed: bool) -> Self {
+        self.needs_hlo_passes = needed;
         self
     }
 
@@ -393,6 +434,7 @@ impl KernelDef {
         }
         let ret = ReturnOp::new(&mut ctx, vec![]);
         ret.get_operation().insert_at_back(block, &ctx);
+        let spliced = holds_spliced(&ctx, module.get_operation());
 
         // Scalar-prefetch arrays are the first operands of the call.
         let mut inputs: Vec<OperandSpec> =
@@ -408,6 +450,8 @@ impl KernelDef {
             collective_id: self.collective_id,
             communicates,
             aliases,
+            vmem_limit: self.vmem_limit,
+            needs_hlo_passes: self.needs_hlo_passes || spliced,
         })
     }
 
@@ -589,4 +633,19 @@ fn smem_ref(ctx: &Context, value: mosaic_ir::pliron::value::Value, array: &Tenso
         dtype: array.dtype,
         memref_ty: memref_type(ctx, array, &array.dims, MemorySpace::Smem),
     }
+}
+
+/// Whether `op`, or an op nested in it, was spliced in from StableHLO.
+fn holds_spliced(ctx: &Context, op: Ptr<Operation>) -> bool {
+    if stablehlo::is_spliced(op, ctx) {
+        return true;
+    }
+    let regions: Vec<Ptr<Region>> = op.deref(ctx).regions().collect();
+    regions.into_iter().any(|region| {
+        let blocks: Vec<Ptr<BasicBlock>> = region.deref(ctx).iter(ctx).collect();
+        blocks.into_iter().any(|block| {
+            let ops: Vec<Ptr<Operation>> = block.deref(ctx).iter(ctx).collect();
+            ops.into_iter().any(|inner| holds_spliced(ctx, inner))
+        })
+    })
 }
