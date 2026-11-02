@@ -5,6 +5,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
+use crate::kernels::Heads;
 
 /// The token mixer of a decoder layer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -156,6 +157,16 @@ struct RawRope {
 }
 
 impl Config {
+    /// The head counts the kernels are built for.
+    pub fn heads(&self) -> Heads {
+        Heads {
+            delta_keys: self.linear_num_key_heads as i64,
+            delta_values: self.linear_num_value_heads as i64,
+            attention: self.num_attention_heads as i64,
+            attention_kv: self.num_key_value_heads as i64,
+        }
+    }
+
     /// Reads `config.json` from a checkpoint directory.
     pub fn from_dir(dir: &Path) -> Result<Self> {
         let path = dir.join("config.json");

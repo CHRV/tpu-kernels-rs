@@ -4,21 +4,29 @@
 //! `tpu-runtime`. Everything the model does on the device goes through
 //! [`kernels`].
 
+mod batch;
 mod checkpoint;
 mod config;
 mod error;
 mod image;
 pub mod kernels;
 mod model;
+mod passes;
 mod sampling;
+mod split;
 mod tokenizer;
 mod vision;
+mod weights;
 
+pub use batch::{Completion, Request, SLOTS, Server};
 pub use checkpoint::Checkpoint;
 pub use config::{Config, LayerKind, VisionConfig};
 pub use error::{Error, Result};
 pub use image::{Image, Video, frame_times, sample_frames, smart_resize};
+pub use kernels::Numerics;
 pub use model::{CHUNK, GenerateOptions, Generation, Hidden, Model, Segment, State};
+pub use passes::programs;
 pub use sampling::Sampling;
+pub use split::CoreSum;
 pub use tokenizer::Tokenizer;
 pub use vision::ImageEmbedding;

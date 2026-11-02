@@ -10,7 +10,7 @@ use tpu_types::{DType, HostArray, TensorSpec};
 use crate::config::VisionConfig;
 use crate::error::{Error, Result};
 use crate::image::{self, Image, MERGE, PATCH, PATCH_VALUES, Patches, Video};
-use crate::kernels::{self, Activation, LinearOptions, PATCH_BLOCK};
+use crate::kernels::{self, Activation, LinearOptions, Numerics, PATCH_BLOCK};
 use crate::model::{Loader, array_error, one};
 
 /// `eps` of the vision tower's layer norms.
@@ -93,6 +93,7 @@ struct Kernels {
 /// The weights of the vision tower, and its kernels by padded patch count.
 pub(crate) struct VisionTower {
     config: VisionConfig,
+    numerics: Numerics,
     patch_embed: Linear,
     /// `pos_embed.weight`, kept on the host to be resampled for each image.
     positions: Vec<f32>,
@@ -129,7 +130,11 @@ fn padded_rows(patches: usize) -> usize {
 }
 
 impl VisionTower {
-    pub(crate) fn load(loader: &Loader<'_>, config: &VisionConfig) -> Result<Self> {
+    pub(crate) fn load(
+        loader: &Loader<'_>,
+        config: &VisionConfig,
+        numerics: Numerics,
+    ) -> Result<Self> {
         check_supported(config)?;
         let (h, m) = (config.hidden_size as i64, config.intermediate_size as i64);
         let merged = 4 * h;
@@ -185,6 +190,7 @@ impl VisionTower {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             config: config.clone(),
+            numerics,
             patch_embed,
             positions,
             blocks,
@@ -193,6 +199,29 @@ impl VisionTower {
             merger_fc2: linear(&format!("{p}.merger.linear_fc2"), out, merged)?,
             kernels: RefCell::new(HashMap::new()),
         })
+    }
+
+    /// Bytes of the weights on the device.
+    pub(crate) fn weight_bytes(&self) -> usize {
+        let size = |a: &DeviceArray| a.spec().size_in_bytes().unwrap_or(0);
+        let linear = |l: &Linear| size(&l.weight) + size(&l.bias);
+        let norm = |n: &Norm| size(&n.weight) + size(&n.bias);
+        linear(&self.patch_embed)
+            + self
+                .blocks
+                .iter()
+                .map(|b| {
+                    norm(&b.norm1)
+                        + linear(&b.qkv)
+                        + linear(&b.proj)
+                        + norm(&b.norm2)
+                        + linear(&b.fc1)
+                        + linear(&b.fc2)
+                })
+                .sum::<usize>()
+            + norm(&self.merger_norm)
+            + linear(&self.merger_fc1)
+            + linear(&self.merger_fc2)
     }
 
     /// Runs the tower on `image`.
@@ -211,11 +240,21 @@ impl VisionTower {
         let per_frame = patches.grid.0 * patches.grid.1;
         let rows = padded_rows(count);
         let h = self.config.hidden_size;
-        let upload = |values: &[f32], dims: [i64; 2]| -> Result<DeviceArray> {
+        let upload_as = |values: &[f32], dims: [i64; 2], dtype: DType| -> Result<DeviceArray> {
             let mut padded = values.to_vec();
             padded.resize((dims[0] * dims[1]) as usize, 0.0);
-            Ok(runtime.upload(&HostArray::f32(dims, &padded).map_err(array_error)?)?)
+            let array = if dtype == DType::BF16 {
+                HostArray::bf16(dims, &padded)
+            } else {
+                HostArray::f32(dims, &padded)
+            };
+            Ok(runtime.upload(&array.map_err(array_error)?)?)
         };
+        // Pixels and position embeddings are activations; the rotation tables
+        // stay `f32`.
+        let act = self.numerics.dtype();
+        let upload = |values: &[f32], dims: [i64; 2]| upload_as(values, dims, act);
+        let table = |values: &[f32], dims: [i64; 2]| upload_as(values, dims, DType::F32);
         let r = rows as i64;
         let pixels = upload(&patches.values, [r, PATCH_VALUES as i64])?;
         let side = (self.config.num_position_embeddings as f64).sqrt() as usize;
@@ -223,9 +262,9 @@ impl VisionTower {
         let learned = upload(&learned, [r, h as i64])?;
         let tables = rotation_tables(&patches.positions);
         let tables = [
-            upload(&tables[0], [r, LANES as i64])?,
-            upload(&tables[1], [r, LANES as i64])?,
-            upload(&tables[2], [r, LANES as i64])?,
+            table(&tables[0], [r, LANES as i64])?,
+            table(&tables[1], [r, LANES as i64])?,
+            table(&tables[2], [r, LANES as i64])?,
         ];
         let counted = runtime.upload(
             &HostArray::s32([2], &[count as i32, per_frame as i32]).map_err(array_error)?,
@@ -306,21 +345,27 @@ impl VisionTower {
         let (r, h, m) = (rows as i64, c.hidden_size as i64, c.intermediate_size as i64);
         let merged = 4 * h;
         let out = c.out_hidden_size as i64;
-        let biased = LinearOptions { bias: true, precise: true, ..LinearOptions::default() };
+        let numerics = self.numerics;
+        let biased = LinearOptions {
+            bias: true,
+            precise: numerics == Numerics::F32,
+            numerics,
+            ..LinearOptions::default()
+        };
         let residual = LinearOptions { residual: true, ..biased };
         let linear = |rows: i64, k: i64, n: i64, options| -> Result<CompiledKernel> {
             Ok(runtime.compile(&kernels::linear_with(rows, k, n, options)?)?)
         };
         Ok(Kernels {
             patch_embed: linear(r, PATCH_VALUES as i64, h, residual)?,
-            norm: runtime.compile(&kernels::layernorm(r, h, LAYER_NORM_EPS)?)?,
+            norm: runtime.compile(&kernels::layernorm(r, h, LAYER_NORM_EPS, numerics)?)?,
             qkv: linear(r, h, 3 * h, biased)?,
-            rope: runtime.compile(&kernels::vision_rope(r, h)?)?,
-            attention: runtime.compile(&kernels::vision_attention(r, h)?)?,
+            rope: runtime.compile(&kernels::vision_rope(r, h, numerics)?)?,
+            attention: runtime.compile(&kernels::vision_attention(r, h, numerics)?)?,
             project: linear(r, h, h, residual)?,
             fc1: linear(r, h, m, LinearOptions { activation: Activation::GeluTanh, ..biased })?,
             fc2: linear(r, m, h, residual)?,
-            merge: runtime.compile(&kernels::merge_rows(r, h)?)?,
+            merge: runtime.compile(&kernels::merge_rows(r, h, numerics)?)?,
             merger_fc1: linear(
                 r / 4,
                 merged,
@@ -332,6 +377,7 @@ impl VisionTower {
                 crate::model::CHUNK as i64,
                 out,
                 r / 4,
+                numerics,
             )?)?,
         })
     }

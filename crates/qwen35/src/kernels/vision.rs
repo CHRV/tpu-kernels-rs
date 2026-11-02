@@ -6,11 +6,12 @@
 
 use tpu_kernel::DimensionSemantics::Parallel;
 use tpu_kernel::{
-    Comparison, ContractPrecision, DType, DotOptions, Grid, IndexMap, Ix, Kernel, KernelError,
-    OperandSpec, ScratchSpec,
+    Comparison, DType, DotOptions, Grid, IndexMap, Ix, Kernel, KernelError, OperandSpec,
+    ScratchSpec,
 };
 use tpu_types::spec;
 
+use super::Numerics;
 use super::attention::Rotation;
 
 /// Rows of a block of patches.
@@ -35,15 +36,20 @@ fn whole() -> IndexMap {
     IndexMap::new(|ib, _| Ok(vec![ib.constant(0), ib.constant(0)]))
 }
 
-/// `nn.LayerNorm(width, eps)` on each row of `f32[rows, width]`: `(x -
-/// mean) / sqrt(var + eps) * weight + bias`, the variance biased.
+/// `nn.LayerNorm(width, eps)` on each row of `[rows, width]`: `(x - mean)
+/// / sqrt(var + eps) * weight + bias`, the variance biased.
 ///
-/// Inputs: `x`, `weight` and `bias` (`f32[1, width]`). Output: `f32[rows,
-/// width]`.
-pub fn layernorm(rows: i64, width: i64, eps: f32) -> Result<Kernel, KernelError> {
+/// Inputs: `x`, `weight` and `bias` (`f32[1, width]`). Output: `[rows,
+/// width]`; activations of the `numerics` type.
+pub fn layernorm(
+    rows: i64,
+    width: i64,
+    eps: f32,
+    numerics: Numerics,
+) -> Result<Kernel, KernelError> {
     check_rows(rows)?;
     let block =
-        || OperandSpec::blocked(spec::f32([rows, width]), [PATCH_BLOCK, width], row_block());
+        || OperandSpec::blocked(numerics.spec([rows, width]), [PATCH_BLOCK, width], row_block());
     let vector = || OperandSpec::blocked(spec::f32([1, width]), [1, width], whole());
     Kernel::builder("layernorm")
         .grid(Grid::new([rows / PATCH_BLOCK]).semantics([Parallel]))
@@ -53,6 +59,7 @@ pub fn layernorm(rows: i64, width: i64, eps: f32) -> Result<Kernel, KernelError>
         .output(block())
         .build(move |b, args| {
             let x = b.load(&args.input(0)?)?;
+            let x = b.cast(x, DType::F32)?;
             let weight = b.load(&args.input(1)?)?;
             let bias = b.load(&args.input(2)?)?;
             let dims = [PATCH_BLOCK, width];
@@ -73,6 +80,7 @@ pub fn layernorm(rows: i64, width: i64, eps: f32) -> Result<Kernel, KernelError>
             let bias = b.broadcast_to(bias, &dims)?;
             let scaled = b.mul(normalized, weight)?;
             let y = b.add(scaled, bias)?;
+            let y = b.cast(y, numerics.dtype())?;
             b.store(&args.output(0)?, y)
         })
 }
@@ -85,15 +93,16 @@ pub fn layernorm(rows: i64, width: i64, eps: f32) -> Result<Kernel, KernelError>
 /// the angle of lane `i % 64`, lanes with `i % 64 < 32` hold `cos θ` and
 /// `-sin θ`, the others `cos θ` and, in `sin_hi`, `sin θ`). Outputs: the
 /// rotated queries and keys, `f32[rows, width]` each.
-pub fn vision_rope(rows: i64, width: i64) -> Result<Kernel, KernelError> {
+pub fn vision_rope(rows: i64, width: i64, numerics: Numerics) -> Result<Kernel, KernelError> {
     check_rows(rows)?;
     let table =
         || OperandSpec::blocked(spec::f32([rows, LANES]), [PATCH_BLOCK, LANES], row_block());
-    let half = || OperandSpec::blocked(spec::f32([rows, width]), [PATCH_BLOCK, width], row_block());
+    let half =
+        || OperandSpec::blocked(numerics.spec([rows, width]), [PATCH_BLOCK, width], row_block());
     Kernel::builder("vision_rope")
         .grid(Grid::new([rows / PATCH_BLOCK]).semantics([Parallel]))
         .input(OperandSpec::blocked(
-            spec::f32([rows, 3 * width]),
+            numerics.spec([rows, 3 * width]),
             [PATCH_BLOCK, 3 * width],
             row_block(),
         ))
@@ -113,7 +122,9 @@ pub fn vision_rope(rows: i64, width: i64) -> Result<Kernel, KernelError> {
                 for tile in 0..width / LANES {
                     let column = which * width + tile * LANES;
                     let x = b.load(&qkv.at([Ix::All, Ix::ds(column as i32, LANES)]))?;
+                    let x = b.cast(x, DType::F32)?;
                     let rotated = rope.apply(b, x)?;
+                    let rotated = b.cast(rotated, numerics.dtype())?;
                     let at = [Ix::All, Ix::ds((tile * LANES) as i32, LANES)];
                     b.store(&out.at(at), rotated)?;
                 }
@@ -135,7 +146,7 @@ pub fn vision_rope(rows: i64, width: i64) -> Result<Kernel, KernelError> {
 /// output in its lanes. The grid is (query block, pair of heads); each step
 /// reads all the keys of its pair, [`PATCH_BLOCK`] at a time, with a
 /// running softmax.
-pub fn vision_attention(rows: i64, width: i64) -> Result<Kernel, KernelError> {
+pub fn vision_attention(rows: i64, width: i64, numerics: Numerics) -> Result<Kernel, KernelError> {
     check_rows(rows)?;
     let pairs = width / LANES;
     let tile = |column: i64| {
@@ -153,10 +164,14 @@ pub fn vision_attention(rows: i64, width: i64) -> Result<Kernel, KernelError> {
     Kernel::builder("vision_attention")
         .grid(Grid::new([rows / PATCH_BLOCK, pairs]).semantics([Parallel, Parallel]))
         .scalar_prefetch(spec::s32([2]))
-        .input(OperandSpec::blocked(spec::f32([rows, width]), [PATCH_BLOCK, LANES], tile(0)))
-        .input(OperandSpec::blocked(spec::f32([rows, width]), [rows, LANES], column(0)))
-        .input(OperandSpec::blocked(spec::f32([rows, 3 * width]), [rows, LANES], column(2 * pairs)))
-        .output(OperandSpec::blocked(spec::f32([rows, width]), [PATCH_BLOCK, LANES], tile(0)))
+        .input(OperandSpec::blocked(numerics.spec([rows, width]), [PATCH_BLOCK, LANES], tile(0)))
+        .input(OperandSpec::blocked(numerics.spec([rows, width]), [rows, LANES], column(0)))
+        .input(OperandSpec::blocked(
+            numerics.spec([rows, 3 * width]),
+            [rows, LANES],
+            column(2 * pairs),
+        ))
+        .output(OperandSpec::blocked(numerics.spec([rows, width]), [PATCH_BLOCK, LANES], tile(0)))
         .build(move |b, args| {
             let prefetch = args.prefetch(0)?;
             let count = b.smem_load(&prefetch, &[0.into()])?;
@@ -175,18 +190,19 @@ pub fn vision_attention(rows: i64, width: i64) -> Result<Kernel, KernelError> {
             let half = b.splat(VISION_HEAD_DIM as f64, lanes)?;
             let first_head = b.compare_tiles(lanes, Comparison::Lt, half)?;
             let zero = b.full(&[PATCH_BLOCK, LANES], DType::F32, 0.0)?;
+            let q = b.cast(q, DType::F32)?;
             let qa = b.select_tiles(first_head, q, zero)?;
             let qb = b.select_tiles(first_head, zero, q)?;
+            let (qa, qb) = (b.cast(qa, numerics.dtype())?, b.cast(qb, numerics.dtype())?);
             let columns = b.iota(&[PATCH_BLOCK, LANES], 1)?;
             let counts = b.broadcast(count, columns)?;
             let floor = b.full(&[PATCH_BLOCK, LANES], DType::F32, -1e30)?;
             let scores_options = DotOptions {
                 transpose_rhs: true,
-                precision: Some(ContractPrecision::Fp32),
+                precision: numerics.precision(),
                 ..DotOptions::default()
             };
-            let plain =
-                DotOptions { precision: Some(ContractPrecision::Fp32), ..DotOptions::default() };
+            let plain = DotOptions { precision: numerics.precision(), ..DotOptions::default() };
             let scale = b.splat(1.0 / (VISION_HEAD_DIM as f64).sqrt(), zero)?;
             let init = ((floor, zero), (floor, zero), zero);
             let blocks = (rows / PATCH_BLOCK) as i32;
@@ -222,7 +238,8 @@ pub fn vision_attention(rows: i64, width: i64) -> Result<Kernel, KernelError> {
                         let row_sum = b.broadcast_to(row_sum, &[PATCH_BLOCK, LANES])?;
                         let scaled = b.mul(sum, correction)?;
                         let new_sum = b.add(scaled, row_sum)?;
-                        let weighted = b.dot_with(p, v, plain)?;
+                        let weights = b.cast(p, numerics.dtype())?;
+                        let weighted = b.dot_with(weights, v, plain)?;
                         heads.push((new_max, new_sum, correction, weighted));
                     }
                     let (a, c) = (heads[0], heads[1]);
@@ -235,6 +252,7 @@ pub fn vision_attention(rows: i64, width: i64) -> Result<Kernel, KernelError> {
             )?;
             let sum = b.select_tiles(first_head, sum_a, sum_b)?;
             let out = b.div(acc, sum)?;
+            let out = b.cast(out, numerics.dtype())?;
             b.store(&args.output(0)?, out)
         })
 }
@@ -242,19 +260,24 @@ pub fn vision_attention(rows: i64, width: i64) -> Result<Kernel, KernelError> {
 /// Rows of an output block of [`merge_rows`].
 const MERGED_BLOCK: i64 = PATCH_BLOCK / 4;
 
-/// Groups of four consecutive rows side by side: `f32[rows, width]` to
-/// `f32[rows / 4, 4 * width]` (`x.view(-1, 4 * width)` in the patch
-/// merger, whose patches come in 2x2 blocks).
+/// Groups of four consecutive rows side by side: `[rows, width]` to
+/// `[rows / 4, 4 * width]` (`x.view(-1, 4 * width)` in the patch merger,
+/// whose patches come in 2x2 blocks).
 ///
 /// Row `r` of the output part `j` is row `4r + j` of the input, picked with
-/// a product by a 0/1 matrix, exact at `f32` precision.
-pub fn merge_rows(rows: i64, width: i64) -> Result<Kernel, KernelError> {
+/// a product by a 0/1 matrix: exact at `f32` precision, or in one pass on
+/// `bf16` values.
+pub fn merge_rows(rows: i64, width: i64, numerics: Numerics) -> Result<Kernel, KernelError> {
     check_rows(rows)?;
     Kernel::builder("merge_rows")
         .grid(Grid::new([rows / PATCH_BLOCK]).semantics([Parallel]))
-        .input(OperandSpec::blocked(spec::f32([rows, width]), [PATCH_BLOCK, width], row_block()))
+        .input(OperandSpec::blocked(
+            numerics.spec([rows, width]),
+            [PATCH_BLOCK, width],
+            row_block(),
+        ))
         .output(OperandSpec::blocked(
-            spec::f32([rows / 4, 4 * width]),
+            numerics.spec([rows / 4, 4 * width]),
             [MERGED_BLOCK, 4 * width],
             row_block(),
         ))
@@ -265,16 +288,16 @@ pub fn merge_rows(rows: i64, width: i64) -> Result<Kernel, KernelError> {
             let columns = b.iota(&[MERGED_BLOCK, PATCH_BLOCK], 1)?;
             let four = b.splat(4.0, rows)?;
             let base = b.mul(rows, four)?;
-            let one = b.full(&[MERGED_BLOCK, PATCH_BLOCK], DType::F32, 1.0)?;
-            let zero = b.full(&[MERGED_BLOCK, PATCH_BLOCK], DType::F32, 0.0)?;
-            let exact =
-                DotOptions { precision: Some(ContractPrecision::Fp32), ..DotOptions::default() };
+            let one = b.full(&[MERGED_BLOCK, PATCH_BLOCK], numerics.dtype(), 1.0)?;
+            let zero = b.full(&[MERGED_BLOCK, PATCH_BLOCK], numerics.dtype(), 0.0)?;
+            let exact = DotOptions { precision: numerics.precision(), ..DotOptions::default() };
             for j in 0..4 {
                 let offset = b.splat(j as f64, base)?;
                 let source = b.add(base, offset)?;
                 let picks = b.compare_tiles(columns, Comparison::Eq, source)?;
                 let selection = b.select_tiles(picks, one, zero)?;
                 let part = b.dot_with(selection, x, exact)?;
+                let part = b.cast(part, numerics.dtype())?;
                 let at = [Ix::All, Ix::ds((j * width) as i32, width)];
                 b.store(&out.at(at), part)?;
             }
@@ -282,18 +305,34 @@ pub fn merge_rows(rows: i64, width: i64) -> Result<Kernel, KernelError> {
         })
 }
 
-/// Copies rows of `features` (`f32[feature_rows, width]`, in HBM) into a
-/// chunk of embeddings (`f32[chunk, width]`): with the scalar-prefetch input
-/// `s32[3] = [to, from, count]`, rows `from..from + count` replace rows
-/// `to..to + count`. This is how the image features take the place of the
-/// image's placeholder tokens.
-pub fn insert_rows(chunk: i64, width: i64, feature_rows: i64) -> Result<Kernel, KernelError> {
+/// Rows of `features` read at a time by [`insert_rows`]: one `bf16` tile.
+const FEATURE_BLOCK: i64 = 16;
+
+/// Copies rows of `features` (`[feature_rows, width]`, in HBM) into a chunk
+/// of embeddings (`[chunk, width]`): with the scalar-prefetch input `s32[3]
+/// = [to, from, count]`, rows `from..from + count` replace rows `to..to +
+/// count`. This is how the image features take the place of the image's
+/// placeholder tokens. The features are read [`FEATURE_BLOCK`] rows at a
+/// time and placed by a product with a 0/1 matrix (exact), so that no lone
+/// `bf16` row is moved.
+pub fn insert_rows(
+    chunk: i64,
+    width: i64,
+    feature_rows: i64,
+    numerics: Numerics,
+) -> Result<Kernel, KernelError> {
+    if feature_rows % FEATURE_BLOCK != 0 {
+        return Err(KernelError::Shape(format!(
+            "{feature_rows} feature rows: need a multiple of 16"
+        )));
+    }
+    let dtype = numerics.dtype();
     Kernel::builder("insert_rows")
         .scalar_prefetch(spec::s32([3]))
-        .input(OperandSpec::vmem(spec::f32([chunk, width])))
-        .input(OperandSpec::hbm(spec::f32([feature_rows, width])))
-        .output(OperandSpec::vmem(spec::f32([chunk, width])))
-        .scratch(ScratchSpec::Vmem(spec::f32([1, width])))
+        .input(OperandSpec::vmem(numerics.spec([chunk, width])))
+        .input(OperandSpec::hbm(numerics.spec([feature_rows, width])))
+        .output(OperandSpec::vmem(numerics.spec([chunk, width])))
+        .scratch(ScratchSpec::Vmem(numerics.spec([FEATURE_BLOCK, width])))
         .scratch(ScratchSpec::DmaSemaphore)
         .build(move |b, args| {
             let prefetch = args.prefetch(0)?;
@@ -301,21 +340,58 @@ pub fn insert_rows(chunk: i64, width: i64, feature_rows: i64) -> Result<Kernel, 
             let from = b.smem_load(&prefetch, &[1.into()])?;
             let count = b.smem_load(&prefetch, &[2.into()])?;
             let x = b.load(&args.input(0)?)?;
+            let x = b.cast(x, DType::F32)?;
             let features = args.hbm_input(1)?;
             let (buffer, semaphore) = (args.take_vmem(0)?, args.take_semaphore(1)?);
+            // For each row of the chunk, the feature row it receives.
             let rows = b.iota(&[chunk, width], 0)?;
-            let x = b.fori_loop_dynamic(0, count, 1, x, move |b, r, x| {
-                let source = b.iadd(from, r);
-                let target = b.iadd(to, r);
-                let dma =
-                    b.copy_in(features.at([Ix::ds(source, 1), Ix::All]), buffer, semaphore)?;
-                let (row_buffer, _) = b.wait(dma);
-                let row = b.load(&row_buffer)?;
-                let row = b.broadcast_to(row, &[chunk, width])?;
-                let wanted = b.broadcast(target, rows)?;
-                let is_target = b.compare_tiles(rows, Comparison::Eq, wanted)?;
-                b.select_tiles(is_target, row, x)
+            let shift = b.isub(from, to);
+            let shifts = b.broadcast(shift, rows)?;
+            let source = b.add(rows, shifts)?;
+            let tos = b.broadcast(to, rows)?;
+            let end = b.iadd(to, count);
+            let ends = b.broadcast(end, rows)?;
+            let after_start = b.compare_tiles(rows, Comparison::Ge, tos)?;
+            let before_end = b.compare_tiles(rows, Comparison::Lt, ends)?;
+            let receiving = b.mask_and(after_start, before_end)?;
+            let pick_rows = b.iota(&[chunk, FEATURE_BLOCK], 0)?;
+            let pick_columns = b.iota(&[chunk, FEATURE_BLOCK], 1)?;
+            let pick_shifts = b.broadcast(shift, pick_rows)?;
+            let wanted = b.add(pick_rows, pick_shifts)?;
+            let one = b.full(&[chunk, FEATURE_BLOCK], dtype, 1.0)?;
+            let zero = b.full(&[chunk, FEATURE_BLOCK], dtype, 0.0)?;
+            let exact = DotOptions { precision: numerics.precision(), ..DotOptions::default() };
+            let first = b.idiv(from, FEATURE_BLOCK as i32);
+            let last = b.iadd(from, count);
+            let last = b.isub(last, 1);
+            let last = b.idiv(last, FEATURE_BLOCK as i32);
+            let last = b.iadd(last, 1);
+            let x = b.fori_loop_dynamic(first, last, 1, x, move |b, i, x| {
+                let block_start = b.imul(i, FEATURE_BLOCK as i32);
+                let block_start = b.multiple_of(block_start, FEATURE_BLOCK as i32);
+                let dma = b.copy_in(
+                    features.at([Ix::ds(block_start, FEATURE_BLOCK), Ix::All]),
+                    buffer,
+                    semaphore,
+                )?;
+                let (buffer, _) = b.wait(dma);
+                let block = b.load(&buffer)?;
+                // Row r takes feature row `r + from - to`, if it is in the block.
+                let starts = b.broadcast(block_start, pick_columns)?;
+                let feature = b.add(pick_columns, starts)?;
+                let picks = b.compare_tiles(feature, Comparison::Eq, wanted)?;
+                let selection = b.select_tiles(picks, one, zero)?;
+                let placed = b.dot_with(selection, block, exact)?;
+                let block_starts = b.broadcast(block_start, rows)?;
+                let in_block = b.compare_tiles(source, Comparison::Ge, block_starts)?;
+                let block_end = b.iadd(block_start, FEATURE_BLOCK as i32);
+                let block_ends = b.broadcast(block_end, rows)?;
+                let below_end = b.compare_tiles(source, Comparison::Lt, block_ends)?;
+                let in_block = b.mask_and(in_block, below_end)?;
+                let taken = b.mask_and(in_block, receiving)?;
+                b.select_tiles(taken, placed, x)
             })?;
+            let x = b.cast(x, dtype)?;
             b.store(&args.output(0)?, x)
         })
 }

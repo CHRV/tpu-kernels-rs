@@ -3,11 +3,12 @@
 //! ```text
 //! generate DIR "The capital of France is" [--tokens 16] [--max-len 256]
 //!     [--temperature T [--top-k K] [--top-p P] [--seed S]] [--stepwise]
-//!     [--speculative] [--image FILE | --video DIR --fps F]
+//!     [--speculative] [--image FILE | --video DIR --fps F] [--f32] [--cores N [--xla-sum | --ordered-sum]]
 //! generate DIR --prompts tools/qwen35/prompts.txt [...]
 //! ```
 //!
-//! Greedy by default. Prints the new token ids, the text, and the five best
+//! Greedy by default, `bf16` activations (`--f32` for the `f32` ones that
+//! match transformers in float32). Prints the new token ids, the text, and the five best
 //! logits of the first new token, the format `tools/qwen35/reference.py`
 //! prints too. `--stepwise` reads the prompt one token at a time instead of
 //! in chunks, which must give the same tokens; `--speculative` decodes with
@@ -18,6 +19,10 @@
 //! name order, from a source at `F` frames per second; the frames transformers
 //! would sample are kept, and the prompt is written the way its processor
 //! writes it (`tools/qwen35/reference_video.py`).
+//!
+//! `--cores N` splits the model over the first `N` cores (tensor
+//! parallelism, `Model::load`): greedy decoding must give the tokens of one
+//! core, up to near ties.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -25,8 +30,8 @@ use std::str::FromStr;
 use std::time::Instant;
 
 use qwen35::{
-    GenerateOptions, Image, ImageEmbedding, Model, Sampling, Segment, Tokenizer, Video,
-    frame_times, sample_frames,
+    CoreSum, GenerateOptions, Image, ImageEmbedding, Model, Numerics, Sampling, Segment, Tokenizer,
+    Video, frame_times, sample_frames,
 };
 use tpu_runtime::Runtime;
 
@@ -77,8 +82,23 @@ fn run() -> Result<(), Failure> {
 
     let tokenizer = Tokenizer::from_dir(&dir)?;
     let started = Instant::now();
-    let model = Model::load(Runtime::from_env()?, &dir, max_len)?;
-    println!("loaded in {:.1}s", started.elapsed().as_secs_f32());
+    let numerics = if args.iter().any(|a| a == "--f32") { Numerics::F32 } else { Numerics::Bf16 };
+    let runtime = Runtime::from_env()?.with_cores(flag(&args, "--cores", 1))?;
+    let sum = if args.iter().any(|a| a == "--xla-sum") {
+        CoreSum::AllReduce
+    } else if args.iter().any(|a| a == "--ordered-sum") {
+        CoreSum::Ordered
+    } else {
+        CoreSum::Rdma
+    };
+    let model = Model::load_split(runtime, &dir, max_len, numerics, sum)?;
+    println!("loaded in {:.1}s ({numerics:?})", started.elapsed().as_secs_f32());
+    let mib = |bytes: usize| bytes as f64 / f64::from(1 << 20);
+    println!(
+        "device memory: weights {:.0} MiB, one generation's state {:.0} MiB at max_len {max_len}",
+        mib(model.weight_bytes()),
+        mib(model.new_state()?.bytes())
+    );
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
     let media = match (value("--image"), value("--video")) {
         (Some(path), _) => Some(Media::Image(encode_image(&model, path)?)),
@@ -141,13 +161,19 @@ fn encode_image(model: &Model, path: &str) -> Result<ImageEmbedding, Failure> {
     let decoded = image::open(path)?.to_rgb8();
     let (width, height) = (decoded.width() as usize, decoded.height() as usize);
     let picture = Image::new(width, height, decoded.into_raw())?;
+    // The first encoding compiles the tower's kernels for this size.
+    let started = Instant::now();
+    model.encode_image(&picture)?;
+    let compiled = started.elapsed();
     let started = Instant::now();
     let embedding = model.encode_image(&picture)?;
     let (rows, columns) = embedding.grid();
     println!(
-        "image {width}x{height}: {rows}x{columns} patches, {} tokens, encoded in {:.1} ms",
+        "image {width}x{height}: {rows}x{columns} patches, {} tokens, encoded in {:.1} ms \
+         ({:.1} ms the first time, compiling)",
         embedding.tokens(),
-        1000.0 * started.elapsed().as_secs_f32()
+        1000.0 * started.elapsed().as_secs_f32(),
+        1000.0 * compiled.as_secs_f32()
     );
     Ok(embedding)
 }

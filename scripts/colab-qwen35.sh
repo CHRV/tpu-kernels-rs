@@ -3,7 +3,11 @@
 # /content/Qwen3.5-2B (once per VM) and uploads tools/qwen35 to
 # /content/qwen35-tools.
 #
-#   scripts/colab-qwen35.sh [session]
+#   scripts/colab-qwen35.sh [session] [repo] [dir]
+#
+# `repo` (default Qwen/Qwen3.5-2B) and `dir` (default /content/Qwen3.5-2B)
+# fetch another checkpoint, e.g. J-Fraudster/Qwen3.5-2B-W4A16-AutoRound to
+# /content/Qwen3.5-2B-int4 for the int4 weights.
 #
 # Then run the examples with scripts/colab-run-example.sh, e.g.
 #   scripts/colab-run-example.sh tpu qwen35 generate "/content/Qwen3.5-2B 'Hello' --tokens 32"
@@ -13,15 +17,17 @@
 set -euo pipefail
 
 session="${1:-tpu}"
+repo="${2:-Qwen/Qwen3.5-2B}"
+dir="${3:-/content/Qwen3.5-2B}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-cat >"$work/get.py" <<'PY'
+cat >"$work/get.py" <<PY
 import os
 from huggingface_hub import snapshot_download
 
-path = snapshot_download("Qwen/Qwen3.5-2B", local_dir="/content/Qwen3.5-2B")
+path = snapshot_download("$repo", local_dir="$dir")
 print("checkpoint in", path, sorted(os.listdir(path)))
 PY
 colab exec -s "$session" -f "$work/get.py" --timeout 1800
