@@ -178,6 +178,93 @@ libtpu 0.0.50 (PJRT C API 0.116), torch_tpu 0.2.0rc4.
 - Speculative decoding: the 128-row kernels that check a guess round
   differently from the 16-row decoding step; in one run of six a near tie
   (" the" / " a", 159 tokens in) went the other way.
+- A PJRT execution has a fixed cost of about 110 us: 101 small kernels take
+  0.32 ms as one StableHLO program (`Graph`, private functions called with
+  `func.call`, as JAX lowers nested `jit`s) and 11.5 ms one execution each.
+  Programs of 238 kernel calls compile in a few seconds and run as fast as
+  their kernels: a decoding step went from 37 ms to 6.4 ms.
+- One `bf16` MXU pass on the products of the DeltaNet recurrence (state
+  recall, update, the in-chunk inverse) doubles the error of a chunk to 7e-2;
+  at `f32` precision, with `bf16` inputs and outputs, every DeltaNet kernel is
+  within the `bf16` rounding of its output (3.9e-3). transformers runs the
+  recurrence in `float32` for a `bf16` model too.
+- `vmem_limit_bytes` goes into the backend config as `"scoped_memory_configs":
+  [{"memory_space":1, "offset": 0, "size": N}]`, after `custom_call_config`.
+  A decoding-step megakernel (24 layers, 320 weight operands, 48 aliased
+  memory arrays, 7 MB of Mosaic) compiles in 41 s with 48 MiB of scoped VMEM
+  and runs 4 slots in 8.4 ms, against 8.8 ms for the same step as a program
+  of 238 kernels: once the executions are gone, the boundaries between
+  kernels cost little; what is left is the slot-by-slot recurrence and
+  attention, which one chunk of prefetch cannot hide.
+
+## Several chips (Kaggle v5e-8, libtpu 0.0.50)
+
+- PJRT's default assignment of 8 replicas does not follow the order of
+  `PJRT_Client_AddressableDevices` on a 2x4 v5e-8: replica 2 went to
+  `TPU_3` at `(1,1,0,0)` while the client lists `TPU_2` at `(0,1,0,0)`
+  third, and an execution with each replica's buffers on the client's
+  devices in order fails ("Buffer passed to Execute() as argument 0 to
+  replica 2 is on device TPU_2 ... but replica is assigned to device
+  TPU_3"). The runtime orders its cores by
+  `PJRT_Client_DefaultDeviceAssignment` and passes the assignment in the
+  compile options (`ExecutableBuildOptionsProto.device_assignment`, field
+  9: `DeviceAssignmentProto { replica_count, computation_count,
+  computation_devices { replica_device_ids } }`).
+- A module header saying `mhlo.num_replicas = 1` compiles for 8 replicas
+  when the compile options say 8 (kernels without collectives); collectives
+  need the header and `replica_groups` to agree.
+- Remote DMAs between chips (`examples/ring_copy`) work around the 8 chips.
+  A `stablehlo.all_reduce` of `f32[16, 5120]` chained after a kernel costs
+  about 26 us per round.
+- The all-reduce rounds each part of an array in its own order: 8 identical
+  rows on every chip sum to values that differ in the last bits from row 0
+  for 8 of 15 rows, and no row is the sum in chip order. Results of a row
+  depend on its position, so split models match single-chip ones up to
+  near ties only.
+- Every collective of `examples/collectives` compiles and is exact on the
+  8 chips, bitwise all-reduces and `ragged_all_to_all` (custom call,
+  `api_version = 4`, `backend_config = {channel_id = 0, replica_groups}`:
+  without `channel_id` XLA's translation crashes) included, as do shuffled
+  replica groups. `stablehlo.collective_broadcast` is not implemented by
+  libtpu (torch_tpu notes it too): an all-gather and a slice stand in.
+- Reshaping or transposing an array before XLA's all-reduce does not fix
+  the order in which it adds the chips' values (identical rows still sum
+  differently): XLA chooses the physical layout itself. A deterministic sum
+  needs our own reduction (`sum_parts` after an all-gather, or the
+  remote-DMA `AllReduce` kernel).
+- `tpu.device_id` (what Pallas' `axis_index` lowers to) is the replica
+  number in a cross-replica program; Pallas' `MESH` device ids are
+  `sum(coordinate * stride)`, recomputed at every use.
+- Remote DMAs from VMEM into a peer's VMEM scratch work, and so do DMAs
+  out of slices of a VMEM output. All-reduces of `f32[16, 5120]`: XLA 12
+  us, one shot (each core's part to every other core) 85, two shots 33, a
+  ring of neighbours 36; with a `bf16` residual (which XLA does as separate
+  ops) 25, 85, 28 and 34 us. Of `f32[128, 5120]`: XLA 22, one shot 597, two
+  shots 167, ring 88; with the residual 84, 603, 132 and 74. The ring (both
+  ways, 4 pipelined row chunks, 112 remote DMAs and 120 DMA semaphores per
+  call) is latency-bound at 16 rows (14 hops one after the other, about 2.4
+  us each). Going one way, or in one row chunk, makes it slower (129 and 104
+  us at 128 rows), and so does the order `[0, 1, 2, 5, 6, 7, 4, 3]` (175
+  us), which would be a ring if the runtime's 8 cores snaked through the
+  2x4; so the runtime's order `0..7` is the ring.
+- Several processes on one host: `TPU_VISIBLE_CHIPS` with
+  `TPU_CHIPS_PER_PROCESS_BOUNDS` (`1,1,1` for a chip, `2,2,1` for chips 0-3
+  or 4-7), `TPU_PROCESS_BOUNDS=1,1,1` and a port of its own each. Processes
+  started together can fail on `/tmp/libtpu_lockfile`; a second process of
+  four chips is refused ("The TPU is already in use") unless
+  `ALLOW_MULTIPLE_LIBTPU_LOAD=1` (then two of four chips run side by side,
+  started 20 s apart).
+- Narrow outputs: the router's top-k ids and weights written as
+  `s32[32, 8]` / `f32[32, 8]` came out wrong on libtpu 0.0.50 and right once
+  written 128 lanes wide. The probe that isolates it (`moe_check
+  probe_narrow`) gets 248 of 256 values wrong in `[32, 8]`, but also 64 of
+  4096 in its own `[32, 128]` variant, so it does not pin the cause down
+  yet. A lane sum of a one-row tile into `[1, 1]` is right in isolation
+  (`probe_row_sum`).
+- A program of 600 to 700 Mosaic calls on 8 replicas (Qwen3.8-27B's passes)
+  takes minutes to compile (348 s for the step, chunk and head passes);
+  `PJRT_Executable_Serialize` / `PJRT_Executable_DeserializeAndLoad` round
+  trip such executables, device assignment included.
 
 ## Files
 

@@ -17,13 +17,13 @@ tpu-kernel ──► mosaic-ir ──► mosaic-export ──► tpu-hlo ──�
 |---|---|---|
 | `tpu-types` | `DType`, `TensorSpec`: shared vocabulary | none (leaf) |
 | `tpu-pjrt-sys` | raw bindings, generated from `include/pjrt_c_api.h` | none (leaf) |
-| `tpu-hlo` | StableHLO text wrapping a kernel in `tpu_custom_call` | tpu-types |
+| `tpu-hlo` | StableHLO text: a kernel in a `tpu_custom_call`, or a `Graph` chaining kernel calls into one program | tpu-types |
 | `tpu-pjrt` | safe PJRT wrapper: plugin, client, buffers, executables | tpu-pjrt-sys, tpu-types |
 | `mosaic-ir` | pliron ops/types/attrs mirroring MLIR (`func`, `arith`, `math`, `scf`, `vector`, `tpu`) | tpu-types |
 | `mosaic-export` | pliron module → `stable_mosaic.`-prefixed generic MLIR | mosaic-ir |
 | `tpu-kernel` | Kiln-shaped authoring API (`Kernel`, `Ref`, `Tile`) | mosaic-ir, tpu-types |
-| `tpu-runtime` | `lower` (no TPU), `Runtime::compile` / `run`, `compile_replicated` / `run_replicated` for several cores, and `DeviceArray` / `run_device` for arrays that stay in TPU memory | all of the above |
-| `qwen35` | Qwen3.5-2B: checkpoint, tokenizer, kernels, chunked prompt reading, images, generation | tpu-kernel, tpu-runtime, tpu-types |
+| `tpu-runtime` | `lower` / `lower_call` (no TPU), `Runtime::compile` / `run`, `compile_graph` (programs), `with_cores` / `upload_shards` and `compile_replicated` / `run_replicated` for several cores, and `DeviceArray` / `run_device` for arrays that stay in TPU memory | all of the above |
+| `qwen35` | Qwen3.5-2B and Qwen3.8-27B: checkpoint (`bf16`, int4), tokenizer, kernels, passes (one program each), chunked prompt reading, images, generation, batching, tensor parallelism over several chips | tpu-kernel, tpu-runtime, tpu-types |
 
 Two independent stacks meet only in `tpu-runtime`: the **IR stack**
 (`mosaic-ir`, `mosaic-export`, `tpu-kernel`) and the **execution stack**
@@ -68,6 +68,7 @@ scripts/setup-jax.sh                                               # once: .venv
 scripts/verify-examples.sh                                         # verify every example's Mosaic, no TPU
 .venv-jax/bin/python -I tools/mosaic/pallas_refs.py reference/mosaic NAME   # new reference
 scripts/colab-run-example.sh tpu tpu-runtime "matmul dma"          # run on a real TPU
+scripts/kaggle-run-example.sh tpu-runtime "all_reduce ring_copy"     # on a Kaggle v5e-8
 ```
 
 Most work needs no TPU. JAX CPU lowers Pallas kernels for TPU (output
@@ -80,17 +81,59 @@ TPU access goes through the Colab CLI: create a session with
 because it consumes compute units. The TPU accepts one process at a time: do
 not import `jax` in the session's kernel before running a Rust binary.
 
-## Qwen3.5-2B (qwen35)
+Eight chips (a v5e-8) come from a Kaggle notebook: its Jupyter proxy URL
+(`https://...jupyter-proxy.kaggle.net?token=...`, a credential, never in the
+repository) in `JUPYTER_URL` or a file named by `JUPYTER_URL_FILE`;
+`tools/kaggle/jupyter.py` runs code and uploads files through it (it needs
+`websocket-client`), and `scripts/kaggle-run-example.sh` builds and runs
+examples there like the Colab script, against libtpu 0.0.50 (installed in
+`/kaggle/tmp/libtpu050`; the notebook's own libtpu is another release).
+Large files go to `/kaggle/tmp` (1 TB), not `/kaggle/working` (20 GB).
+
+## Qwen3.5 (qwen35): 2B on one chip, 27B on eight
 
 The model runs end to end on a v5e: the 24 layers (18 Gated DeltaNet, 6 gated
-attention), the vision tower, and the multi-token prediction head, batch 1,
-`bf16` weights and `f32` activations. Greedy
-tokens match Hugging Face transformers (float32, CPU) on the prompts of
-`tools/qwen35/prompts.txt` (64 and 48 new tokens, one prompt of 364 tokens),
-with logits within 0.02, whether the prompt is read in chunks or token by
-token. A prompt is read 128 tokens per pass (364 tokens in 120 ms); each new
-token takes about 37 ms, at any `max_len` (8192 runs): each layer is a dozen
-PJRT calls.
+attention), the vision tower, the multi-token prediction head, and
+continuous batching. Weights are `bf16`; activations, caches, images and
+logits are `bf16` by default (`Numerics::Bf16`, products in one `bf16` MXU
+pass, except the DeltaNet recurrence, whose state and products stay `f32`
+as in transformers) or `f32` (`Model::load_with(.., Numerics::F32)`,
+`--f32`). With `f32`, greedy tokens match Hugging Face transformers
+(float32, CPU) on the prompts of `tools/qwen35/prompts.txt` (64 and 48 new
+tokens, one prompt of 364 tokens), with logits within 0.02, whether the
+prompt is read in chunks or token by token. With `bf16`, the first prompt
+gives the same 64 tokens, the second flips a near tie after 19 of its 48
+(" is" for " was"), the 960x686 image gives the same 48 tokens, and first
+logits are within 0.05 to 0.14 (the `bf16` step near 16 is 0.125). A
+prompt is read 128 tokens per pass.
+
+Measured on a v5e, `bf16`, `max_len` 1024 (`generate`, `serve`): weights
+4355 MiB, one generation's state 35 MiB (53 MiB in `f32`); loading,
+programs compiled, 20 s; a 364-token prompt in 34 ms; 6.4 ms per new token
+(the 3.8 GB of weights a step reads take 4.6 ms at 820 GB/s), the same in
+`f32`; the 960x686 image (630 tokens) encoded in 166 ms (240 ms in `f32`).
+Batched greedy decoding of 64 tokens per request: 148 tokens/s one request
+after the other; 4 slots, 4 requests: 463 tokens/s (8.8 ms per step) with
+the batched pass, 482 tokens/s (8.4 ms) with the megakernel (compiled in
+41 s); 12 requests joining every 4 steps on 4 slots: 429 and 442 tokens/s;
+16 slots, 16 requests: 984 tokens/s (16.5 ms per step). Every batched
+request gives the tokens of the request alone. The DeltaNet recurrence and
+attention go slot by slot (about 0.7 ms per slot and step), which the
+weight stream does not hide yet.
+
+Each pass is one program (`passes.rs`, a `Graph` compiled at load): one
+token (238 kernel calls: embedding, 24 layers, final norm, output projection,
+argmax), a chunk of 128 tokens (234), the logits after one row of a chunk
+(4), the multi-token head on a chunk (19) and the batched step (238, compiled
+by `Server::new`). Every weight is an argument of every pass (`weights.rs`:
+`Weights<T>` gives the arguments and the arrays in the same order, and
+`weight_specs` their types from `config.json` alone); the key-value caches are
+donated and updated in place. `qwen35::programs` prints the passes without a
+TPU (`kernel_check emit-passes crates/qwen35/tests/data DIR`, checked by
+`verify-examples.sh`). A PJRT execution costs about 110 us on its own
+(`examples/program`: 101 kernels in 0.32 ms as one program, 11.5 ms one
+execution each): with one execution per kernel, 364 prompt tokens took 120
+ms and each new token 37 ms.
 
 - `kernels/`:
   - one token, copied on 16 rows (`f32[16, width]`, 16 being the `bf16` tile
@@ -122,6 +165,139 @@ PJRT calls.
     --max-len 1024` (add `--stepwise` to read prompts token by token), and
     `colab exec -s tpu -f tools/qwen35/run_reference.py` for transformers on
     the same prompts (after the Rust runs: the TPU takes one process).
+- Continuous batching (`Server`, `examples/serve`): requests decoded
+  together, one row each, a finished request's slot given to the next
+  waiting one between two steps (its prompt read in chunks, its memory
+  copied into the slot by `copy_into`). `Server::new` steps with the
+  batched pass (16 slots, `attention_batch`, `delta_batch`, any sampling);
+  `Server::mega` with the megakernel `kernels::decode_step` (4 slots,
+  greedy): the whole step in one kernel, every weight matrix streamed once
+  through VMEM by one `chunk_stream` (2 MiB chunks, the first chunk of the
+  next matrix copied during the norms, the DeltaNet recurrence and
+  attention), activations kept in VMEM, the arithmetic of the separate
+  kernels rounded at the same places (`delta_rows`, `attention_rows`,
+  `normalize`, `merge_best` are shared). `serve DIR --requests 4 --mega`
+  compares both with the requests run alone. `Request::stop` ends a request
+  on other tokens than end-of-text (`<|im_end|>`, `Tokenizer::token_id`).
+- Int4 weights (W4A16): a checkpoint in the GPTQ format (`qweight`
+  `s32[in / 8, out]`, `scales` `f16[in / group, out]`, `qzeros`, symmetric:
+  every zero 8, stored as 7), such as `J-Fraudster/Qwen3.5-2B-W4A16-AutoRound`
+  (AutoRound, groups of 32, every projection of the 24 layers; embedding,
+  `in_proj_a`/`b`, the multi-token head and the vision tower in `bf16`), loads
+  with `Model::load` like the `bf16` one (`scripts/colab-qwen35.sh tpu REPO
+  DIR` fetches it). The loader repacks each matrix for `linear_int4` /
+  `swiglu_int4` (`weights.rs`: `Matrix::{Dense, Int4}`): eight nibbles per
+  `s32`, nibble `j` of row `i` the signed weight of input `j * in / 8 + i`,
+  scales in `f32`; a kernel unpacks each nibble with two shifts, scales it
+  per group, rounds it to `bf16` and multiplies, one product per eighth of
+  the inputs, a window of `max(group, 128)` rows at a time. The
+  compressed-tensors format (`pack-quantized`: `weight_packed` `s32[out, in
+  / 8]`, the value plus 8, `weight_scale` `[out, in / group]`, `bf16` scales
+  kept `bf16`) loads too. The megakernel takes `bf16` weights only. On a
+  v5e, the AutoRound 2B: weights 2557 MiB (4355 in `bf16`), 4.5 ms per new
+  token (6.4), its first prompt's 64 tokens start like the `bf16` ones
+  (" Paris."), and GSM8K (below) gives 983 of 1319 (74.5%, against 79.1%),
+  81 answers cut, 1664 tokens/s.
+- GSM8K (`examples/gsm8k`, data from `tools/qwen35/get_gsm8k.py`): each
+  question as a chat turn of the checkpoint's template, thinking off,
+  greedy, 16 slots; the answer is the last number of the last `\boxed{}`.
+  The 1319 test problems, up to 1536 new tokens: 1043 correct (79.1%), 64
+  answers cut, 624k tokens in 463 s (1350 tokens/s). Runs of more than 15
+  minutes need `COLAB_TIMEOUT` (seconds) for `colab-run-example.sh`.
+- Tensor parallelism (`split.rs`, `Model::load` on `Runtime::with_cores(n)`,
+  `--cores N` for `generate`, `serve`, `gsm8k`): every core runs the same
+  passes on its share of each layer, Megatron style. The projections into
+  the heads and the MLP are split by outputs (`Heads::split`: an equal share
+  of the DeltaNet key and value heads and of the query heads; with fewer
+  key-value heads than cores, each core computes the one its query heads
+  read), the projections out of them (`out_proj`, `o_proj`, `down_proj`) by
+  inputs: `linear_partial` / `linear_int4_partial` give each core's part of
+  the sum in `f32`, an all-reduce adds them up, and the residual is added
+  before rounding to `bf16`, as on one core. Split by inputs, int4 weights
+  are packed by outputs (`pack_int4_outputs`: in each block of 1024 outputs,
+  nibble `j` of column `c` is output `128 j + c`), so a core's share of the
+  inputs need only be whole windows (768 and 2176 for Qwen3.8-27B on eight
+  cores). The norms and the embedding are on every core; the output
+  projection is split by vocabulary (padded to 128 per core), and the
+  argmax is `pick_shard` on each core (its best value and index in its own
+  lane, the padding masked), an all-reduce, then `merge_picks`. Sampling
+  other than greedy goes through the host, from the gathered logits; the
+  multi-token head and the vision tower are left out. Qwen3.5-2B on the 8
+  chips of a v5e-8: in `bf16`, the tokens of one chip on both prompts of
+  `prompts.txt`, first logits within one `bf16` step; int4 (AutoRound), the
+  second prompt's tokens and a near tie flipped after 12 tokens of the
+  first; 4.8 ms per token (6.8 on one chip), 1447 MiB of weights per chip
+  (the embedding, 970 MiB, on each). Batched (`serve --cores 8`, 16 slots)
+  it is slower than one chip, 21 to 23 ms per step against 16.5: the
+  slot-by-slot recurrence costs about 50 us per slot and layer whatever the
+  heads, and the all-reduces add up. On several cores the tokens of a batch
+  match those of the request alone only up to near ties: XLA's all-reduce
+  rounds each part of an array in its own order (`examples/all_reduce`: of
+  16 identical rows, 8 sum differently from row 0), so a request in row 10
+  is not rounded as the same request in row 0 (`serve`: 14 of 16 the same,
+  the others from tokens 22 and 50 of 64). Hence `CoreSum::Rdma`, the
+  default (`Model::load_split`; in the examples `--ordered-sum` for
+  `CoreSum::Ordered`, `--xla-sum` for `CoreSum::AllReduce`): the parts and
+  the residual are added by `tpu_kernel::AllReduce` kernels, two shots for
+  16 rows and the ring for a chunk's 128, in an order that does not depend
+  on the row. `CoreSum::Ordered` gathers every part (`all_gather`) and
+  `kernels::sum_parts` adds them in core order, then the residual. Both
+  give 16 of 16 batched requests the tokens of the request alone, for the
+  2B and the 27B. Per 16-slot step: the 2B 21.5 ms (`Rdma`), 23.4
+  (`Ordered`), 21.1 (XLA); the 27B 64.4, 70.9, 60.5. Per token of one
+  request: the 2B 5.0, 5.1, 4.5 ms; the 27B 12.3, 13.6, 11.3.
+- Data parallelism: independent processes, each on its own chips
+  (`TPU_VISIBLE_CHIPS=0`, `TPU_CHIPS_PER_PROCESS_BOUNDS=1,1,1`,
+  `TPU_PROCESS_BOUNDS=1,1,1`, a `TPU_PROCESS_PORT` and
+  `TPU_MESH_CONTROLLER_ADDRESS` / `_PORT` of its own; chips 0-3 and 4-7 are
+  2x2 blocks, `TPU_CHIPS_PER_PROCESS_BOUNDS=2,2,1`). GSM8K with the 2B, one
+  process per chip on an eighth of the problems: 1043 of 1319 (79.1%, as on
+  one chip), 624k tokens in 72 s of decoding (8.6k tokens/s), 105 s with
+  loading. Starting processes at the same time can fail on libtpu's
+  multi-process lockfile; processes of several chips need
+  `ALLOW_MULTIPLE_LIBTPU_LOAD=1`. The 27B twice, on chips 0-3 and 4-7
+  (`--cores 4`), half of the problems each: 1271 of 1319 (96.4%), 577k
+  tokens in 483 s of decoding (1195 tokens/s, against 706 on eight chips),
+  1181 s with loading and compiling (386 s).
+- Mixture of experts (`kernels/moe.rs`, `examples/moe_check`), for the MoE
+  MLP of Qwen3-Next / Qwen3.5-MoE: `router` (top-k with softmax over the
+  top-k, dispatch slots, the plan of row tiles and experts, counts),
+  `dispatch` / `combine` (rows into expert order and back, weighted, shared
+  expert with a sigmoid gate, residual), `ragged_dot` / `ragged_swiglu`
+  (grouped products, megablox-style: experts padded to 16-row tiles, the
+  plan in scalar prefetch picks each step's tile and expert; `bf16` or int4
+  experts), `ragged_plan` (offsets of a ragged all-to-all). On a v5e every
+  kernel matches its host computation; the MoE MLP (64 experts, top-8,
+  shared expert) matches a host MoE; expert-parallel on 8 chips (experts
+  split by core, tokens through a dense `all_to_all` with capacity, or a
+  `ragged_all_to_all`) gives exactly the one-core result. The router's
+  top-k outputs are 128 lanes wide: written `[tokens, 8]` they came out
+  wrong on libtpu 0.0.50 (`reference/README.md`).
+- Qwen3.8-27B (`Qwen3_5ForConditionalGeneration`: 64 layers, 48 DeltaNet
+  with 16 key and 48 value heads, 16 attention with 24 query and 4
+  key-value heads, width 5120, MLP 17408, untied output projection) as
+  `avyukth/Qwen3.8-27B-AWQ-INT4` (compressed-tensors, symmetric int4 in
+  groups of 128, `bf16` scales, every projection of the layers; embedding
+  and output projection `bf16`; 18.6 GB), split over the 8 chips of a v5e-8
+  (`generate DIR --cores 8`; the multi-token head and the vision tower,
+  whose 72-lane heads the kernels do not take, are left out). Groups of 128
+  are one window of the int4 kernels, whose scales then multiply the
+  product instead of each weight (`scaled_product`). Measured, `bf16`
+  activations, `max_len` 1024: weights 4361 MiB per chip (the embedding,
+  2425 MiB, on each); a generation's state 36 MiB per chip; loading 47 s
+  of weights, plus 348 s compiling the passes the first time (60 s in all
+  with the compilation cache); a 364-token prompt in 126 ms (a chunk pass
+  costs about 125 ms whatever its token count); 10.9 to 11.3 ms per new
+  token with XLA's all-reduces, 12.3 with the default `CoreSum::Rdma` (per
+  chip, an eighth of the layers is 3.4 G int4 weights, unpacked on the
+  vector unit, more than all of the 2B, plus 129 all-reduces of about 25
+  us); with XLA's all-reduces, `serve` of 16 requests of 64 tokens: 77
+  tokens/s one after the other, 245 tokens/s on 16 slots (66 ms per step,
+  reading the 16 prompts included: about 125 ms each). Greedy text is coherent
+  ("Paris.\nThe capital of Germany is Berlin.\n..."). GSM8K (as for the
+  2B: 16 slots, up to 1536 new tokens, `max_len` 2048): 1269 of 1319
+  correct (96.2%), 13 answers cut, 576k tokens in 815 s (706 tokens/s,
+  prompts included).
 - Speculative decoding (`GenerateOptions::speculative`, `generate
   --speculative`, greedy only): the multi-token prediction head (`mtp.*`, one
   full-attention layer with its own cache, fed the final-normed hidden state
@@ -198,6 +374,13 @@ PJRT calls.
     `dim`, `has_static_shape` and `is_dynamic_dim` read the sizes back; `stream_in` streams an
     HBM array through two VMEM slots (`ScratchSpec::DmaSemaphores(2)`),
     overlapping the copy of chunk `i + 1` with the work on chunk `i`;
+    `chunk_stream(pairs, sources)` / `stream_next` / `finish_stream` stream
+    several arrays one after the other (`StreamSource { view, pair, rows }`,
+    each through one of several slot pairs, chunks possibly shorter than the
+    slots): the first chunk of the next array is copied during the last
+    chunk of the current one and during whatever the kernel does between two
+    `stream_next` calls, which must happen where the stream was started
+    (`examples/weight_stream`);
   - control flow: `when`, `fori_loop` carrying any `Carry` (a `Tile`, a
     `Scalar`, or tuples of them).
 - Safety rules enforced by types or at build time: `VmemBuffer` and
@@ -281,6 +464,10 @@ PJRT calls.
   done: Kiln's `Canonicalize` pass, which folds
   `memref_slice`/`memref_squeeze` chains into SMEM loads: our `smem_load` /
   `smem_store` already index the array directly, so there is nothing to fold.
+- Scoped VMEM: `KernelDef::vmem_limit(bytes)` (Pallas'
+  `CompilerParams(vmem_limit_bytes=...)`, written into the backend config
+  as JAX does) lets a kernel use more than libtpu's default (16 MiB on a
+  v5e, which has 128 MiB).
 - In-place outputs: `KernelDef::alias(input, output)` (Pallas'
   `input_output_aliases`) makes an output share an input's buffer, so it
   starts with the input's contents and the body writes only what changes.
@@ -288,13 +475,87 @@ PJRT calls.
   `Arg::Donate` (no copy, the array is consumed); `run` / `run_device` never
   donate. `examples/cache_update` writes one row of an HBM cache at a
   position that is not a multiple of 8.
-- Multi-device: `Runtime::compile_replicated(kernel, n)` compiles the same
-  program for the first `n` cores (`num_replicas = n`), `run_replicated` /
-  `run_devices` take one argument list per core, `upload_to(core, ..)` places
-  arrays; a kernel learns its peers through an SMEM input (`examples/ring_copy`).
-  Only run on a single-chip v5e (Colab offers nothing larger), where the ring
-  has one core: the `n > 1` path is written against the PJRT API but never
-  executed on hardware.
+- Compilation cache: `Runtime::with_compilation_cache(dir)` (or
+  `TPU_COMPILATION_CACHE_DIR` for `from_env`) keeps every compiled program
+  (`PJRT_Executable_Serialize`) under a hash of its StableHLO, compile
+  options and plugin path, and loads it back
+  (`PJRT_Executable_DeserializeAndLoad`) instead of compiling again: the
+  passes of Qwen3.8-27B on eight chips take 348 s to compile, about 13 s to load.
+- Programs: `Graph` (`tpu-hlo`, re-exported by `tpu-runtime`) chains
+  kernel calls into one StableHLO module: `argument`, `call(&MosaicCall,
+  &[Value])` (operand types checked), `output`, `donate(argument, output)`
+  (`tf.aliasing_output`, like `jax.jit(donate_argnums=...)`). Each distinct
+  kernel becomes a private function called with `func.call`, as JAX lowers
+  nested `jit`s; kernel aliases still hold inside (XLA copies an operand
+  that is read again later). `lower_call` / `Runtime::lower_kernel` give a
+  kernel's call, `Runtime::compile_graph` a `CompiledProgram` (`call` with
+  `Arg::Donate` for donated arguments, `run_device`), run with one PJRT
+  execution (`examples/program`: 101 kernel calls, timed against one
+  execution each). `tools/mosaic/check_hlo.py` verifies a program and the
+  Mosaic of each of its kernels without a TPU; `verify-examples.sh` runs it
+  on examples that take `--emit-hlo`.
+- Multi-device (run on a v5e-8):
+  - `Runtime::with_cores(n)` runs everything on the first `n` cores, the same
+    program on each (SPMD): a `DeviceArray` then has a buffer on each core,
+    `upload` puts the same array on each and `upload_shards` each core's own,
+    kernels and programs compile for the `n` cores and run on them with one
+    execution, `to_host` reads the first core and `to_host_shards` every core.
+  - Collectives (`Graph::replicated(n)`, cross-replica, `Groups::All` or
+    `Groups::Explicit` replica groups): `all_reduce` (`ReduceOp` sum,
+    product, min, max, and, or, xor), `all_reduce_sum`, `all_gather`,
+    `reduce_scatter`, `all_to_all`, `collective_permute`,
+    `collective_broadcast` (an all-gather and a slice: libtpu has no
+    `stablehlo.collective_broadcast`), `ragged_all_to_all` (JAX's custom
+    call, `channel_id = 0`), with `convert`, `add`, `multiply`, `constant`,
+    `reshape`, `transpose`. `examples/collectives`: 40 cases (every reducer
+    on `f32` and `s32`, halves, strided and shuffled groups such as
+    `[[4,0,1,3],[5,2,6,7]]`, uneven ragged sizes) exact on 8 chips;
+    `examples/all_reduce`: 26 us per round of a kernel and an all-reduce of
+    `f32[16, 5120]`. XLA's all-reduce rounds each part of an array in its own
+    order, whatever the logical layout (rows, column blocks or transposed:
+    8, 14 and 8 of 15 identical rows sum differently from row 0).
+  - Mesh addressing (`tpu-kernel` `devices.rs`): `Mesh::new([("dp", 2), ("tp",
+    4)])` (row-major ids, as `jax.sharding.Mesh`), `k.device_id()`
+    (`tpu.device_id`, which is the replica number), `k.axis_index(&mesh,
+    "tp")`, peers by coordinates (`mesh.at`, `mesh.along`, `mesh.with`) for
+    `copy_remote` / `signal_remote` (VMEM or HBM sides, `RemoteView`); golden
+    `mesh_ring` / `mesh_2d` reproduce Pallas. `examples/mesh_copy` (1D ring,
+    2D exchange along both axes) and `kernel_and_collective` (a remote-DMA
+    kernel and XLA all-reduces in one program agree on the core order) pass
+    on 8 chips.
+  - `tpu_kernel::AllReduce`: an all-reduce kernel by remote DMAs, plus a
+    residual, rounded once, the same on every core and for every row
+    (`examples/rdma_all_reduce`: each element as the host adds it in the
+    kernel's order, `addition_order`, and identical rows give identical
+    rows). One-shot (every part to every core) and two-shot (reduce-scatter
+    and all-gather by column blocks) add in core order; the ring (the
+    default; `ring_order`, `both_ways`, `row_chunks`) passes column blocks
+    between neighbours only, both ways, in pipelined row chunks, with a
+    handshake with the two neighbours instead of a barrier, each block in
+    its own order of the cores. `f32[rows, 5120]` plus a `bf16` residual on
+    8 chips, per call: 16 rows, XLA's all-reduce and residual ops 24.6 us,
+    two shots 28.3, ring 34.0 (14 hops one after the other), one shot 85;
+    128 rows, XLA 83.5, ring 74.0, two shots 132, one shot 603. The ring
+    one way, in one row chunk, or in another order (`[0, 1, 2, 5, 6, 7, 4,
+    3]`) is slower (105, 87, 137 us): the runtime's core order is already
+    a ring of the 2x4.
+  - `compile_replicated(kernel, n)` / `run_replicated` / `run_devices` take one
+    argument list per core (`upload_to(core, ..)`); a kernel learns its peers
+    through an SMEM input (`examples/ring_copy`: remote DMAs around 8 chips).
+  - Replica `r` runs on core `r` of the runtime, which numbers the cores in the
+    order of PJRT's default assignment (`PJRT_Client_DefaultDeviceAssignment`):
+    on a v5e-8 it follows the 2x4 interconnect, not the client's device list,
+    and every compilation passes it explicitly (`CompileOptions::on_devices`).
+- From Kiln (2026-11): `k.emit_pipeline(begin, end, inputs, outputs, body)`
+  (`PipelineOperand`, `BlockRegion`: HBM operands streamed through
+  double-buffered VMEM blocks, Kiln's `EmitPipeline`), `sync_copy_in` /
+  `sync_copy_out` (a `tpu.region` scoping its semaphore), and
+  `k.splice_stablehlo(text, tiles)`: a StableHLO/CHLO `@main` legalized like
+  Kiln (`f64` demoted, `chlo.broadcast_*` expanded) and inlined through
+  `tensor.empty` / `vector.transfer_*`, the kernel then marked
+  `needs_hlo_passes` (backend config) so that libtpu lowers it. The four
+  pipeline examples, `splice` and `sync_copy` are exact on a v5e;
+  `reference/kiln-tests.md` lists the coverage.
 - Known limits: unsigned `max`/`min`
   go through the sign bit. libtpu 0.0.50 cannot legalize `maxui`/`minui`, and
   0.0.51 compiles them but computes a signed max/min (`reference/README.md`).
