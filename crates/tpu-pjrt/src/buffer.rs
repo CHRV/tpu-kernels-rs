@@ -70,6 +70,9 @@ pub struct Buffer {
 }
 
 impl Buffer {
+    pub(crate) fn belongs_to(&self, client: &Rc<ClientInner>) -> bool {
+        Rc::ptr_eq(&self.client, client)
+    }
     pub(crate) fn new(client: Rc<ClientInner>, raw: *mut sys::PJRT_Buffer) -> Self {
         Self { client, raw }
     }

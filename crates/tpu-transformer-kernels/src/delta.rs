@@ -50,14 +50,43 @@ const STATE_PRECISION: ContractPrecision = ContractPrecision::Fp32;
 /// last inputs in rows 0 to 2, the current one repeated below), and the
 /// new memory matrices.
 pub fn delta_step(heads: Heads, eps: f32, numerics: Numerics) -> Result<Kernel, KernelError> {
+    delta_step_with(heads, eps, numerics, DeltaStepOptions::default())
+}
+
+/// Gate and checkpoint rounding for a recurrent delta step.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeltaStepOptions {
+    /// Use sigmoid instead of SiLU on the output gate.
+    pub sigmoid_gate: bool,
+    /// Round convolution, beta, recurrence output and gated norm like the
+    /// Flash-Next checkpoint, at its activation dtype boundaries.
+    pub checkpoint_rounding: bool,
+    /// Alias recurrent and convolution outputs to their consumed inputs.
+    pub in_place: bool,
+}
+
+/// Configurable one-token delta step. Legacy callers retain the default
+/// rounding and SiLU gate; Flash-Next requests its checkpoint conventions.
+pub fn delta_step_with(
+    heads: Heads,
+    eps: f32,
+    numerics: Numerics,
+    options: DeltaStepOptions,
+) -> Result<Kernel, KernelError> {
     check_heads(heads)?;
     let dtype = numerics.dtype();
     let (conv_width, section) = (heads.conv_width(), heads.delta_value_width());
     let wide = |rows| OperandSpec::vmem(numerics.spec([rows, conv_width]));
     let taps = || OperandSpec::vmem(spec::f32([ROWS, conv_width]));
     let per_head = || OperandSpec::vmem(spec::f32([1, LANES]));
-    Kernel::builder("delta_step")
-        .input(wide(ROWS))
+    let mut def = Kernel::builder("delta_step");
+    if options.checkpoint_rounding {
+        def = def.vmem_limit(CHUNK_VMEM_LIMIT);
+    }
+    if options.in_place {
+        def = def.alias(4, 1).alias(9, 2);
+    }
+    def.input(wide(ROWS))
         .input(OperandSpec::vmem(numerics.spec([ROWS, section])))
         .input(OperandSpec::vmem(numerics.spec([ROWS, LANES])))
         .input(OperandSpec::vmem(numerics.spec([ROWS, LANES])))
@@ -86,7 +115,8 @@ pub fn delta_step(heads: Heads, eps: f32, numerics: Numerics) -> Result<Kernel, 
             };
             let state_in = args.input(9)?;
             let (out, conv_out, state_out) = (args.output(0)?, args.output(1)?, args.output(2)?);
-            let (next, gated) = step_token(b, &token, &state_in, &state_out, eps, heads)?;
+            let (next, gated) =
+                step_token(b, &token, &state_in, &state_out, eps, heads, numerics, options)?;
             let next = b.cast(next, dtype)?;
             b.store(&conv_out, next)?;
             let gated = b.cast(gated, dtype)?;
@@ -272,7 +302,16 @@ pub(super) fn delta_rows(
                 norm,
             },
         };
-        let (next, gated) = step_token(b, &token, &memory_buffer, &memory_buffer, eps, heads)?;
+        let (next, gated) = step_token(
+            b,
+            &token,
+            &memory_buffer,
+            &memory_buffer,
+            eps,
+            heads,
+            numerics,
+            DeltaStepOptions::default(),
+        )?;
         let next = b.cast(next, dtype)?;
         b.store(&conv_buffer, next)?;
         let conv_out = b.copy_out(conv_buffer, conv_hbm.at(conv_window), conv_sem)?;
@@ -324,6 +363,7 @@ struct TokenInputs {
 /// output (`f32[ROWS, value_width]`), and updates the memory, read from
 /// `state_in` and written to `state_out` (which may be the same buffer),
 /// head by head.
+#[allow(clippy::too_many_arguments)] // Explicit recurrence operands and checkpoint arithmetic policy.
 fn step_token(
     b: &mut KernelBuilder<'_>,
     token: &TokenInputs,
@@ -331,6 +371,8 @@ fn step_token(
     state_out: &impl Window,
     eps: f32,
     heads: Heads,
+    numerics: Numerics,
+    options: DeltaStepOptions,
 ) -> Result<(Tile, Tile), KernelError> {
     let TokenInputs { qkv, z, beta_input, decay_input, conv_state, .. } = *token;
     let Params { conv_weight, a_log, dt_bias, norm } = token.params;
@@ -345,7 +387,17 @@ fn step_token(
         let product = b.mul(tap, input)?;
         sum = b.add(sum, product)?;
     }
+    let round = |b: &mut KernelBuilder<'_>, x: Tile| -> Result<Tile, KernelError> {
+        if options.checkpoint_rounding {
+            let x = b.cast(x, numerics.dtype())?;
+            b.cast(x, DType::F32)
+        } else {
+            Ok(x)
+        }
+    };
+    let sum = round(b, sum)?;
     let y = silu(b, sum)?;
+    let y = round(b, y)?;
 
     // The state keeps the three last inputs, the current one last.
     let rows = b.iota(&[ROWS, heads.conv_width()], 0)?;
@@ -373,6 +425,7 @@ fn step_token(
     };
     let decay = b.exp(decay)?;
     let beta = sigmoid(b, beta_input)?;
+    let beta = round(b, beta)?;
 
     let lanes = b.iota(&[ROWS, LANES], 1)?;
     let token_rows = b.iota(&[ROWS, DELTA_HEAD_DIM], 0)?;
@@ -417,6 +470,7 @@ fn step_token(
         let state = b.add(state, update)?;
         b.store(&state_out.window(rows_of_head), state)?;
         let attended = b.dot_with(q, state, precise)?;
+        let attended = round(b, attended)?;
 
         // Gated RMS norm.
         let squares = b.mul(attended, attended)?;
@@ -429,9 +483,11 @@ fn step_token(
         let inv_rms = b.broadcast_to(inv_rms, &[ROWS, DELTA_HEAD_DIM])?;
         let scale = b.broadcast_to(norm, &[ROWS, DELTA_HEAD_DIM])?;
         let normalized = b.mul(attended, inv_rms)?;
+        let normalized = round(b, normalized)?;
         let normalized = b.mul(normalized, scale)?;
+        let normalized = round(b, normalized)?;
         let gate = b.slice(z, &[0, column], &[ROWS, DELTA_HEAD_DIM])?;
-        let gate = silu(b, gate)?;
+        let gate = if options.sigmoid_gate { sigmoid(b, gate)? } else { silu(b, gate)? };
         outputs.push(b.mul(normalized, gate)?);
     }
     Ok((next, b.concatenate(&outputs, 1)?))

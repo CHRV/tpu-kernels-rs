@@ -37,9 +37,9 @@ pub struct Plugin {
 }
 
 pub(crate) struct PluginInner {
-    api: *const sys::PJRT_Api,
-    // Must outlive `api`, which points into the library's memory.
-    _library: Library,
+    pub(crate) api: sys::PJRT_Api,
+    // Keeps the copied table's function pointers executable.
+    pub(crate) _library: Library,
 }
 
 impl Plugin {
@@ -55,9 +55,10 @@ impl Plugin {
         // SAFETY: `GetPjrtApi` takes no arguments and returns a pointer to a
         // table that lives as long as the library.
         let api = unsafe { get_api() };
-        if api.is_null() {
-            return Err(Error::NullApi);
-        }
+        // SAFETY: A PJRT plugin returns a live table whose first field
+        // declares the readable prefix. Copy only complete known fields.
+        let api = unsafe { copy_api(api) }?;
+        require_lifecycle(&api)?;
         let inner = PluginInner { api, _library: library };
         let mut args = sys::PJRT_Plugin_Initialize_Args {
             struct_size: sys::PJRT_Plugin_Initialize_Args_STRUCT_SIZE as usize,
@@ -86,9 +87,7 @@ impl Plugin {
 
 impl PluginInner {
     pub(crate) fn api(&self) -> &sys::PJRT_Api {
-        // SAFETY: `api` was checked non-null in `Plugin::load` and points to
-        // a table owned by `_library`, which lives as long as `self`.
-        unsafe { &*self.api }
+        &self.api
     }
 
     /// Converts a `PJRT_Error*` returned by `function` into a `Result`,
@@ -169,5 +168,186 @@ impl PluginInner {
         };
         let destroyed = pjrt_call!(self, PJRT_Event_Destroy, &mut destroy_args);
         awaited.and(destroyed)
+    }
+}
+
+// These must exist before starting any asynchronous work: returning early
+// from a missing Await would otherwise release borrowed host memory too soon.
+fn require_lifecycle(api: &sys::PJRT_Api) -> Result<()> {
+    for (name, present) in [
+        ("PJRT_Error_Destroy", api.PJRT_Error_Destroy.is_some()),
+        ("PJRT_Event_Await", api.PJRT_Event_Await.is_some()),
+        ("PJRT_Event_Destroy", api.PJRT_Event_Destroy.is_some()),
+        ("PJRT_Buffer_Destroy", api.PJRT_Buffer_Destroy.is_some()),
+        ("PJRT_Client_Destroy", api.PJRT_Client_Destroy.is_some()),
+        ("PJRT_LoadedExecutable_Destroy", api.PJRT_LoadedExecutable_Destroy.is_some()),
+        ("PJRT_Executable_Destroy", api.PJRT_Executable_Destroy.is_some()),
+    ] {
+        if !present {
+            return Err(Error::MissingFunction(name));
+        }
+    }
+    Ok(())
+}
+
+/// Copies an append-only PJRT table into a fully allocated Rust table.
+///
+/// # Safety
+/// A non-null `raw` must point to an aligned PJRT table with a readable
+/// `struct_size` field and at least that many readable bytes. Function
+/// pointers in complete fields must have the signatures of the PJRT ABI.
+unsafe fn copy_api(raw: *const sys::PJRT_Api) -> Result<sys::PJRT_Api> {
+    if raw.is_null() {
+        return Err(Error::NullApi);
+    }
+    // SAFETY: The caller guarantees the first size field is readable.
+    let size = unsafe { raw.cast::<usize>().read() };
+    let header = std::mem::offset_of!(sys::PJRT_Api, PJRT_Error_Destroy);
+    if size < header {
+        return Err(Error::IncompatibleApi(format!(
+            "table has {size} bytes; header needs {header}"
+        )));
+    }
+    // Every field after the header is an optional C function pointer. Do
+    // not copy a partial final pointer from an older or malformed table.
+    let pointer = size_of::<sys::PJRT_Error_Destroy>();
+    let bytes = header + (size.min(size_of::<sys::PJRT_Api>()) - header) / pointer * pointer;
+    let mut api = sys::PJRT_Api::default();
+    // SAFETY: The source has `size` readable bytes; the destination is a
+    // separate, fully initialized table. Unavailable functions stay None.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            raw.cast::<u8>(),
+            (&mut api as *mut sys::PJRT_Api).cast(),
+            bytes,
+        );
+    }
+    let version = api.pjrt_api_version;
+    if version.struct_size < sys::PJRT_Api_Version_STRUCT_SIZE as usize
+        || version.major_version != sys::PJRT_API_MAJOR as i32
+        || version.minor_version < 0
+    {
+        return Err(Error::IncompatibleApi(format!(
+            "version {}.{} (version struct: {} bytes), expected major {}",
+            version.major_version,
+            version.minor_version,
+            version.struct_size,
+            sys::PJRT_API_MAJOR
+        )));
+    }
+    Ok(api)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(C)]
+    struct Header {
+        size: usize,
+        extension: *mut sys::PJRT_Extension_Base,
+        version: sys::PJRT_Api_Version,
+    }
+
+    fn header() -> Header {
+        Header {
+            size: size_of::<Header>(),
+            extension: std::ptr::null_mut(),
+            version: sys::PJRT_Api_Version {
+                struct_size: sys::PJRT_Api_Version_STRUCT_SIZE as usize,
+                major_version: sys::PJRT_API_MAJOR as i32,
+                minor_version: 116,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn physically_short_tables_have_no_trailing_functions() {
+        let header = header();
+        // SAFETY: This is precisely the readable PJRT header; no storage
+        // for trailing function pointers exists in this allocation.
+        let api = unsafe { copy_api((&header as *const Header).cast()) }.unwrap();
+        assert!(api.PJRT_Plugin_Initialize.is_none());
+        assert!(api.PJRT_Executable_DeserializeAndLoad.is_none());
+        assert_eq!(api.pjrt_api_version.minor_version, 116);
+    }
+
+    #[test]
+    fn incompatible_or_incomplete_headers_are_rejected() {
+        let mut header = header();
+        header.version.major_version += 1;
+        // SAFETY: The complete header is readable and correctly aligned.
+        let result = unsafe { copy_api((&header as *const Header).cast()) };
+        assert!(matches!(result, Err(Error::IncompatibleApi(_))));
+        header.size = size_of::<usize>();
+        // SAFETY: The first size field is readable; its short size is rejected.
+        let result = unsafe { copy_api((&header as *const Header).cast()) };
+        assert!(matches!(result, Err(Error::IncompatibleApi(_))));
+        // SAFETY: Null is explicitly supported and rejected by copy_api.
+        assert!(matches!(unsafe { copy_api(std::ptr::null()) }, Err(Error::NullApi)));
+    }
+
+    #[test]
+    fn partial_function_fields_are_not_read() {
+        let mut api = sys::PJRT_Api {
+            struct_size: std::mem::offset_of!(sys::PJRT_Api, PJRT_Error_Destroy) + 1,
+            pjrt_api_version: header().version,
+            ..Default::default()
+        };
+        unsafe extern "C" fn destroy(_: *mut sys::PJRT_Error_Destroy_Args) {}
+        api.PJRT_Error_Destroy = Some(destroy);
+        // SAFETY: The allocation includes all declared bytes; the partial
+        // pointer must stay None in the copied table.
+        let copied = unsafe { copy_api(&api) }.unwrap();
+        assert!(copied.PJRT_Error_Destroy.is_none());
+    }
+
+    #[test]
+    fn required_lifecycle_functions_are_checked_before_async_work() {
+        unsafe extern "C" fn destroy(_: *mut sys::PJRT_Error_Destroy_Args) {}
+        let api = sys::PJRT_Api { PJRT_Error_Destroy: Some(destroy), ..Default::default() };
+        assert!(matches!(require_lifecycle(&api), Err(Error::MissingFunction("PJRT_Event_Await"))));
+    }
+
+    #[test]
+    fn complete_functions_survive_older_and_newer_table_sizes() {
+        unsafe extern "C" fn initialize(
+            _: *mut sys::PJRT_Plugin_Initialize_Args,
+        ) -> *mut sys::PJRT_Error {
+            std::ptr::null_mut()
+        }
+        #[repr(C)]
+        struct FutureTable {
+            api: sys::PJRT_Api,
+            unknown_function: usize,
+        }
+        let mut table = FutureTable {
+            api: sys::PJRT_Api {
+                pjrt_api_version: header().version,
+                PJRT_Plugin_Initialize: Some(initialize),
+                ..Default::default()
+            },
+            unknown_function: usize::MAX,
+        };
+        for (size, minor) in [
+            (
+                std::mem::offset_of!(sys::PJRT_Api, PJRT_Plugin_Initialize)
+                    + size_of::<sys::PJRT_Plugin_Initialize>(),
+                116,
+            ),
+            (size_of::<FutureTable>(), sys::PJRT_API_MINOR as i32 + 1),
+        ] {
+            table.api.struct_size = size;
+            table.api.pjrt_api_version.minor_version = minor;
+            // SAFETY: The enclosing allocation covers the declared prefix;
+            // its known fields use the PJRT ABI, including initialize.
+            let copied = unsafe { copy_api(&table.api) }.unwrap();
+            let function = copied.PJRT_Plugin_Initialize.unwrap();
+            let mut args = sys::PJRT_Plugin_Initialize_Args::default();
+            // SAFETY: This is the mock callback above, with a live argument.
+            assert!(unsafe { function(&mut args) }.is_null());
+            assert_eq!(copied.pjrt_api_version.minor_version, minor);
+        }
     }
 }

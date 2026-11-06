@@ -9,6 +9,12 @@ pub enum Error {
     /// `GetPjrtApi` returned a null function table.
     #[error("PJRT plugin returned a null API table")]
     NullApi,
+    /// The plugin's table is truncated or uses an incompatible major ABI.
+    #[error("incompatible PJRT API: {0}")]
+    IncompatibleApi(String),
+    /// Execution arguments do not satisfy the C API's buffer contracts.
+    #[error("invalid execution arguments: {0}")]
+    InvalidArguments(String),
     /// The plugin's function table has no entry for a function we need,
     /// usually because the plugin implements an older API version.
     #[error("PJRT plugin does not implement {0}")]

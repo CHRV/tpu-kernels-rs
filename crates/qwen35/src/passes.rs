@@ -20,6 +20,7 @@ use tpu_runtime::{
 };
 use tpu_types::{DType, TensorSpec, spec};
 
+use crate::batch::{SLOTS, rows_for_slots};
 use crate::config::{Config, LayerKind};
 use crate::error::{Error, Result};
 use crate::kernels::{self, DELTA_HEAD_DIM, Numerics, ROWS};
@@ -108,7 +109,7 @@ pub fn programs(
     let calls = Calls::lower(options, c, &split, max_len, numerics, int4)?;
     let specs = || weight_specs(c, &split, mtp, int4);
     let single = PassModel::new(c, split, specs(), max_len, numerics, 1);
-    let batch = PassModel::new(c, split, specs(), max_len, numerics, ROWS);
+    let batch = PassModel::new(c, split, specs(), max_len, numerics, SLOTS as i64);
     let mut graphs = vec![calls.step(&single)?, calls.chunk(&single)?, calls.head_of(&single)?];
     graphs.extend(calls.mtp(&single)?);
     graphs.push(batch_step(options, c, &batch, max_len)?);
@@ -122,7 +123,7 @@ pub(crate) enum Rows {
     Step,
     /// [`CHUNK`] tokens, one per row.
     Chunk,
-    /// Up to [`ROWS`] sequences, one token each, each with its own memory
+    /// Up to [`SLOTS`] sequences, one token each, each with its own memory
     /// slot.
     Batch {
         /// Sequences.
@@ -179,7 +180,11 @@ impl LayerCalls {
         numerics: Numerics,
         int4: Option<(i64, DType)>,
     ) -> Result<Self> {
-        let n = if rows == Rows::Chunk { CHUNK as i64 } else { ROWS };
+        let n = match rows {
+            Rows::Step => ROWS,
+            Rows::Chunk => CHUNK as i64,
+            Rows::Batch { slots } => rows_for_slots(slots as usize) as i64,
+        };
         let (h, m) = (c.hidden_size as i64, split.intermediate);
         let (eps, t) = (c.rms_norm_eps, max_len as i64);
         let heads = split.heads;
@@ -246,11 +251,11 @@ impl LayerCalls {
             delta: lower(match rows {
                 Rows::Step => kernels::delta_step(heads, eps, numerics)?,
                 Rows::Chunk => kernels::delta_chunk(heads, eps, numerics)?,
-                Rows::Batch { slots } => kernels::delta_batch(heads, ROWS, slots, eps, numerics)?,
+                Rows::Batch { slots } => kernels::delta_batch(heads, n, slots, eps, numerics)?,
             })?,
             attention: lower(match rows {
                 Rows::Batch { slots } => {
-                    kernels::attention_batch(heads, ROWS, slots, t, eps, numerics)?
+                    kernels::attention_batch(heads, n, slots, t, eps, numerics)?
                 }
                 _ => kernels::attention_chunk(heads, n, t, eps, numerics)?,
             })?,
@@ -310,7 +315,7 @@ impl Calls {
             embed: lower(kernels::embed(v, h, numerics)?)?,
             embed_chunk: lower(kernels::embed_chunk(CHUNK as i64, v, h, numerics)?)?,
             take_rows: lower(kernels::take_rows(CHUNK as i64, h, numerics)?)?,
-            head: HeadCalls::lower(options, c, split, numerics)?,
+            head: HeadCalls::lower(options, c, split, numerics, ROWS)?,
             mtp_fc: lower(kernels::linear(CHUNK as i64, h, h, false, numerics)?)?,
             mtp_fc_sum: lower(kernels::linear(CHUNK as i64, h, h, true, numerics)?)?,
         })
@@ -406,7 +411,7 @@ impl Calls {
     }
 }
 
-/// A decoding step for [`ROWS`] sequences at once: `(ids, positions, rope)
+/// A decoding step for up to [`SLOTS`] sequences at once: `(ids, positions, rope)
 /// -> (logits, picks)`, row `r` reading token `r` (`ids[2r..2r + 2]`, as
 /// `embed_chunk` takes them) at cache position `positions[r]` of slot `r`.
 pub(crate) fn batch_step(
@@ -416,16 +421,17 @@ pub(crate) fn batch_step(
     max_len: usize,
 ) -> Result<PassGraph> {
     let numerics = model.numerics;
+    let n = rows_for_slots(model.slots as usize) as i64;
     let rows = Rows::Batch { slots: model.slots };
     let int4 = model.weights.int4_format();
     let k = LayerCalls::lower(options, c, &model.split, rows, max_len, numerics, int4)?;
     let (h, v) = (c.hidden_size as i64, c.vocab_size as i64);
-    let embed = lower_call(&kernels::embed_chunk(ROWS, v, h, numerics)?, options)?;
-    let head = HeadCalls::lower(options, c, &model.split, numerics)?;
+    let embed = lower_call(&kernels::embed_chunk(n, v, h, numerics)?, options)?;
+    let head = HeadCalls::lower(options, c, &model.split, numerics, n)?;
     let (mut b, w) = Builder::new(model);
-    let ids = b.input(spec::s32([2 * ROWS]));
-    let positions = b.input(spec::s32([ROWS]));
-    let rope = b.rope(ROWS);
+    let ids = b.input(spec::s32([2 * n]));
+    let positions = b.input(spec::s32([n]));
+    let rope = b.rope(n);
     let memory = b.memory(&model.memory);
     let mut x = b.call1(&embed, &[ids, w.embedding])?;
     let mut written = Vec::new();
@@ -455,20 +461,21 @@ impl HeadCalls {
         c: &Config,
         split: &Split,
         numerics: Numerics,
+        rows: i64,
     ) -> Result<Self> {
         let h = c.hidden_size as i64;
         let lower = |kernel: tpu_kernel::Kernel| -> Result<MosaicCall> {
             Ok(lower_call(&kernel, options)?)
         };
-        let lm_head = lower(kernels::linear(ROWS, h, split.vocab, false, numerics)?)?;
+        let lm_head = lower(kernels::linear(rows, h, split.vocab, false, numerics)?)?;
         if !split.is_split() {
-            let argmax = lower(kernels::pick(ROWS, split.vocab, false, numerics)?)?;
+            let argmax = lower(kernels::pick(rows, split.vocab, false, numerics)?)?;
             return Ok(Self { lm_head, argmax, merge: None });
         }
         Ok(Self {
             lm_head,
-            argmax: lower(kernels::pick_shard(ROWS, split.vocab, numerics)?)?,
-            merge: Some(lower(kernels::merge_picks(ROWS, split.cores)?)?),
+            argmax: lower(kernels::pick_shard(rows, split.vocab, numerics)?)?,
+            merge: Some(lower(kernels::merge_picks(rows, split.cores)?)?),
         })
     }
 }
@@ -777,7 +784,7 @@ impl Builder {
     }
 
     /// The final norm (`k`'s), the output projection and the greedy
-    /// choice, on [`ROWS`] rows.
+    /// choice, on the activation rows of the pass.
     fn head(
         &mut self,
         head: &HeadCalls,
@@ -837,6 +844,37 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn batch32_pads_activations_but_keeps_state_tiles_at_16_rows() {
+        let config =
+            Config::from_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data")).unwrap();
+        let split = Split::new(&config, 1, CoreSum::default()).unwrap();
+        let weights = weight_specs(&config, &split, false, None);
+        let model = PassModel::new(&config, split, weights, 4096, Numerics::Bf16, 32);
+        let graph = batch_step(ExportOptions::default(), &config, &model, 4096).unwrap().graph;
+        let args = &graph.arguments()[model.weights.list().len()..];
+        assert_eq!(args[0], spec::s32([64]));
+        assert_eq!(args[1], spec::s32([32]));
+        for rope in &args[2..5] {
+            assert_eq!(*rope, spec::f32([32, 128]));
+        }
+        let outputs = graph.output_specs();
+        assert_eq!(outputs[0], Numerics::Bf16.spec([32, config.vocab_size as i64]));
+        assert_eq!(outputs[1], spec::s32([32, 128]));
+        for memory in &model.memory {
+            match memory {
+                Memory::Linear { conv, memory } => {
+                    assert_eq!(conv.dims, [32 * 16, 6144]);
+                    assert_eq!(memory.dims, [32 * 2048, 128]);
+                }
+                Memory::Full { keys, values } => {
+                    assert_eq!(keys.dims, [32 * 4096, 512]);
+                    assert_eq!(keys, values);
+                }
+            }
+        }
+    }
 
     #[test]
     fn every_pass_is_one_program() {

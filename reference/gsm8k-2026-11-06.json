@@ -1,0 +1,261 @@
+{
+  "metadata": {
+    "checkpoint": "Qwen/Qwen3.5-2B",
+    "checkpoint_revision": "15852e8c16360a2fea060d615a32b45270f8a8fc",
+    "dataset_url": "https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl",
+    "dataset_sha256": "3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14",
+    "dataset_rows": 1319,
+    "packages": {
+      "libtpu": "0.0.50",
+      "huggingface_hub": "1.33.0"
+    },
+    "collected_at_utc": "2026-11-06T00:06:33.335386+00:00",
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "gsm8k_source_sha256": "978f7186a1d701bd4d5e6b81856d10e285779502681af338ded9c1812456dfdf",
+    "accelerator": "Colab v5e1",
+    "cores": 1
+  },
+  "protocol": {
+    "subset": "first 200 GSM8K test questions in file order, user-selected quick comparison",
+    "repetitions": 1,
+    "run_order": [
+      "mega4",
+      "passes4",
+      "passes16"
+    ],
+    "warmup": "four requests capped at 16 generated tokens per run, excluded",
+    "bounded_concurrency": "submitted requests limited to slots; no external backlog wait measured",
+    "latency": "internal engine timings; no network or HTTP streaming latency",
+    "tpot": "per-request average after first token; percentiles are across request averages",
+    "throughput": "all output tokens including stop tokens divided by measured wall time; includes prefill and admission, excludes load/compile/warmup/tokenization/scoring",
+    "scoring": "greedy, thinking disabled; numeric extraction from final boxed answer or last number; truncated outputs also scored",
+    "scope": "Qwen3.5-2B bf16 on one v5e; no 27B, no multi-chip"
+  },
+  "cold_setup": {
+    "source": "separate four-question 32-token smoke run, not included in benchmark accuracy or throughput",
+    "model_load_seconds": 24.505116104,
+    "megakernel_init_seconds": 41.273780784
+  },
+  "runs": {
+    "mega4": {
+      "accuracy": 0.785,
+      "cores": 1,
+      "correct": 157,
+      "cut": 17,
+      "dataset": "GSM8K test",
+      "elapsed_seconds": 194.126094193,
+      "engine": "megakernel",
+      "generated_tokens": 103830,
+      "in_flight": 4,
+      "latency_protocol": "submission to first/last internally produced token; pending unsubmitted requests excluded",
+      "max_len": 2048,
+      "max_new_tokens": 1536,
+      "model_load_seconds": 5.084880872,
+      "numerics": "bf16",
+      "output_tokens_per_second": 534.8585435236353,
+      "percentile_method": "nearest rank",
+      "prompt_tokens": 17854,
+      "request_average_tpot_ms": {
+        "count": 200,
+        "max": 7.560216665605096,
+        "mean": 7.245223909961253,
+        "min": 6.955945884451996,
+        "p50": 7.24934927938343,
+        "p95": 7.381947554824561,
+        "p99": 7.463948304166666
+      },
+      "request_total_ms": {
+        "count": 200,
+        "max": 11332.08978,
+        "mean": 3784.5038043299996,
+        "min": 924.5179340000001,
+        "p50": 2839.484517,
+        "p95": 11237.633571,
+        "p99": 11322.586308
+      },
+      "requests": 200,
+      "requests_per_second": 1.0302581980615144,
+      "sampling": "greedy",
+      "selected": "first N questions in file order",
+      "server_init_seconds": 0.298464499,
+      "slots": 4,
+      "step_ms": {
+        "count": 26613,
+        "max": 145.436987,
+        "mean": 7.293996784015268,
+        "min": 6.613719,
+        "p50": 7.042977,
+        "p95": 7.2875689999999995,
+        "p99": 7.5545100000000005
+      },
+      "thinking": false,
+      "throughput_protocol": "wall time includes admission, prefill and decode; excludes load, compile, warmup, tokenization and scoring",
+      "ttft_ms": {
+        "count": 200,
+        "max": 126.00678800000001,
+        "mean": 23.525917785,
+        "min": 15.970768999999999,
+        "p50": 23.410844,
+        "p95": 31.010478000000003,
+        "p99": 59.152195999999996
+      },
+      "warmup_requests": 4,
+      "warmup_seconds": 0.257167422,
+      "average_generated_tokens": 519.15,
+      "average_prompt_tokens": 89.27
+    },
+    "passes4": {
+      "accuracy": 0.785,
+      "cores": 1,
+      "correct": 157,
+      "cut": 17,
+      "dataset": "GSM8K test",
+      "elapsed_seconds": 200.769714676,
+      "engine": "passes",
+      "generated_tokens": 103830,
+      "in_flight": 4,
+      "latency_protocol": "submission to first/last internally produced token; pending unsubmitted requests excluded",
+      "max_len": 2048,
+      "max_new_tokens": 1536,
+      "model_load_seconds": 4.996728976,
+      "numerics": "bf16",
+      "output_tokens_per_second": 517.1596730490937,
+      "percentile_method": "nearest rank",
+      "prompt_tokens": 17854,
+      "request_average_tpot_ms": {
+        "count": 200,
+        "max": 7.752916546703296,
+        "mean": 7.499032639923198,
+        "min": 7.153853019138756,
+        "p50": 7.5035379523809524,
+        "p95": 7.6382118006993,
+        "p99": 7.733255643442623
+      },
+      "request_total_ms": {
+        "count": 200,
+        "max": 11742.172342,
+        "mean": 3913.2849146499984,
+        "min": 937.867724,
+        "p50": 2929.973406,
+        "p95": 11594.994235,
+        "p99": 11717.678489
+      },
+      "requests": 200,
+      "requests_per_second": 0.9961661813523909,
+      "sampling": "greedy",
+      "selected": "first N questions in file order",
+      "server_init_seconds": 1.481294852,
+      "slots": 4,
+      "step_ms": {
+        "count": 26613,
+        "max": 137.268614,
+        "mean": 7.543636283357738,
+        "min": 6.883990000000001,
+        "p50": 7.3028900000000005,
+        "p95": 7.558619,
+        "p99": 7.834351
+      },
+      "thinking": false,
+      "throughput_protocol": "wall time includes admission, prefill and decode; excludes load, compile, warmup, tokenization and scoring",
+      "ttft_ms": {
+        "count": 200,
+        "max": 121.163406,
+        "mean": 22.238085045,
+        "min": 15.967319,
+        "p50": 21.782528,
+        "p95": 28.359068,
+        "p99": 56.815944
+      },
+      "warmup_requests": 4,
+      "warmup_seconds": 0.253495672,
+      "average_generated_tokens": 519.15,
+      "average_prompt_tokens": 89.27
+    },
+    "passes16": {
+      "accuracy": 0.785,
+      "cores": 1,
+      "correct": 157,
+      "cut": 17,
+      "dataset": "GSM8K test",
+      "elapsed_seconds": 83.694716828,
+      "engine": "passes",
+      "generated_tokens": 103830,
+      "in_flight": 16,
+      "latency_protocol": "submission to first/last internally produced token; pending unsubmitted requests excluded",
+      "max_len": 2048,
+      "max_new_tokens": 1536,
+      "model_load_seconds": 5.063974441,
+      "numerics": "bf16",
+      "output_tokens_per_second": 1240.5800979454866,
+      "percentile_method": "nearest rank",
+      "prompt_tokens": 17854,
+      "request_average_tpot_ms": {
+        "count": 200,
+        "max": 12.098995922509225,
+        "mean": 11.577096408567416,
+        "min": 10.36905351062022,
+        "p50": 11.603945168539324,
+        "p95": 11.882814218181819,
+        "p99": 12.081135333333336
+      },
+      "request_total_ms": {
+        "count": 200,
+        "max": 18105.620752,
+        "mean": 6029.086863905001,
+        "min": 1500.213539,
+        "p50": 4552.011841,
+        "p95": 17836.007426999997,
+        "p99": 18060.261807
+      },
+      "requests": 200,
+      "requests_per_second": 2.3896370951468486,
+      "sampling": "greedy",
+      "selected": "first N questions in file order",
+      "server_init_seconds": 1.609091561,
+      "slots": 16,
+      "step_ms": {
+        "count": 7288,
+        "max": 391.422119,
+        "mean": 11.483412887897895,
+        "min": 9.650981,
+        "p50": 10.66017,
+        "p95": 11.096349,
+        "p99": 43.980612
+      },
+      "thinking": false,
+      "throughput_protocol": "wall time includes admission, prefill and decode; excludes load, compile, warmup, tokenization and scoring",
+      "ttft_ms": {
+        "count": 200,
+        "max": 374.792059,
+        "mean": 36.74543466999999,
+        "min": 16.016019999999997,
+        "p50": 24.061041,
+        "p95": 141.525924,
+        "p99": 329.967659
+      },
+      "warmup_requests": 4,
+      "warmup_seconds": 0.253712677,
+      "average_generated_tokens": 519.15,
+      "average_prompt_tokens": 89.27
+    }
+  },
+  "token_comparisons": {
+    "passes4": {
+      "shared_requests": 200,
+      "same_tokens": 200,
+      "same_correctness": 200
+    },
+    "passes16": {
+      "shared_requests": 200,
+      "same_tokens": 200,
+      "same_correctness": 200
+    }
+  },
+  "derived": {
+    "mega_vs_passes4_throughput_ratio": 1.0342232223371008,
+    "passes16_vs_mega_throughput_ratio": 2.3194545790978203
+  },
+  "per_request_csv": "gsm8k-2026-11-06.csv",
+  "per_request_csv_sha256": "162be1c59a1c6a50abb3116cbd45a6faed4623dec0c054c985372bc637b735e3",
+  "session_terminated": true
+}

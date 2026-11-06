@@ -15,7 +15,13 @@ use crate::sampling::Sampling;
 
 /// Requests decoded at once by [`Server::new`]: one per row of the
 /// one-token kernels.
-pub const SLOTS: usize = ROWS as usize;
+pub const SLOTS: usize = 2 * ROWS as usize;
+
+/// Activation rows are padded independently of the per-sequence state tiles.
+/// In particular, 32 activation rows still use 16 convolution rows per slot.
+pub(crate) fn rows_for_slots(slots: usize) -> usize {
+    slots.max(ROWS as usize).next_multiple_of(ROWS as usize)
+}
 
 /// A generation to run.
 #[derive(Clone, Debug)]
@@ -93,7 +99,17 @@ impl<'m> Server<'m> {
     /// An idle server of [`MEGA_SLOTS`] slots whose steps are one kernel
     /// each; greedy requests only.
     pub fn mega(model: &'m Model) -> Result<Self> {
-        Self::with_engine(model, BatchEngine::Mega { slots: MEGA_SLOTS as usize })
+        Self::mega_with_slots(model, MEGA_SLOTS as usize)
+    }
+
+    /// A greedy megakernel server with 1 to 32 concurrent requests.
+    pub fn mega_with_slots(model: &'m Model, slots: usize) -> Result<Self> {
+        if slots == 0 || slots > MEGA_SLOTS as usize {
+            return Err(Error::Request(format!(
+                "{slots} slots: the megakernel has 1 to {MEGA_SLOTS}"
+            )));
+        }
+        Self::with_engine(model, BatchEngine::Mega { slots })
     }
 
     fn with_engine(model: &'m Model, engine: BatchEngine) -> Result<Self> {
@@ -177,7 +193,7 @@ impl<'m> Server<'m> {
             .iter()
             .map(|slot| slot.as_ref().map(|a| (a.sampling, a.tokens.len() as u64)))
             .collect();
-        let chosen = model.choose_rows(&predicted, &choices)?;
+        let chosen = model.choose_rows(&self.kernels, &predicted, &choices)?;
         for (slot, token) in self.slots.iter_mut().zip(chosen) {
             let Some(active) = slot else { continue };
             active.tokens.push(token);
@@ -241,5 +257,22 @@ fn finish(active: Active) -> Completion {
         tokens: active.tokens,
         first_token: active.first_token,
         total: active.submitted.elapsed(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activation_rows_cover_slots_without_widening_single_sequence_tiles() {
+        for slots in [1, 4, 15, 16] {
+            assert_eq!(rows_for_slots(slots), 16);
+        }
+        for slots in [17, 24, 31, 32] {
+            assert_eq!(rows_for_slots(slots), 32);
+        }
+        assert_eq!(ROWS, 16);
+        assert_eq!(SLOTS, 32);
     }
 }

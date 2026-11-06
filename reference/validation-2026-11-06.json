@@ -1,0 +1,834 @@
+{
+  "metadata": {
+    "collected_at_utc": "2026-11-05T23:44:20.259064+00:00",
+    "machine": "x86_64",
+    "python": "3.13.18",
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "checkpoint": {
+      "repo": "Qwen/Qwen3.5-2B",
+      "revision": "15852e8c16360a2fea060d615a32b45270f8a8fc"
+    },
+    "graph_sha256": "b8f0026bbf0de86f90918d650fc6a6dfb99e9aa24742f7799b2f223cc720e47c",
+    "cargo_lock_sha256": "6cf2deb0209abceb5b99a7170bf7e83719bced9eb1ed7e179e81aec8306559df",
+    "only_model_loaded": "Qwen/Qwen3.5-2B",
+    "session_accelerator": "v5e1"
+  },
+  "source_archive_sha256": "cd580cae8116c92b7977e4b01d7ec7299204fb56f558b22c31527b1c1012797a",
+  "source_override": "crates/tpu-hlo/src/graph.rs (hash in metadata)",
+  "environment": {
+    "libtpu": "0.0.50",
+    "torch": "2.14.1+cpu",
+    "transformers": "5.22.0",
+    "huggingface_hub": "1.33.0",
+    "pjrt_api": "0.116"
+  },
+  "all_hardware_checks_passed": true,
+  "elapsed_test_seconds": 322.418,
+  "checks": [
+    {
+      "label": "bootstrap",
+      "passed": true,
+      "detail": {
+        "ok": true,
+        "seconds": 192.90872645378113
+      }
+    },
+    {
+      "label": "runtime-matmul",
+      "returncode": 0,
+      "seconds": 7.105
+    },
+    {
+      "label": "runtime-bf16_matmul",
+      "returncode": 0,
+      "seconds": 3.536
+    },
+    {
+      "label": "runtime-dma",
+      "returncode": 0,
+      "seconds": 3.976
+    },
+    {
+      "label": "runtime-cache_update",
+      "returncode": 0,
+      "seconds": 4.316
+    },
+    {
+      "label": "runtime-scalar_types",
+      "returncode": 0,
+      "seconds": 4.397
+    },
+    {
+      "label": "runtime-dynamic_scale",
+      "returncode": 0,
+      "seconds": 4.178
+    },
+    {
+      "label": "program-cold",
+      "returncode": 0,
+      "seconds": 4.713
+    },
+    {
+      "label": "program-warm",
+      "returncode": 0,
+      "seconds": 3.73
+    },
+    {
+      "label": "program-cache-hit",
+      "passed": true,
+      "detail": {
+        "entries": 3,
+        "unchanged": true
+      }
+    },
+    {
+      "label": "kernels-2b",
+      "returncode": 0,
+      "seconds": 69.444
+    },
+    {
+      "label": "requested-kernels-executed",
+      "passed": true,
+      "detail": {
+        "count": 43,
+        "missing": []
+      }
+    },
+    {
+      "label": "generate-bf16-cold",
+      "returncode": 0,
+      "seconds": 24.16
+    },
+    {
+      "label": "generate-bf16-warm",
+      "returncode": 0,
+      "seconds": 7.863
+    },
+    {
+      "label": "qwen-cache-hit",
+      "passed": true,
+      "detail": {
+        "entries": 6,
+        "unchanged": true
+      }
+    },
+    {
+      "label": "bf16-cold-warm-tokens",
+      "passed": true,
+      "detail": [
+        64,
+        48
+      ]
+    },
+    {
+      "label": "generate-f32",
+      "returncode": 0,
+      "seconds": 23.766
+    },
+    {
+      "label": "generate-f32-stepwise",
+      "returncode": 0,
+      "seconds": 9.788
+    },
+    {
+      "label": "f32-chunk-stepwise-tokens",
+      "passed": true,
+      "detail": [
+        64,
+        48
+      ]
+    },
+    {
+      "label": "reference-text-0",
+      "returncode": 0,
+      "seconds": 37.049
+    },
+    {
+      "label": "reference-text-1",
+      "returncode": 0,
+      "seconds": 32.739
+    },
+    {
+      "label": "f32-transformers-tokens",
+      "passed": true,
+      "detail": [
+        64,
+        48
+      ]
+    },
+    {
+      "label": "f32-transformers-top5",
+      "passed": true,
+      "detail": [
+        0.004999999999999005,
+        0.009000000000000341
+      ]
+    },
+    {
+      "label": "serve-2b",
+      "returncode": 0,
+      "seconds": 51.005
+    },
+    {
+      "label": "get-images",
+      "returncode": 0,
+      "seconds": 0.665
+    },
+    {
+      "label": "generate-image",
+      "returncode": 0,
+      "seconds": 10.068
+    },
+    {
+      "label": "reference-image",
+      "returncode": 0,
+      "seconds": 19.809
+    },
+    {
+      "label": "image-transformers-tokens",
+      "passed": true,
+      "detail": [
+        16
+      ]
+    }
+  ],
+  "kernels": [
+    {
+      "name": "embed",
+      "max_relative_error": 0.0,
+      "tolerance": 0.0
+    },
+    {
+      "name": "embed_chunk",
+      "max_relative_error": 0.0,
+      "tolerance": 0.0
+    },
+    {
+      "name": "rmsnorm",
+      "max_relative_error": 2.3846198e-07,
+      "tolerance": 1e-05
+    },
+    {
+      "name": "rmsnorm_chunk",
+      "max_relative_error": 3.36792e-07,
+      "tolerance": 1e-05
+    },
+    {
+      "name": "linear",
+      "max_relative_error": 4.172325e-07,
+      "tolerance": 0.002
+    },
+    {
+      "name": "linear_residual",
+      "max_relative_error": 9.536743e-07,
+      "tolerance": 0.002
+    },
+    {
+      "name": "linear_chunk",
+      "max_relative_error": 4.5722297e-07,
+      "tolerance": 0.002
+    },
+    {
+      "name": "swiglu_chunk",
+      "max_relative_error": 1.9073486e-06,
+      "tolerance": 0.002
+    },
+    {
+      "name": "attention_chunk_prefill",
+      "max_relative_error": 1.2516975e-06,
+      "tolerance": 0.0001
+    },
+    {
+      "name": "attention_chunk_partial",
+      "max_relative_error": 5.364418e-07,
+      "tolerance": 0.0001
+    },
+    {
+      "name": "delta_step",
+      "max_relative_error": 7.402897e-05,
+      "tolerance": 0.001
+    },
+    {
+      "name": "delta_chunk_full",
+      "max_relative_error": 0.0004721284,
+      "tolerance": 0.002
+    },
+    {
+      "name": "delta_chunk_partial",
+      "max_relative_error": 0.0004721284,
+      "tolerance": 0.002
+    },
+    {
+      "name": "delta_chunk_repeated",
+      "max_relative_error": 0.0002873242,
+      "tolerance": 0.002
+    },
+    {
+      "name": "argmax",
+      "max_relative_error": 0.0,
+      "tolerance": 0.0
+    },
+    {
+      "name": "sample",
+      "max_relative_error": 0.0,
+      "tolerance": 0.0
+    },
+    {
+      "name": "linear_bias_gelu",
+      "max_relative_error": 8.34465e-07,
+      "tolerance": 0.002
+    },
+    {
+      "name": "layernorm",
+      "max_relative_error": 3.5762787e-07,
+      "tolerance": 1e-05
+    },
+    {
+      "name": "vision_rope",
+      "max_relative_error": 2.0044723e-07,
+      "tolerance": 1e-05
+    },
+    {
+      "name": "vision_attention",
+      "max_relative_error": 7.748604e-07,
+      "tolerance": 0.0001
+    },
+    {
+      "name": "merge_rows",
+      "max_relative_error": 0.0,
+      "tolerance": 0.0
+    },
+    {
+      "name": "insert_rows",
+      "max_relative_error": 0.0,
+      "tolerance": 0.0
+    },
+    {
+      "name": "embed_bf16",
+      "max_relative_error": 0.0,
+      "tolerance": 0.0
+    },
+    {
+      "name": "rmsnorm_bf16",
+      "max_relative_error": 0.0038909323,
+      "tolerance": 0.03
+    },
+    {
+      "name": "linear_bf16",
+      "max_relative_error": 0.003875437,
+      "tolerance": 0.02
+    },
+    {
+      "name": "swiglu_chunk_bf16",
+      "max_relative_error": 0.0038887856,
+      "tolerance": 0.02
+    },
+    {
+      "name": "attention_chunk_prefill_bf16",
+      "max_relative_error": 0.0025319457,
+      "tolerance": 0.05
+    },
+    {
+      "name": "attention_chunk_partial_bf16",
+      "max_relative_error": 0.0011697114,
+      "tolerance": 0.05
+    },
+    {
+      "name": "delta_step_bf16",
+      "max_relative_error": 0.0036008696,
+      "tolerance": 0.05
+    },
+    {
+      "name": "delta_chunk_full_bf16",
+      "max_relative_error": 0.0038591258,
+      "tolerance": 0.05
+    },
+    {
+      "name": "delta_chunk_repeated_bf16",
+      "max_relative_error": 0.0038920043,
+      "tolerance": 0.05
+    },
+    {
+      "name": "argmax_bf16",
+      "max_relative_error": 0.0,
+      "tolerance": 0.0
+    },
+    {
+      "name": "sample_bf16",
+      "max_relative_error": 0.0,
+      "tolerance": 0.0
+    },
+    {
+      "name": "attention_batch_bf16",
+      "max_relative_error": 0.0024362803,
+      "tolerance": 0.05
+    },
+    {
+      "name": "attention_batch_four_bf16",
+      "max_relative_error": 0.0024362803,
+      "tolerance": 0.05
+    },
+    {
+      "name": "delta_batch_bf16",
+      "max_relative_error": 0.003859821,
+      "tolerance": 0.05
+    },
+    {
+      "name": "delta_batch_four_bf16",
+      "max_relative_error": 0.0037555525,
+      "tolerance": 0.05
+    },
+    {
+      "name": "linear_int4",
+      "max_relative_error": 3.5762787e-07,
+      "tolerance": 0.002
+    },
+    {
+      "name": "linear_int4_bf16",
+      "max_relative_error": 0.0038806414,
+      "tolerance": 0.02
+    },
+    {
+      "name": "linear_int4_residual_bf16",
+      "max_relative_error": 0.0038819427,
+      "tolerance": 0.02
+    },
+    {
+      "name": "linear_int4_chunk_bf16",
+      "max_relative_error": 0.0038897393,
+      "tolerance": 0.02
+    },
+    {
+      "name": "swiglu_int4_bf16",
+      "max_relative_error": 0.0038160423,
+      "tolerance": 0.02
+    },
+    {
+      "name": "swiglu_int4_chunk_bf16",
+      "max_relative_error": 0.0038903353,
+      "tolerance": 0.02
+    }
+  ],
+  "text": {
+    "reference_tokens": [
+      [
+        11751,
+        13,
+        198,
+        32,
+        13,
+        2912,
+        198,
+        33,
+        13,
+        3439,
+        271,
+        248068,
+        198,
+        90700,
+        8340,
+        25,
+        271,
+        16,
+        13,
+        220,
+        2972,
+        2014,
+        53983,
+        279,
+        5952,
+        64700,
+        561,
+        1156,
+        369,
+        30506,
+        264,
+        4952,
+        3376,
+        760,
+        6511,
+        314,
+        9338,
+        369,
+        11751,
+        37457,
+        321,
+        9859,
+        3315,
+        424,
+        369,
+        2912,
+        466,
+        3439,
+        318,
+        32,
+        13,
+        2912,
+        11,
+        417,
+        13,
+        3439,
+        553,
+        271,
+        17,
+        13,
+        220,
+        2972,
+        31547,
+        279
+      ],
+      [
+        424,
+        369,
+        264,
+        75913,
+        12,
+        2395,
+        52448,
+        20618,
+        11,
+        424,
+        369,
+        6725,
+        1238,
+        47000,
+        511,
+        242476,
+        300,
+        11,
+        424,
+        557,
+        5617,
+        364,
+        279,
+        220,
+        16,
+        23,
+        23,
+        24,
+        4196,
+        579,
+        14168,
+        11,
+        424,
+        369,
+        220,
+        18,
+        18,
+        15,
+        35058,
+        15740,
+        11,
+        321,
+        424,
+        369,
+        279,
+        1379,
+        11653,
+        35674
+      ]
+    ],
+    "f32_tokens": [
+      [
+        11751,
+        13,
+        198,
+        32,
+        13,
+        2912,
+        198,
+        33,
+        13,
+        3439,
+        271,
+        248068,
+        198,
+        90700,
+        8340,
+        25,
+        271,
+        16,
+        13,
+        220,
+        2972,
+        2014,
+        53983,
+        279,
+        5952,
+        64700,
+        561,
+        1156,
+        369,
+        30506,
+        264,
+        4952,
+        3376,
+        760,
+        6511,
+        314,
+        9338,
+        369,
+        11751,
+        37457,
+        321,
+        9859,
+        3315,
+        424,
+        369,
+        2912,
+        466,
+        3439,
+        318,
+        32,
+        13,
+        2912,
+        11,
+        417,
+        13,
+        3439,
+        553,
+        271,
+        17,
+        13,
+        220,
+        2972,
+        31547,
+        279
+      ],
+      [
+        424,
+        369,
+        264,
+        75913,
+        12,
+        2395,
+        52448,
+        20618,
+        11,
+        424,
+        369,
+        6725,
+        1238,
+        47000,
+        511,
+        242476,
+        300,
+        11,
+        424,
+        557,
+        5617,
+        364,
+        279,
+        220,
+        16,
+        23,
+        23,
+        24,
+        4196,
+        579,
+        14168,
+        11,
+        424,
+        369,
+        220,
+        18,
+        18,
+        15,
+        35058,
+        15740,
+        11,
+        321,
+        424,
+        369,
+        279,
+        1379,
+        11653,
+        35674
+      ]
+    ],
+    "bf16_tokens": [
+      [
+        11751,
+        13,
+        198,
+        32,
+        13,
+        2912,
+        198,
+        33,
+        13,
+        3439,
+        271,
+        248068,
+        198,
+        90700,
+        8340,
+        25,
+        271,
+        16,
+        13,
+        220,
+        2972,
+        2014,
+        53983,
+        279,
+        5952,
+        64700,
+        561,
+        1156,
+        369,
+        30506,
+        264,
+        4952,
+        3376,
+        760,
+        6511,
+        314,
+        9338,
+        369,
+        11751,
+        37457,
+        321,
+        9859,
+        3315,
+        424,
+        369,
+        2912,
+        466,
+        3439,
+        318,
+        32,
+        13,
+        2912,
+        11,
+        417,
+        13,
+        3439,
+        553,
+        271,
+        17,
+        13,
+        220,
+        2972,
+        31547,
+        279
+      ],
+      [
+        424,
+        369,
+        264,
+        75913,
+        12,
+        2395,
+        52448,
+        20618,
+        11,
+        424,
+        369,
+        6725,
+        1238,
+        47000,
+        511,
+        242476,
+        300,
+        11,
+        424,
+        369,
+        7172,
+        303,
+        11751,
+        11,
+        9338,
+        11,
+        424,
+        369,
+        220,
+        18,
+        18,
+        15,
+        35058,
+        15740,
+        11,
+        424,
+        369,
+        279,
+        1379,
+        11653,
+        35674,
+        440,
+        449,
+        19204,
+        10737,
+        303,
+        279,
+        1814
+      ]
+    ],
+    "bf16_reference_common_prefix_lengths": [
+      64,
+      19
+    ],
+    "f32_top5_max_absolute_errors": [
+      0.005,
+      0.009
+    ]
+  },
+  "image": {
+    "dimensions": [
+      448,
+      320
+    ],
+    "prompt": "Describe this image.",
+    "tokens": [
+      1061,
+      369,
+      264,
+      6588,
+      314,
+      264,
+      65283,
+      11,
+      71886,
+      11,
+      13477,
+      9572,
+      11107,
+      383,
+      279,
+      11456
+    ],
+    "reference_tokens": [
+      1061,
+      369,
+      264,
+      6588,
+      314,
+      264,
+      65283,
+      11,
+      71886,
+      11,
+      13477,
+      9572,
+      11107,
+      383,
+      279,
+      11456
+    ],
+    "top5_max_absolute_error": 0.113
+  },
+  "program": {
+    "cold": "program: 101 calls of 2 kernels, compiled in 246 ms\none program: y and the updated cache match the host: true\none execution per kernel: y and the updated cache match the host: true\n101 kernels: 0.26 ms as one program, 10.19 ms one by one (98.3 us per execution saved)\n",
+    "warm": "program: 101 calls of 2 kernels, compiled in 4 ms\none program: y and the updated cache match the host: true\none execution per kernel: y and the updated cache match the host: true\n101 kernels: 0.30 ms as one program, 13.10 ms one by one (126.7 us per execution saved)\n"
+  },
+  "serve": "loaded in 5.1s (Bf16)\none after the other: 128 tokens in 897 ms, 142.6 tokens/s\nbatched (4 slots): 128 tokens in 341 ms, 375.5 tokens/s (2.6x); 31 steps, 11.0 ms per step, 4.0 requests per step on average\nbatched: time to first token: median 79 ms, max 109 ms\nbatched: same tokens as alone: 4 of 4\nmegakernel compiled in 41.3s\nmegakernel (4 slots): 128 tokens in 318 ms, 402.6 tokens/s (2.8x); 31 steps, 10.3 ms per step, 4.0 requests per step on average\nmegakernel: time to first token: median 68 ms, max 93 ms\nmegakernel: same tokens as alone: 4 of 4\n",
+  "session_terminated": true,
+  "not_validated": [
+    "Qwen3.8-27B",
+    "multi-chip execution",
+    "full int4 checkpoint",
+    "speculative decoding",
+    "video",
+    "subsequent HostArray as_chunks iteration cleanup (CPU checks only)"
+  ]
+}

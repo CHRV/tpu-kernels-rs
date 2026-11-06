@@ -4,6 +4,7 @@
 //! broadcasts), conversions, constants and elementwise arithmetic.
 
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tpu_types::{Bf16, DType, F16, TensorSpec};
 
@@ -12,7 +13,21 @@ use crate::{MosaicCall, module_header, result_list, tensor_type};
 /// A value of a [`Graph`]: an argument of the program, or a result of one
 /// of its steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Value(Source);
+pub struct Value(Source, u64);
+
+// Clones keep existing values, but newly appended arguments and nodes get
+// distinct identities even when two branches reuse the same local index.
+fn value_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut id = NEXT.load(Ordering::Relaxed);
+    loop {
+        let next = id.checked_add(1).unwrap_or_else(|| panic!("graph value identities exhausted"));
+        match NEXT.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return id,
+            Err(current) => id = current,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Source {
@@ -194,7 +209,7 @@ enum Node {
     /// A call of kernel `kernel`.
     Call { kernel: usize, operands: Vec<Value> },
     /// An XLA operation, of one result of type `spec`.
-    Op { op: Op, spec: TensorSpec },
+    Op { op: Box<Op>, spec: TensorSpec },
 }
 
 /// The XLA operations of a [`Graph`]. Groups are checked
@@ -252,8 +267,12 @@ enum Op {
 /// [`Graph::collective_permute`] and [`Graph::collective_broadcast`]. They
 /// are cross-replica collectives (no channel), as `jax.pmap` lowered them:
 /// replica groups list replica numbers.
+/// Cloning preserves existing values. Values appended after cloning belong
+/// only to the branch that created them.
 #[derive(Clone, Debug)]
 pub struct Graph {
+    argument_ids: Vec<u64>,
+    node_ids: Vec<u64>,
     arguments: Vec<TensorSpec>,
     kernels: Vec<MosaicCall>,
     nodes: Vec<Node>,
@@ -278,6 +297,8 @@ impl Graph {
     /// own arguments (`mhlo.num_replicas`).
     pub fn replicated(replicas: usize) -> Self {
         Self {
+            argument_ids: Vec::new(),
+            node_ids: Vec::new(),
             arguments: Vec::new(),
             kernels: Vec::new(),
             nodes: Vec::new(),
@@ -295,7 +316,9 @@ impl Graph {
     /// Adds an argument of type `spec`.
     pub fn argument(&mut self, spec: TensorSpec) -> Value {
         self.arguments.push(spec);
-        Value(Source::Argument(self.arguments.len() - 1))
+        let id = value_id();
+        self.argument_ids.push(id);
+        Value(Source::Argument(self.arguments.len() - 1), id)
     }
 
     /// Types of the arguments, in order.
@@ -306,14 +329,19 @@ impl Graph {
     /// Type of `value`.
     pub fn spec(&self, value: Value) -> Result<&TensorSpec, GraphError> {
         match value.0 {
-            Source::Argument(i) => self.arguments.get(i),
-            Source::Result { node, index } => match self.nodes.get(node) {
-                Some(Node::Call { kernel, .. }) => {
-                    self.kernels.get(*kernel).and_then(|k| k.results.get(index))
+            Source::Argument(i) if self.argument_ids.get(i) == Some(&value.1) => {
+                self.arguments.get(i)
+            }
+            Source::Result { node, index } if self.node_ids.get(node) == Some(&value.1) => {
+                match self.nodes.get(node) {
+                    Some(Node::Call { kernel, .. }) => {
+                        self.kernels.get(*kernel).and_then(|k| k.results.get(index))
+                    }
+                    Some(Node::Op { spec, .. }) if index == 0 => Some(spec),
+                    _ => None,
                 }
-                Some(Node::Op { spec, .. }) if index == 0 => Some(spec),
-                _ => None,
-            },
+            }
+            _ => None,
         }
         .ok_or(GraphError::UnknownValue(value))
     }
@@ -609,8 +637,10 @@ impl Graph {
     }
 
     fn push(&mut self, op: Op, spec: TensorSpec) -> Value {
-        self.nodes.push(Node::Op { op, spec });
-        Value(Source::Result { node: self.nodes.len() - 1, index: 0 })
+        self.nodes.push(Node::Op { op: Box::new(op), spec });
+        let id = value_id();
+        self.node_ids.push(id);
+        Value(Source::Result { node: self.nodes.len() - 1, index: 0 }, id)
     }
 
     /// Calls `kernel` on `operands`, which must have the types it declares,
@@ -647,7 +677,11 @@ impl Graph {
         };
         let node = self.nodes.len();
         self.nodes.push(Node::Call { kernel: id, operands: operands.to_vec() });
-        Ok((0..kernel.results.len()).map(|index| Value(Source::Result { node, index })).collect())
+        let value_id = value_id();
+        self.node_ids.push(value_id);
+        Ok((0..kernel.results.len())
+            .map(|index| Value(Source::Result { node, index }, value_id))
+            .collect())
     }
 
     /// Makes `value` the next output of the program; returns its position.
@@ -1031,6 +1065,27 @@ mod tests {
         );
         call.aliases = vec![(1, 0)];
         call
+    }
+
+    #[test]
+    fn values_cannot_cross_graphs_or_diverging_clones() {
+        let mut a = Graph::new();
+        let shared = a.argument(TensorSpec::new(DType::F32, [8, 128]));
+        let mut b = Graph::new();
+        b.argument(TensorSpec::new(DType::S32, [16, 128]));
+        assert_eq!(b.spec(shared), Err(GraphError::UnknownValue(shared)));
+        assert_eq!(b.output(shared), Err(GraphError::UnknownValue(shared)));
+        let mut clone = a.clone();
+        assert_eq!(clone.spec(shared), a.spec(shared));
+        let left = a.argument(TensorSpec::new(DType::F32, [8, 128]));
+        let right = clone.argument(TensorSpec::new(DType::F32, [8, 128]));
+        assert_ne!(left, right);
+        assert!(clone.spec(left).is_err());
+        assert!(a.spec(right).is_err());
+        let left = a.convert(shared, DType::S32).unwrap();
+        let right = clone.convert(shared, DType::S32).unwrap();
+        assert!(clone.spec(left).is_err());
+        assert!(a.spec(right).is_err());
     }
 
     #[test]

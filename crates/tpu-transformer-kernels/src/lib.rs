@@ -1,7 +1,8 @@
-//! The TPU kernels of the model.
+//! Shared parameterized TPU kernels for transformer execution.
 //!
-//! Activations are `[ROWS, width]` arrays of the [`Numerics`] type. A
-//! decoding step handles one token, so the rows are copies of it: `ROWS` is
+//! Single-token activations are `[ROWS, width]` arrays of the [`Numerics`]
+//! type; batched passes use a multiple of `ROWS` rows. A single-token
+//! decoding step repeats its token on the rows: `ROWS` is
 //! the smallest height at which every layout (including `bf16`, which packs
 //! 16 rows per tile) is valid and costs nothing, since the step is bound by
 //! the weights it reads. Weights are `bf16`, read in the `[out, in]` layout
@@ -26,12 +27,15 @@ mod sample;
 mod vision;
 
 pub use attention::{CACHE_BLOCK, HEAD_DIM, attention_batch, attention_chunk};
-pub use delta::{CONV_TAPS, DELTA_CHUNK, DELTA_HEAD_DIM, delta_batch, delta_chunk, delta_step};
+pub use delta::{
+    CONV_TAPS, DELTA_CHUNK, DELTA_HEAD_DIM, DeltaStepOptions, delta_batch, delta_chunk, delta_step,
+    delta_step_with,
+};
 pub use embed::{copy_into, embed, embed_chunk, take_rows};
 pub use linear::{
     Activation, INT4_OUTPUT_BLOCK, INT4_PER_WORD, LinearOptions, linear, linear_int4,
-    linear_int4_partial, linear_partial, linear_with, pack_int4, pack_int4_outputs, swiglu,
-    swiglu_int4,
+    linear_int4_partial, linear_int4_with, linear_partial, linear_with, pack_int4,
+    pack_int4_outputs, swiglu, swiglu_int4,
 };
 pub use mega::{MEGA_SLOTS, MegaShape, decode_step};
 pub use moe::{
@@ -45,7 +49,16 @@ pub use vision::{
     PATCH_BLOCK, VISION_HEAD_DIM, insert_rows, layernorm, merge_rows, vision_attention, vision_rope,
 };
 
-/// Rows of every activation.
+/// Mixer kind for the shared fused decoding builder.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LayerKind {
+    /// Recurrent gated delta rule.
+    LinearAttention,
+    /// Gated full softmax attention.
+    FullAttention,
+}
+
+/// Minimum activation rows, and convolution-state rows per sequence.
 pub const ROWS: i64 = 16;
 
 /// The scoped VMEM of the 128-row kernels: libtpu's default (16 MiB on a

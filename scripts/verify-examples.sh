@@ -27,6 +27,13 @@ for path in crates/tpu-runtime/examples/*.rs; do
 done
 
 cargo build -q -p qwen35 --examples
+# RAM-backed KV scatter has no model/checkpoint dependency.
+for precision in bf16 f32; do
+  flags=()
+  [[ "$precision" == f32 ]] && flags=(--f32)
+  target/debug/examples/hisparse_check --emit-mosaic "${flags[@]}" >"$work/kv_scatter_$precision.mlir"
+  "$python" -I tools/mosaic/check.py "$work/kv_scatter_$precision.mlir" | sed "s|$work/||" || status=1
+done
 mkdir -p "$work/qwen35"
 target/debug/examples/kernel_check emit "$work/qwen35"
 for path in "$work"/qwen35/*.mlir; do

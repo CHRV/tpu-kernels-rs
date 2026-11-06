@@ -140,7 +140,7 @@ struct Case {
 
 /// A case, or why it does not run on this many cores.
 enum Planned {
-    Run(Case),
+    Run(Box<Case>),
     Skip { name: String, why: &'static str },
 }
 
@@ -199,7 +199,7 @@ fn plan(
     build: impl FnOnce(String, Groups) -> Result<Case, Failure>,
 ) -> Result<Planned, Failure> {
     Ok(match pattern.groups(cores) {
-        Ok(groups) => Planned::Run(build(name.to_owned(), groups)?),
+        Ok(groups) => Planned::Run(Box::new(build(name.to_owned(), groups)?)),
         Err(why) => Planned::Skip { name: name.to_owned(), why },
     })
 }

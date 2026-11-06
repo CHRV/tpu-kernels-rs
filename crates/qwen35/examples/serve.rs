@@ -4,11 +4,11 @@
 //! megakernel (`Server::mega`, one kernel per step), and compares the
 //! throughput, the time to the first token and the tokens, which must be
 //! the same for greedy decoding. `--slots` sets the batched pass's slots
-//! (the megakernel has 4).
+//! (including the megakernel).
 //!
 //! ```text
-//! serve DIR [--requests 16] [--tokens 64] [--max-len 1024] [--every 0] [--f32]
-//!           [--slots 16] [--mega] [--mega-only] [--cores N [--xla-sum | --ordered-sum]]
+//! serve DIR [--requests 32] [--tokens 64] [--max-len 1024] [--every 0] [--f32]
+//!           [--slots 32] [--mega] [--mega-only] [--cores N [--xla-sum | --ordered-sum]]
 //! ```
 //!
 //! With `--every K`, a new request is submitted every `K` steps instead of
@@ -131,7 +131,7 @@ fn matching(label: &str, completions: &[Completion], alone: &[Vec<u32>]) -> usiz
 fn run() -> Result<bool, Failure> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dir = PathBuf::from(args.first().ok_or("usage: serve DIR")?);
-    let requests = flag(&args, "--requests", 16usize);
+    let requests = flag(&args, "--requests", qwen35::SLOTS);
     let max_new = flag(&args, "--tokens", 64usize);
     let max_len = flag(&args, "--max-len", 1024usize);
     let every = flag(&args, "--every", 0usize);
@@ -189,7 +189,7 @@ fn run() -> Result<bool, Failure> {
     }
     if mega {
         let started = Instant::now();
-        let server = Server::mega(&model)?;
+        let server = Server::mega_with_slots(&model, slots)?;
         println!("megakernel compiled in {:.1}s", started.elapsed().as_secs_f32());
         let completions = serve("megakernel", server, &requests, every, measured)?;
         passed &= matching("megakernel", &completions, &alone) == completions.len();

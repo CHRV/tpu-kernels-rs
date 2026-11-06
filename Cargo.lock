@@ -810,15 +810,32 @@ name = "qwen35"
 version = "0.1.0"
 dependencies = [
  "image",
- "memmap2",
  "mosaic-export",
- "safetensors",
  "serde",
  "serde_json",
  "thiserror",
  "tokenizers",
+ "tpu-checkpoint",
  "tpu-kernel",
+ "tpu-kv-cache",
  "tpu-runtime",
+ "tpu-transformer-kernels",
+ "tpu-types",
+]
+
+[[package]]
+name = "qwen38-flash-next"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokenizers",
+ "tpu-checkpoint",
+ "tpu-kernel",
+ "tpu-kv-cache",
+ "tpu-runtime",
+ "tpu-transformer-kernels",
  "tpu-types",
 ]
 
@@ -1155,6 +1172,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tpu-checkpoint"
+version = "0.1.0"
+dependencies = [
+ "memmap2",
+ "safetensors",
+ "serde_json",
+ "thiserror",
+ "tpu-types",
+]
+
+[[package]]
 name = "tpu-hlo"
 version = "0.1.0"
 dependencies = [
@@ -1169,6 +1197,16 @@ version = "0.1.0"
 dependencies = [
  "mosaic-ir",
  "thiserror",
+ "tpu-types",
+]
+
+[[package]]
+name = "tpu-kv-cache"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "tpu-kernel",
+ "tpu-runtime",
  "tpu-types",
 ]
 
@@ -1195,6 +1233,14 @@ dependencies = [
  "tpu-hlo",
  "tpu-kernel",
  "tpu-pjrt",
+ "tpu-types",
+]
+
+[[package]]
+name = "tpu-transformer-kernels"
+version = "0.1.0"
+dependencies = [
+ "tpu-kernel",
  "tpu-types",
 ]
 

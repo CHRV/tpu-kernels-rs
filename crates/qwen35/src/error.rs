@@ -3,6 +3,9 @@
 /// Errors of the crate.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// Shared indexed checkpoint reader error.
+    #[error(transparent)]
+    CheckpointRead(#[from] tpu_checkpoint::Error),
     /// A file could not be read.
     #[error("{path}: {source}")]
     Io {

@@ -11,7 +11,8 @@ use crate::config::VisionConfig;
 use crate::error::{Error, Result};
 use crate::image::{self, Image, MERGE, PATCH, PATCH_VALUES, Patches, Video};
 use crate::kernels::{self, Activation, LinearOptions, Numerics, PATCH_BLOCK};
-use crate::model::{Loader, array_error, one};
+use crate::loader::Loader;
+use crate::model::{array_error, one};
 
 /// `eps` of the vision tower's layer norms.
 const LAYER_NORM_EPS: f32 = 1e-6;

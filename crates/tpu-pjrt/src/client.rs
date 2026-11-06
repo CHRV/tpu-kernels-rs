@@ -32,6 +32,35 @@ pub struct Device {
 }
 
 impl Device {
+    /// Hardware kind reported by PJRT, used to separate compilation caches.
+    pub fn kind(&self) -> Result<String> {
+        let plugin = &self.client.plugin.inner;
+        let mut description = sys::PJRT_Device_GetDescription_Args {
+            struct_size: sys::PJRT_Device_GetDescription_Args_STRUCT_SIZE as usize,
+            device: self.raw,
+            ..Default::default()
+        };
+        pjrt_call!(plugin, PJRT_Device_GetDescription, &mut description)?;
+        let mut args = sys::PJRT_DeviceDescription_Kind_Args {
+            struct_size: sys::PJRT_DeviceDescription_Kind_Args_STRUCT_SIZE as usize,
+            device_description: description.device_description,
+            ..Default::default()
+        };
+        pjrt_call!(plugin, PJRT_DeviceDescription_Kind, &mut args)?;
+        if args.device_kind_size == 0 {
+            return Ok(String::new());
+        }
+        if args.device_kind.is_null() {
+            return Err(Error::InvalidArguments("PJRT returned a null device kind".into()));
+        }
+        // SAFETY: PJRT owns this description and its `device_kind_size`
+        // bytes for the device lifetime, retained by this Device.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(args.device_kind.cast::<u8>(), args.device_kind_size)
+        };
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    }
+
     /// The device's global id: what a device assignment names it by.
     pub fn id(&self) -> Result<i32> {
         let plugin = &self.client.plugin.inner;
@@ -53,6 +82,34 @@ impl Device {
 }
 
 impl Client {
+    /// Copies a buffer to another device of this client and waits until ready.
+    /// PJRT rejects a copy whose source is already on the destination device.
+    pub fn copy_buffer_to_device(&self, buffer: &Buffer, device: &Device) -> Result<Buffer> {
+        if !buffer.belongs_to(&self.inner) || !Rc::ptr_eq(&device.client, &self.inner) {
+            return Err(Error::InvalidArguments("device copy crosses PJRT clients".into()));
+        }
+        let mut args = sys::PJRT_Buffer_CopyToDevice_Args {
+            struct_size: sys::PJRT_Buffer_CopyToDevice_Args_STRUCT_SIZE as usize,
+            buffer: buffer.raw,
+            dst_device: device.raw,
+            ..Default::default()
+        };
+        let plugin = &self.inner.plugin.inner;
+        pjrt_call!(plugin, PJRT_Buffer_CopyToDevice, &mut args)?;
+        if args.dst_buffer.is_null() {
+            return Err(Error::InvalidArguments("PJRT returned a null device copy".into()));
+        }
+        let result = Buffer::new(self.inner.clone(), args.dst_buffer);
+        let mut ready = sys::PJRT_Buffer_ReadyEvent_Args {
+            struct_size: sys::PJRT_Buffer_ReadyEvent_Args_STRUCT_SIZE as usize,
+            buffer: result.raw,
+            ..Default::default()
+        };
+        pjrt_call!(plugin, PJRT_Buffer_ReadyEvent, &mut ready)?;
+        plugin.await_event(ready.event)?;
+        Ok(result)
+    }
+
     pub(crate) fn create(plugin: Plugin) -> Result<Self> {
         let mut args = sys::PJRT_Client_Create_Args {
             struct_size: sys::PJRT_Client_Create_Args_STRUCT_SIZE as usize,
@@ -178,6 +235,9 @@ impl Client {
         dims: &[i64],
         device: &Device,
     ) -> Result<Buffer> {
+        if !Rc::ptr_eq(&self.inner, &device.client) {
+            return Err(Error::InvalidArguments("device belongs to another PJRT client".into()));
+        }
         let expected = num_elements(dims).and_then(|n| n.checked_mul(dtype.size_in_bytes()));
         if expected != Some(data.len()) {
             return Err(Error::InvalidHostBuffer(format!(

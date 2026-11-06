@@ -1,0 +1,244 @@
+{
+  "metadata": {
+    "checkpoint": "Qwen/Qwen3.5-2B",
+    "checkpoint_revision": "15852e8c16360a2fea060d615a32b45270f8a8fc",
+    "dataset_sha256": "3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14",
+    "dataset_url": "https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl",
+    "packages": {
+      "libtpu": "0.0.50",
+      "huggingface_hub": "1.33.0"
+    },
+    "slots": 32,
+    "max_context": 4096,
+    "collected_at_utc": "2026-11-06T00:34:58.390260+00:00",
+    "accelerator": "Colab v5e1",
+    "cores": 1,
+    "thinking": false,
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "source_sha256": {
+      "crates/qwen35/src/batch.rs": "ee3bcd789a56bc24377db50924c7a49f99fdf08714b0da7b730773f306195d1e",
+      "crates/qwen35/src/model.rs": "1b213f68135ae9f6a5bc1e38b58f164abb9db5815a2a6671b76c2f29a14a84c2",
+      "crates/qwen35/src/passes.rs": "4ef3157f8735890c229a43d46675654aa766ad8c728be03c5fddc80de10a602f",
+      "crates/qwen35/examples/kernel_check.rs": "7f5577fded63651e229dc0881044fbd448a676d077594259e73a879b472a9c6e",
+      "crates/qwen35/examples/gsm8k.rs": "978f7186a1d701bd4d5e6b81856d10e285779502681af338ded9c1812456dfdf"
+    }
+  },
+  "default_slots": 32,
+  "minimum_activation_rows": 16,
+  "megakernel_slots_unchanged": 4,
+  "protocol": {
+    "subset": "first 200 GSM8K test questions, same order",
+    "repetitions": 1,
+    "max_total_tokens": 4096,
+    "requested_new_token_cap": 4096,
+    "effective_new_token_cap": "4096 minus prompt tokens, per request",
+    "thinking": false,
+    "template": "assistant prefix closes an empty think block; visible step-by-step reasoning requested",
+    "warmup": "four requests capped at16new tokens, excluded",
+    "in_flight": "matches slots; external pending wait excluded",
+    "latency": "internal engine timing, not HTTP; TPOT percentiles are across per-request averages",
+    "throughput": "generated tokens / timed wall; includes prefill/admission/decode; excludes load/compile/warmup/tokenization/scoring"
+  },
+  "runs": {
+    "gsm32": {
+      "accuracy": 0.81,
+      "cores": 1,
+      "correct": 162,
+      "cut": 11,
+      "dataset": "GSM8K test",
+      "elapsed_seconds": 114.607085146,
+      "engine": "passes",
+      "generated_tokens": 136206,
+      "in_flight": 32,
+      "latency_protocol": "submission to first/last internally produced token; pending unsubmitted requests excluded",
+      "max_len": 4096,
+      "max_new_tokens": 4096,
+      "model_load_seconds": 4.982753815,
+      "numerics": "bf16",
+      "output_tokens_per_second": 1188.4605548294396,
+      "percentile_method": "nearest rank",
+      "prompt_tokens": 17854,
+      "request_average_tpot_ms": {
+        "count": 200,
+        "max": 18.92029116666667,
+        "mean": 17.423781750177223,
+        "min": 15.68662595505618,
+        "p50": 17.428064083062296,
+        "p95": 18.099507728291314,
+        "p99": 18.574307256
+      },
+      "request_total_ms": {
+        "count": 200,
+        "max": 70294.627444,
+        "mean": 11927.392972925003,
+        "min": 2347.280895,
+        "p50": 6954.3046620000005,
+        "p95": 65750.321855,
+        "p99": 69694.692528
+      },
+      "requests": 200,
+      "requests_per_second": 1.7450928077022154,
+      "sampling": "greedy",
+      "selected": "first N questions in file order",
+      "server_init_seconds": 0.270338945,
+      "slots": 32,
+      "step_ms": {
+        "count": 6718,
+        "max": 1097.286908,
+        "mean": 17.05914780410837,
+        "min": 13.665049,
+        "p50": 16.171419,
+        "p95": 17.530419,
+        "p99": 51.956637
+      },
+      "thinking": false,
+      "throughput_protocol": "wall time includes admission, prefill and decode; excludes load, compile, warmup, tokenization and scoring",
+      "ttft_ms": {
+        "count": 200,
+        "max": 1073.367288,
+        "mean": 103.841681105,
+        "min": 19.89713,
+        "p50": 26.896279,
+        "p95": 659.711242,
+        "p99": 995.697974
+      },
+      "warmup_requests": 4,
+      "warmup_seconds": 0.323587422
+    },
+    "gsm16": {
+      "accuracy": 0.81,
+      "cores": 1,
+      "correct": 162,
+      "cut": 11,
+      "dataset": "GSM8K test",
+      "elapsed_seconds": 130.412609257,
+      "engine": "passes",
+      "generated_tokens": 136206,
+      "in_flight": 16,
+      "latency_protocol": "submission to first/last internally produced token; pending unsubmitted requests excluded",
+      "max_len": 4096,
+      "max_new_tokens": 4096,
+      "model_load_seconds": 4.969717755,
+      "numerics": "bf16",
+      "output_tokens_per_second": 1044.4235475082255,
+      "percentile_method": "nearest rank",
+      "prompt_tokens": 17854,
+      "request_average_tpot_ms": {
+        "count": 200,
+        "max": 13.129806272340424,
+        "mean": 12.12748539972582,
+        "min": 10.850576032608696,
+        "p50": 12.066958705653022,
+        "p95": 12.972997557416267,
+        "p99": 13.10042293240093
+      },
+      "request_total_ms": {
+        "count": 200,
+        "max": 50738.361444,
+        "mean": 8334.615848865002,
+        "min": 1525.714383,
+        "p50": 4680.411782,
+        "p95": 45124.476182000006,
+        "p99": 50373.056124999996
+      },
+      "requests": 200,
+      "requests_per_second": 1.533594037719668,
+      "sampling": "greedy",
+      "selected": "first N questions in file order",
+      "server_init_seconds": 1.673923924,
+      "slots": 16,
+      "step_ms": {
+        "count": 10910,
+        "max": 485.652892,
+        "mean": 11.952996947479363,
+        "min": 9.706579999999999,
+        "p50": 11.207629,
+        "p95": 12.541289,
+        "p99": 46.843697
+      },
+      "thinking": false,
+      "throughput_protocol": "wall time includes admission, prefill and decode; excludes load, compile, warmup, tokenization and scoring",
+      "ttft_ms": {
+        "count": 200,
+        "max": 464.579753,
+        "mean": 45.75952929499997,
+        "min": 19.405348999999998,
+        "p50": 27.138679,
+        "p95": 176.81632,
+        "p99": 408.358317
+      },
+      "warmup_requests": 4,
+      "warmup_seconds": 0.269223815
+    }
+  },
+  "comparisons": {
+    "requests": 200,
+    "same_tokens": 200,
+    "same_correctness": 200,
+    "max_total_tokens": 4096,
+    "beyond_old_2048_context": 15
+  },
+  "kernels": [
+    {
+      "name": "attention_batch_32",
+      "max_relative_error": 9.983778e-07,
+      "tolerance": 0.0001
+    },
+    {
+      "name": "attention_batch_32_bf16",
+      "max_relative_error": 0.0024362803,
+      "tolerance": 0.05
+    },
+    {
+      "name": "attention_batch_17_bf16",
+      "max_relative_error": 0.0024362803,
+      "tolerance": 0.05
+    },
+    {
+      "name": "delta_batch_32",
+      "max_relative_error": 0.00042071939,
+      "tolerance": 0.001
+    },
+    {
+      "name": "delta_batch_32_bf16",
+      "max_relative_error": 0.003859821,
+      "tolerance": 0.05
+    },
+    {
+      "name": "delta_batch_17_bf16",
+      "max_relative_error": 0.003859821,
+      "tolerance": 0.05
+    },
+    {
+      "name": "argmax_32_bf16",
+      "max_relative_error": 0.0,
+      "tolerance": 0.0
+    },
+    {
+      "name": "sample_32_bf16",
+      "max_relative_error": 0.0,
+      "tolerance": 0.0
+    }
+  ],
+  "serve": {
+    "slots32_matches": 40,
+    "slots32_requests": 40,
+    "slots17_matches": 20,
+    "slots17_requests": 20,
+    "max_len": 4096,
+    "note": "each request compared with its execution alone, includes slot recycling"
+  },
+  "memory_estimate": {
+    "per_slot_persistent_state_bytes": 72744960,
+    "slots32_persistent_state_bytes": 2327838720,
+    "weights_mib_approx": 4355,
+    "weights_plus_state_gib_approx": 6.4208984375,
+    "not_peak_usage": true,
+    "excludes": "temporaries, compiler/executable/runtime allocations"
+  },
+  "throughput_ratio_32_to_16": 1.1379105322403502,
+  "per_request_csv": "batch32-4096-2026-11-06.csv",
+  "per_request_csv_sha256": "f4f20a0ab18303b1952e035d7587c62d8c3ff19fdf7a998c28c2af9d8fb3b601",
+  "no_oom_observed": true,
+  "session_terminated": true
+}

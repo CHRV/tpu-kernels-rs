@@ -1170,7 +1170,7 @@ fn attention_batch_case(
 ) -> Result<Case, Failure> {
     let (eps, theta) = (1e-6f32, 1e7f64);
     let (heads, kv_heads) = (shape.attention as usize, shape.attention_kv as usize);
-    let (rows, slot_len, hd) = (16usize, 256usize, 256usize);
+    let (rows, slot_len, hd) = (slots.max(16).next_multiple_of(16), 256usize, 256usize);
     let width = kv_heads * hd;
     // Rows past the slots are padding, at position 0.
     let positions: Vec<usize> =
@@ -1278,7 +1278,8 @@ fn delta_batch_case(
     heads: Heads,
     numerics: Numerics,
 ) -> Result<Case, Failure> {
-    let (rows, hd, conv) = (16usize, 128usize, heads.conv_width() as usize);
+    let (rows, hd, conv) =
+        (slots.max(16).next_multiple_of(16), 128usize, heads.conv_width() as usize);
     let section = heads.delta_value_width() as usize;
     let read = |values| as_read(values, numerics);
     let tokens: Vec<DeltaInputs> = (0..rows as u64)
@@ -1467,6 +1468,14 @@ fn cases() -> Result<Vec<Case>, Failure> {
         delta_batch_case("delta_batch", 16, Q2B, F32)?,
         delta_batch_case("delta_batch_bf16", 16, Q2B, Bf16)?,
         delta_batch_case("delta_batch_four_bf16", 4, Q2B, Bf16)?,
+        attention_batch_case("attention_batch_32", 32, Q2B, F32)?,
+        attention_batch_case("attention_batch_32_bf16", 32, Q2B, Bf16)?,
+        attention_batch_case("attention_batch_17_bf16", 17, Q2B, Bf16)?,
+        delta_batch_case("delta_batch_32", 32, Q2B, F32)?,
+        delta_batch_case("delta_batch_32_bf16", 32, Q2B, Bf16)?,
+        delta_batch_case("delta_batch_17_bf16", 17, Q2B, Bf16)?,
+        pick_case("argmax_32_bf16", 32, 248_320, None, Bf16)?,
+        pick_case("sample_32_bf16", 32, 248_320, Some((key, 0.8)), Bf16)?,
         delta_case("delta_step_27b_bf16", Q27B, Bf16)?,
         delta_chunk_case("delta_chunk_27b_bf16", 37, false, Q27B, Bf16)?,
         delta_case("delta_step_shard_bf16", Q27B_SHARD, Bf16)?,

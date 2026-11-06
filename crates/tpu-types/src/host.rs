@@ -104,11 +104,7 @@ impl HostArray {
     }
 
     fn chunks<const N: usize>(&self) -> impl Iterator<Item = [u8; N]> + '_ {
-        self.bytes.chunks_exact(N).map(|c| {
-            let mut out = [0u8; N];
-            out.copy_from_slice(c);
-            out
-        })
+        self.bytes.as_chunks::<N>().0.iter().copied()
     }
 }
 

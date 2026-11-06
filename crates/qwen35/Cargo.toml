@@ -12,8 +12,9 @@ image = { workspace = true }
 mosaic-export = { workspace = true }
 
 [dependencies]
-memmap2 = { workspace = true }
-safetensors = { workspace = true }
+tpu-transformer-kernels.workspace = true
+tpu-checkpoint.workspace = true
+tpu-kv-cache.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

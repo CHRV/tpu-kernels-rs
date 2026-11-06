@@ -25,16 +25,16 @@ use super::linear::{project, silu};
 use super::norm::normalize;
 use super::sample::{merge_best, reset_best};
 use super::{Heads, Numerics, ROWS};
-use crate::config::LayerKind;
+use crate::LayerKind;
 
 /// Sequences one [`decode_step`] decodes, by default.
-pub const MEGA_SLOTS: i64 = 4;
+pub const MEGA_SLOTS: i64 = 32;
 /// Lanes of the per-head vectors and of the picks.
 const LANES: i64 = 128;
 /// Largest chunk of a weight matrix, in bytes, as the `linear` blocks.
 const CHUNK_BYTES: i64 = 2 << 20;
 /// Scoped VMEM of the kernel: its slots, buffers and small weights take
-/// about 12 MiB of the 128 MiB of a v5e.
+/// a fraction of the 128 MiB of a v5e; activation sizes depend on the batch.
 const VMEM_LIMIT: u64 = 48 << 20;
 /// Rows of the embedding table read to get one token: a `bf16` tile.
 const TABLE_BLOCK: i64 = 16;
@@ -54,7 +54,7 @@ pub struct MegaShape {
     pub vocab: i64,
     /// Positions of each sequence's key-value cache.
     pub max_len: i64,
-    /// Sequences decoded at once, at most [`ROWS`].
+    /// Sequences decoded at once, at most [`MEGA_SLOTS`].
     pub slots: i64,
     /// Epsilon of the norms.
     pub eps: f32,
@@ -144,7 +144,9 @@ impl Operands {
 }
 
 /// One decoding step for `shape.slots` sequences, each with its own memory
-/// slot (continuous batching), in one kernel.
+/// slot (continuous batching), in one kernel. Activation rows are padded to
+/// 16 through 16 slots and to 32 above; per-slot state and convolution taps
+/// retain their original 16-row layout.
 ///
 /// The scalar-prefetch input is `s32[3 * slots]`: for each slot `token /
 /// 16`, then for each slot `token % 16`, then for each slot the token's
@@ -157,22 +159,23 @@ impl Operands {
 ///   `dt_bias`, `norm`, `out`; attention: `q`, `k`, `v`, `o`, `q_norm`,
 ///   `k_norm`), and `gate`, `up`, `down`; matrices and the convolution taps
 ///   in HBM, vectors (`f32[1, width]`) in VMEM;
-/// * the rotation tables of each row (`cos`, `sin_lo`, `sin_hi`, `f32[ROWS,
+/// * the rotation tables of each row (`cos`, `sin_lo`, `sin_hi`, `f32[rows,
 ///   128]`, as [`super::attention_batch`] takes them);
 /// * per layer, its memory for all slots, in HBM: DeltaNet convolution
 ///   states and memories (as [`super::delta_batch`] takes them), or key and
 ///   value caches (as [`super::attention_batch`]).
 ///
-/// Outputs: the greedy token of each row (`s32[ROWS, 128]`, the index in
+/// Outputs: the greedy token of each row (`s32[rows, 128]`, the index in
 /// every lane of the row; rows past the slots are meaningless), then the
 /// memory arrays, aliased to their inputs and updated in place.
 pub fn decode_step(shape: &MegaShape, numerics: Numerics) -> Result<Kernel, KernelError> {
     let MegaShape { hidden: h, intermediate: m, vocab, max_len, slots, eps, .. } = *shape;
-    if !(1..=ROWS).contains(&slots) || max_len % super::CACHE_BLOCK != 0 {
+    if !(1..=MEGA_SLOTS).contains(&slots) || max_len % super::CACHE_BLOCK != 0 {
         return Err(KernelError::Shape(format!(
-            "{slots} slots of {max_len} positions: need 1 to {ROWS} slots and whole cache blocks"
+            "{slots} slots of {max_len} positions: need 1 to {MEGA_SLOTS} slots and whole cache blocks"
         )));
     }
+    let rows = (slots.max(ROWS) + ROWS - 1) / ROWS * ROWS;
     let dtype = numerics.dtype();
     let heads = shape.heads;
     let q_width = heads.query_width();
@@ -221,7 +224,7 @@ pub fn decode_step(shape: &MegaShape, numerics: Numerics) -> Result<Kernel, Kern
             memory_out: (0, 0),
         });
     }
-    let table = || OperandSpec::vmem(spec::f32([ROWS, LANES]));
+    let table = || OperandSpec::vmem(spec::f32([rows, LANES]));
     let rope = (operands.add(table()), operands.add(table()), operands.add(table()));
     let mut memory_specs = Vec::new();
     for (layer, kind) in layers.iter_mut().zip(&shape.layers) {
@@ -250,7 +253,7 @@ pub fn decode_step(shape: &MegaShape, numerics: Numerics) -> Result<Kernel, Kern
     for spec in operands.specs {
         def = def.input(spec);
     }
-    def = def.output(OperandSpec::vmem(spec::s32([ROWS, LANES])));
+    def = def.output(OperandSpec::vmem(spec::s32([rows, LANES])));
     for spec in memory_specs {
         def = def.output(OperandSpec::hbm(spec));
     }
@@ -261,7 +264,7 @@ pub fn decode_step(shape: &MegaShape, numerics: Numerics) -> Result<Kernel, Kern
     let wide_rows = 512.min(CHUNK_BYTES / (2 * h));
     let deep_rows = chunk_rows(h, m)?;
     let vmem = |dims: Vec<i64>, dtype: DType| ScratchSpec::Vmem(TensorSpec::new(dtype, dims));
-    let typed = |columns: i64| vmem(vec![ROWS, columns], dtype);
+    let typed = |columns: i64| vmem(vec![rows, columns], dtype);
     def = def
         .scratch(vmem(vec![2, wide_rows, h], DType::BF16))
         .scratch(ScratchSpec::DmaSemaphores(2))
@@ -277,15 +280,15 @@ pub fn decode_step(shape: &MegaShape, numerics: Numerics) -> Result<Kernel, Kern
         .scratch(typed(LANES))
         .scratch(vmem(vec![ROWS, conv_width], DType::F32))
         .scratch(typed(heads.attention_width()))
-        .scratch(vmem(vec![ROWS, m], DType::F32))
+        .scratch(vmem(vec![rows, m], DType::F32))
         .scratch(typed(m))
         .scratch(typed(q_width))
         .scratch(typed(kv_width))
         .scratch(typed(kv_width))
         .scratch(vmem(vec![TABLE_BLOCK, h], DType::BF16))
         .scratch(ScratchSpec::DmaSemaphore)
-        .scratch(vmem(vec![ROWS, LANES], DType::F32))
-        .scratch(vmem(vec![ROWS, LANES], DType::S32));
+        .scratch(vmem(vec![rows, LANES], DType::F32))
+        .scratch(vmem(vec![rows, LANES], DType::S32));
 
     def.build(move |k, args| {
         let prefetch = args.prefetch(0)?;
@@ -400,14 +403,14 @@ pub fn decode_step(shape: &MegaShape, numerics: Numerics) -> Result<Kernel, Kern
                         k_norm: k.load(&args.input(k_norm)?)?,
                         rope,
                     };
-                    let rows = RowsOf {
+                    let row_spec = RowsOf {
                         positions: prefetch,
                         first: 2 * slots as i32,
                         slots,
                         cache_len: max_len,
                     };
-                    k.run_scoped(&attention_scratch(heads, ROWS, numerics), |k, scratch| {
-                        let rows = (heads, rows);
+                    k.run_scoped(&attention_scratch(heads, rows, numerics), |k, scratch| {
+                        let rows = (heads, row_spec);
                         attention_rows(k, &inputs, states, scratch, rows, eps, numerics, &attended)
                     })?;
                 }
@@ -435,7 +438,7 @@ pub fn decode_step(shape: &MegaShape, numerics: Numerics) -> Result<Kernel, Kern
 
         // The output projection (the embedding table) and the argmax.
         norm_into(k, &x, &args.input(final_norm)?, &normed, eps, numerics)?;
-        reset_best(k, &best, &best_index, ROWS)?;
+        reset_best(k, &best, &best_index, rows)?;
         let input = k.load(&normed)?;
         let input = k.cast(input, DType::BF16)?;
         k.stream_next(&mut stream, |k, i, chunk| {
@@ -468,7 +471,7 @@ fn chunk_rows(n: i64, k: i64) -> Result<i64, KernelError> {
         .ok_or_else(|| KernelError::Shape(format!("no chunk of a {n}x{k} matrix fits")))
 }
 
-/// Columns `i * width..(i + 1) * width` of a `[ROWS, ...]` buffer.
+/// Columns `i * width..(i + 1) * width` of an activation buffer.
 fn columns_of(
     k: &mut KernelBuilder<'_>,
     i: tpu_kernel::Scalar,
@@ -537,7 +540,7 @@ fn embed(
     (slots, width): (i64, i64),
     numerics: Numerics,
 ) -> Result<(), KernelError> {
-    let dims = [ROWS, width];
+    let dims = [((slots.max(ROWS) + ROWS - 1) / ROWS * ROWS), width];
     let row_index = k.iota(&dims, 0)?;
     let mut out = k.full(&dims, DType::F32, 0.0)?;
     let (mut rows, mut semaphore) = (rows, semaphore);
@@ -562,25 +565,29 @@ fn embed(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
-    use crate::config::Config;
 
     #[test]
     fn decode_step_builds_for_qwen35_2b() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
-        let c = Config::from_dir(&dir).unwrap();
-        let shape = MegaShape {
-            layers: c.layer_kinds.clone(),
-            heads: c.heads(),
-            hidden: c.hidden_size as i64,
-            intermediate: c.intermediate_size as i64,
-            vocab: c.vocab_size as i64,
-            max_len: 1024,
-            slots: MEGA_SLOTS,
-            eps: c.rms_norm_eps,
-        };
+        let shape =
+            MegaShape {
+                layers: (0..24)
+                    .map(|i| {
+                        if i % 4 == 3 {
+                            LayerKind::FullAttention
+                        } else {
+                            LayerKind::LinearAttention
+                        }
+                    })
+                    .collect(),
+                heads: Heads::QWEN35_2B,
+                hidden: 2048,
+                intermediate: 6144,
+                vocab: 248320,
+                max_len: 4096,
+                slots: MEGA_SLOTS,
+                eps: 1e-6,
+            };
         let kernel = decode_step(&shape, Numerics::Bf16).unwrap();
         // The prefetch, 320 weights, 3 rotation tables, 2 memory arrays per
         // layer.
@@ -588,7 +595,14 @@ mod tests {
         assert_eq!(kernel.outputs().len(), 1 + 48);
         assert_eq!(kernel.aliases().len(), 48);
         assert_eq!(kernel.vmem_limit(), Some(VMEM_LIMIT));
-        let too_many = MegaShape { slots: ROWS + 1, ..shape };
+        assert_eq!(kernel.outputs()[0].array, spec::s32([32, 128]));
+        for (slots, rows) in [(4, 16), (17, 32)] {
+            let smaller = MegaShape { slots, ..shape.clone() };
+            let kernel = decode_step(&smaller, Numerics::Bf16).unwrap();
+            assert_eq!(kernel.outputs()[0].array, spec::s32([rows, 128]));
+            assert_eq!(kernel.inputs()[0].array, spec::s32([3 * slots]));
+        }
+        let too_many = MegaShape { slots: MEGA_SLOTS + 1, ..shape };
         assert!(decode_step(&too_many, Numerics::Bf16).is_err());
     }
 }

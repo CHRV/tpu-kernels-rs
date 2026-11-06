@@ -7,7 +7,7 @@ use tpu_pjrt_sys as sys;
 
 use crate::buffer::Buffer;
 use crate::client::ClientInner;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::plugin::pjrt_call;
 
 /// A program compiled and loaded on the client's devices.
@@ -120,10 +120,22 @@ impl LoadedExecutable {
         arguments: &[Vec<&Buffer>],
         donated: &[usize],
     ) -> Result<Vec<Vec<Buffer>>> {
+        let num_args = arguments
+            .first()
+            .ok_or_else(|| Error::InvalidArguments("at least one replica is required".into()))?
+            .len();
+        if arguments.iter().any(|list| list.len() != num_args) {
+            return Err(Error::InvalidArguments("replicas must have equal argument counts".into()));
+        }
+        if donated.iter().any(|&i| i >= num_args) {
+            return Err(Error::InvalidArguments("donated argument index is out of range".into()));
+        }
+        if arguments.iter().flatten().any(|b| !b.belongs_to(&self.client)) {
+            return Err(Error::InvalidArguments("buffer belongs to another PJRT client".into()));
+        }
         let plugin = &self.client.plugin.inner;
         let num_outputs = self.num_outputs()?;
         let devices = arguments.len();
-        let num_args = arguments.first().map_or(0, Vec::len);
         let argument_ptrs: Vec<Vec<*mut sys::PJRT_Buffer>> =
             arguments.iter().map(|list| list.iter().map(|b| b.raw).collect()).collect();
         let argument_lists: Vec<*const *mut sys::PJRT_Buffer> =
@@ -182,5 +194,156 @@ impl Drop for LoadedExecutable {
         let _ = (|| -> Result<()> {
             pjrt_call!(&self.client.plugin.inner, PJRT_LoadedExecutable_Destroy, &mut args)
         })();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::plugin::{Plugin, PluginInner};
+
+    #[derive(Default)]
+    struct Calls {
+        executed: usize,
+        waited: Vec<usize>,
+        events_destroyed: usize,
+        buffers_destroyed: usize,
+        errors_destroyed: usize,
+        fail_first: bool,
+    }
+    thread_local! { static CALLS: RefCell<Calls> = RefCell::new(Calls::default()); }
+
+    unsafe extern "C" fn get_executable(
+        _: *mut sys::PJRT_LoadedExecutable_GetExecutable_Args,
+    ) -> *mut sys::PJRT_Error {
+        ptr::null_mut()
+    }
+    unsafe extern "C" fn num_outputs(
+        args: *mut sys::PJRT_Executable_NumOutputs_Args,
+    ) -> *mut sys::PJRT_Error {
+        // SAFETY: The wrapper supplies a live, exclusive argument struct.
+        unsafe {
+            (*args).num_outputs = 1;
+        }
+        ptr::null_mut()
+    }
+    unsafe extern "C" fn destroy_executable(
+        _: *mut sys::PJRT_Executable_Destroy_Args,
+    ) -> *mut sys::PJRT_Error {
+        ptr::null_mut()
+    }
+    unsafe extern "C" fn execute(
+        args: *mut sys::PJRT_LoadedExecutable_Execute_Args,
+    ) -> *mut sys::PJRT_Error {
+        CALLS.with(|c| c.borrow_mut().executed += 1);
+        // SAFETY: The wrapper allocates one output list and event per
+        // replica. Mock handles are only compared or destroyed, never read.
+        unsafe {
+            let args = &mut *args;
+            for r in 0..args.num_devices {
+                *(*args.output_lists.add(r)) = ptr::without_provenance_mut(r + 1);
+                *args.device_complete_events.add(r) = ptr::without_provenance_mut(r + 1);
+            }
+        }
+        ptr::null_mut()
+    }
+    unsafe extern "C" fn wait(args: *mut sys::PJRT_Event_Await_Args) -> *mut sys::PJRT_Error {
+        // SAFETY: The wrapper supplies a live argument struct.
+        let event = unsafe { (*args).event.addr() };
+        let fail = CALLS.with(|c| {
+            let mut c = c.borrow_mut();
+            c.waited.push(event);
+            c.fail_first && event == 1
+        });
+        if fail { ptr::without_provenance_mut(1) } else { ptr::null_mut() }
+    }
+    unsafe extern "C" fn destroy_event(
+        _: *mut sys::PJRT_Event_Destroy_Args,
+    ) -> *mut sys::PJRT_Error {
+        CALLS.with(|c| c.borrow_mut().events_destroyed += 1);
+        ptr::null_mut()
+    }
+    unsafe extern "C" fn destroy_buffer(
+        _: *mut sys::PJRT_Buffer_Destroy_Args,
+    ) -> *mut sys::PJRT_Error {
+        CALLS.with(|c| c.borrow_mut().buffers_destroyed += 1);
+        ptr::null_mut()
+    }
+    unsafe extern "C" fn destroy_error(_: *mut sys::PJRT_Error_Destroy_Args) {
+        CALLS.with(|c| c.borrow_mut().errors_destroyed += 1);
+    }
+
+    fn executable() -> LoadedExecutable {
+        CALLS.with(|c| *c.borrow_mut() = Calls::default());
+        let api = sys::PJRT_Api {
+            PJRT_LoadedExecutable_GetExecutable: Some(get_executable),
+            PJRT_Executable_NumOutputs: Some(num_outputs),
+            PJRT_Executable_Destroy: Some(destroy_executable),
+            PJRT_LoadedExecutable_Execute: Some(execute),
+            PJRT_Event_Await: Some(wait),
+            PJRT_Event_Destroy: Some(destroy_event),
+            PJRT_Buffer_Destroy: Some(destroy_buffer),
+            PJRT_Error_Destroy: Some(destroy_error),
+            ..Default::default()
+        };
+        // The fake C API is Rust code in this process; this handle keeps
+        // the containing process image loaded just as a real plugin does.
+        let plugin = Plugin {
+            inner: Rc::new(PluginInner {
+                api,
+                _library: libloading::os::unix::Library::this().into(),
+            }),
+        };
+        LoadedExecutable::new(
+            Rc::new(ClientInner { plugin, raw: ptr::null_mut() }),
+            ptr::null_mut(),
+        )
+    }
+
+    #[test]
+    fn malformed_lists_are_rejected_before_any_native_execution() {
+        let exe = executable();
+        let buffer = Buffer::new(exe.client.clone(), ptr::null_mut());
+        for lists in [vec![], vec![vec![&buffer], vec![]], vec![vec![], vec![&buffer]]] {
+            assert!(matches!(exe.execute_replicated(&lists), Err(Error::InvalidArguments(_))));
+        }
+        assert!(matches!(
+            exe.execute_donating(&[vec![&buffer]], &[1]),
+            Err(Error::InvalidArguments(_))
+        ));
+        CALLS.with(|c| assert_eq!(c.borrow().executed, 0));
+    }
+
+    #[test]
+    fn buffers_from_another_client_are_rejected() {
+        let exe = executable();
+        let other = executable();
+        let buffer = Buffer::new(other.client.clone(), ptr::null_mut());
+        assert!(matches!(exe.execute(&[&buffer]), Err(Error::InvalidArguments(_))));
+        CALLS.with(|c| assert_eq!(c.borrow().executed, 0));
+    }
+
+    #[test]
+    fn outputs_and_events_are_released_on_success_and_failure() {
+        for fail in [false, true] {
+            let exe = executable();
+            CALLS.with(|c| c.borrow_mut().fail_first = fail);
+            let result = exe.execute_replicated(&[vec![], vec![]]);
+            assert_eq!(result.is_err(), fail);
+            if fail {
+                assert!(matches!(&result, Err(Error::Pjrt { function: "PJRT_Event_Await", .. })));
+            }
+            drop(result);
+            CALLS.with(|c| {
+                let c = c.borrow();
+                assert_eq!(c.executed, 1);
+                assert_eq!(c.waited, [1, 2]);
+                assert_eq!(c.events_destroyed, 2);
+                assert_eq!(c.buffers_destroyed, 2);
+                assert_eq!(c.errors_destroyed, usize::from(fail));
+            });
+        }
     }
 }

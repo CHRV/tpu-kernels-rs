@@ -19,6 +19,8 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+mod cache;
+
 pub use mosaic_export::ExportOptions;
 use mosaic_export::{ExportError, export};
 pub use tpu_hlo::{Graph, GraphError, Groups, MosaicCall, ReduceOp, Value};
@@ -151,6 +153,7 @@ fn check_shapes(role: &str, declared: &[OperandSpec], given: &[TensorSpec]) -> R
 /// A PJRT client. Arrays, kernels and programs use the first TPU core, or
 /// the first `n` ([`Runtime::with_cores`]); replicated kernels use the
 /// first `n` they are compiled for, replica `r` on core `r`.
+#[derive(Clone)]
 pub struct Runtime {
     client: Client,
     /// The cores, in the order of PJRT's default assignment for all of them.
@@ -160,10 +163,11 @@ pub struct Runtime {
     /// The cores arrays are uploaded to and kernels compiled for.
     cores: usize,
     export_options: ExportOptions,
-    /// The plugin's path, part of the cache keys.
+    /// The plugin's path, used to fingerprint its contents for caching.
     library: OsString,
     /// Where compiled programs are kept, if anywhere.
     cache: Option<PathBuf>,
+    cache_identity: Option<u128>,
 }
 
 impl Runtime {
@@ -196,14 +200,22 @@ impl Runtime {
             export_options: ExportOptions::default(),
             library,
             cache: None,
+            cache_identity: None,
         })
     }
 
     /// Keeps every program compiled from now on in `dir`, and loads it from
     /// there instead of compiling it again (in this process or a later one):
     /// a large model's passes take minutes to compile. A program is found by
-    /// a hash of its StableHLO, its compile options and the plugin's path.
+    /// a hash of its StableHLO, compile options, plugin contents and hardware.
+    /// If the plugin file or device kinds cannot be read, caching is skipped.
     pub fn with_compilation_cache(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cache_identity =
+            self.devices.iter().map(Device::kind).collect::<Result<Vec<_>, _>>().ok().and_then(
+                |kinds| {
+                    cache::identity(&self.library, &kinds, self.client.plugin().api_version()).ok()
+                },
+            );
         self.cache = Some(dir.into());
         self
     }
@@ -225,6 +237,27 @@ impl Runtime {
     /// [`Runtime::with_cores`] says otherwise).
     pub fn cores(&self) -> usize {
         self.cores
+    }
+
+    /// A single-core view of this client, sharing plugin and compilation
+    /// cache ownership. Compiles and uploads only to the selected core.
+    pub fn for_device(&self, core: usize) -> Result<Self> {
+        let device = self.devices.get(core).ok_or_else(|| no_such_device(core, &self.devices))?;
+        let mut view = self.clone();
+        view.devices = vec![device.clone()];
+        view.ids = vec![self.ids[core]];
+        view.cores = 1;
+        Ok(view)
+    }
+
+    /// Copies one unsharded activation to this view's first device through
+    /// PJRT, without a host round trip. Source and destination must share a client.
+    pub fn copy_here(&self, array: &DeviceArray) -> Result<DeviceArray> {
+        if self.cores != 1 || array.cores() != 1 {
+            return Err(Error::Arguments("copy_here needs single-device arrays and views".into()));
+        }
+        let buffer = self.client.copy_buffer_to_device(&array.buffers[0], &self.devices[0])?;
+        Ok(DeviceArray { buffers: vec![buffer], spec: array.spec.clone() })
     }
 
     /// Like [`Runtime::new`], with the path taken from `TPU_LIBRARY_PATH`,
@@ -395,11 +428,11 @@ impl Runtime {
 impl Runtime {
     /// Compiles `stablehlo`, or loads it from the compilation cache.
     fn compile_text(&self, stablehlo: &str, options: &CompileOptions) -> Result<LoadedExecutable> {
-        let Some(dir) = &self.cache else {
+        let (Some(dir), Some(identity)) = (&self.cache, self.cache_identity) else {
             return Ok(self.client.compile_mlir(stablehlo, options)?);
         };
         let encoded = options.encode();
-        let key = cache_key(&[self.library.as_encoded_bytes(), stablehlo.as_bytes(), &encoded]);
+        let key = cache::key(&[&identity.to_le_bytes(), stablehlo.as_bytes(), &encoded]);
         let path = dir.join(format!("{key:032x}.pjrt"));
         if let Ok(bytes) = std::fs::read(&path)
             && let Ok(executable) = self.client.deserialize(&bytes)
@@ -411,27 +444,10 @@ impl Runtime {
         if let Ok(bytes) = executable.serialize()
             && std::fs::create_dir_all(dir).is_ok()
         {
-            let partial = path.with_extension("partial");
-            if std::fs::write(&partial, bytes).is_ok() {
-                let _ = std::fs::rename(&partial, &path);
-            }
+            let _ = cache::write_atomic(&path, &bytes);
         }
         Ok(executable)
     }
-}
-
-/// A 128-bit FNV-1a hash of `parts`, each preceded by its length.
-fn cache_key(parts: &[&[u8]]) -> u128 {
-    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
-    let mut hash = OFFSET;
-    for part in parts {
-        for &byte in (part.len() as u64).to_le_bytes().iter().chain(part.iter()) {
-            hash ^= u128::from(byte);
-            hash = hash.wrapping_mul(PRIME);
-        }
-    }
-    hash
 }
 
 /// A compiled module and the signature it was compiled for: what kernels and

@@ -1,0 +1,16 @@
+[package]
+name = "tpu-checkpoint"
+description = "Indexed memory-mapped safetensors reading and selected-row gathering."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+[dependencies]
+memmap2.workspace = true
+safetensors.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tpu-types.workspace = true
+[lints]
+workspace = true

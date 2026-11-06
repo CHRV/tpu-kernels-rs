@@ -7,14 +7,8 @@ use serde::Deserialize;
 use crate::error::{Error, Result};
 use crate::kernels::Heads;
 
-/// The token mixer of a decoder layer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LayerKind {
-    /// Gated DeltaNet: linear attention with a recurrent state.
-    LinearAttention,
-    /// Gated softmax attention over a key-value cache.
-    FullAttention,
-}
+/// Shared decoder layer kinds.
+pub use tpu_transformer_kernels::LayerKind;
 
 /// Hyperparameters of the text model.
 #[derive(Clone, Debug)]
@@ -177,6 +171,11 @@ impl Config {
 
     /// Parses the text of a `config.json`.
     pub fn from_json(text: &str) -> Result<Self> {
+        let architecture: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| Error::Config(e.to_string()))?;
+        if architecture.get("model_type").and_then(serde_json::Value::as_str) == Some("qwen4_exp") {
+            return Err(Error::Config("Qwen3.8-Flash-Next requires its QSA/gated-residual path; use the separate qwen38_flash_next::Model".into()));
+        }
         let raw: RawFile = serde_json::from_str(text).map_err(|e| Error::Config(e.to_string()))?;
         let t = raw.text_config;
         let layer_kinds = t
@@ -267,6 +266,12 @@ mod tests {
         assert_eq!(config.mrope_section, [11, 11, 10]);
         assert_eq!(config.vision.as_ref().map(|v| v.depth), Some(24));
         assert_eq!(config.image_token_id, 248_056);
+    }
+
+    #[test]
+    fn directs_flash_checkpoints_to_the_separate_crate() {
+        let error = Config::from_json(r#"{"model_type":"qwen4_exp"}"#).unwrap_err();
+        assert!(error.to_string().contains("qwen38_flash_next"));
     }
 
     #[test]

@@ -16,6 +16,8 @@ tpu-kernel ──► mosaic-ir ──► mosaic-export ──► tpu-hlo ──�
 | Crate | Role | Depends on (workspace) |
 |---|---|---|
 | `tpu-types` | `DType`, `TensorSpec`: shared vocabulary | none (leaf) |
+| `tpu-checkpoint` | indexed safetensors memory maps and selected-row reads, no TPU | tpu-types |
+| `tpu-kv-cache` | shared RAM-backed bf16/f32 or int4 KV history, bounded HBM hot pool, LRU and miss-scatter kernel | tpu-types, tpu-kernel, tpu-runtime |
 | `tpu-pjrt-sys` | raw bindings, generated from `include/pjrt_c_api.h` | none (leaf) |
 | `tpu-hlo` | StableHLO text: a kernel in a `tpu_custom_call`, or a `Graph` chaining kernel calls into one program | tpu-types |
 | `tpu-pjrt` | safe PJRT wrapper: plugin, client, buffers, executables | tpu-pjrt-sys, tpu-types |
@@ -23,7 +25,9 @@ tpu-kernel ──► mosaic-ir ──► mosaic-export ──► tpu-hlo ──�
 | `mosaic-export` | pliron module → `stable_mosaic.`-prefixed generic MLIR | mosaic-ir |
 | `tpu-kernel` | Kiln-shaped authoring API (`Kernel`, `Ref`, `Tile`) | mosaic-ir, tpu-types |
 | `tpu-runtime` | `lower` / `lower_call` (no TPU), `Runtime::compile` / `run`, `compile_graph` (programs), `with_cores` / `upload_shards` and `compile_replicated` / `run_replicated` for several cores, and `DeviceArray` / `run_device` for arrays that stay in TPU memory | all of the above |
-| `qwen35` | Qwen3.5-2B and Qwen3.8-27B: checkpoint (`bf16`, int4), tokenizer, kernels, passes (one program each), chunked prompt reading, images, generation, batching, tensor parallelism over several chips | tpu-kernel, tpu-runtime, tpu-types |
+| `tpu-transformer-kernels` | shared transformer TPU primitives (qwen35 compatibility exports); Flash options preserve original quantized parameters | tpu-kernel, tpu-types |
+| `qwen35` | Qwen3.5-2B and Qwen3.8-27B: checkpoint (`bf16`, int4), tokenizer, kernels, passes (one program each), chunked prompt reading, images, generation, batching, tensor parallelism over several chips | tpu-kernel, tpu-runtime, tpu-types, tpu-checkpoint, tpu-kv-cache |
+| `qwen38-flash-next` | separate Flash-Next native text path, original AutoRound W4A16, layer model parallelism, lazy N-gram lookup and int4/bf16 QSA/RAM KV; model validation pending | tpu-types, tpu-checkpoint, tpu-kv-cache, tpu-kernel, tpu-runtime, tpu-transformer-kernels |
 
 Two independent stacks meet only in `tpu-runtime`: the **IR stack**
 (`mosaic-ir`, `mosaic-export`, `tpu-kernel`) and the **execution stack**
@@ -169,14 +173,15 @@ ms and each new token 37 ms.
   together, one row each, a finished request's slot given to the next
   waiting one between two steps (its prompt read in chunks, its memory
   copied into the slot by `copy_into`). `Server::new` steps with the
-  batched pass (16 slots, `attention_batch`, `delta_batch`, any sampling);
-  `Server::mega` with the megakernel `kernels::decode_step` (4 slots,
+  batched pass (1 to 32 slots, default 32, `attention_batch`, `delta_batch`, any sampling;
+  16-row activations through 16 slots, 32 rows above, per-slot state tiles still 16);
+  `Server::mega` with the megakernel `kernels::decode_step` (1 to 32 slots, default 32,
   greedy): the whole step in one kernel, every weight matrix streamed once
   through VMEM by one `chunk_stream` (2 MiB chunks, the first chunk of the
   next matrix copied during the norms, the DeltaNet recurrence and
   attention), activations kept in VMEM, the arithmetic of the separate
   kernels rounded at the same places (`delta_rows`, `attention_rows`,
-  `normalize`, `merge_best` are shared). `serve DIR --requests 4 --mega`
+  `normalize`, `merge_best` are shared). `serve DIR --requests 4 --slots 4 --mega`
   compares both with the requests run alone. `Request::stop` ends a request
   on other tokens than end-of-text (`<|im_end|>`, `Tokenizer::token_id`).
 - Int4 weights (W4A16): a checkpoint in the GPTQ format (`qweight`
@@ -478,7 +483,7 @@ ms and each new token 37 ms.
 - Compilation cache: `Runtime::with_compilation_cache(dir)` (or
   `TPU_COMPILATION_CACHE_DIR` for `from_env`) keeps every compiled program
   (`PJRT_Executable_Serialize`) under a hash of its StableHLO, compile
-  options and plugin path, and loads it back
+  options, plugin contents, PJRT API version and device kinds, and loads it back
   (`PJRT_Executable_DeserializeAndLoad`) instead of compiling again: the
   passes of Qwen3.8-27B on eight chips take 348 s to compile, about 13 s to load.
 - Programs: `Graph` (`tpu-hlo`, re-exported by `tpu-runtime`) chains

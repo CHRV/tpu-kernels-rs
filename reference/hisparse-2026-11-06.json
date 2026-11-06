@@ -1,0 +1,180 @@
+{
+  "metadata": {
+    "accelerator": "Colab v5e1",
+    "cores": 1,
+    "libtpu": "0.0.50",
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "source_sha256": {
+      "crates/qwen35/src/hisparse.rs": "bf485f17181c6edff06ecb6f1aad1481a8c6d19084ec055032f6ef72c76dc095",
+      "crates/qwen35/src/kernels/kv.rs": "4b94fd5c33865af1c9b65657f4b2794c1ab4bccc3d3ca9fe029097353035a196",
+      "crates/qwen35/examples/hisparse_check.rs": "16ab4240fca5ac07cd7025f819e20aa3bceacd77b4fd6fa6a9644e737423b5f0"
+    }
+  },
+  "scope": "native Rust/PJRT KV placement microbenchmark; no model checkpoint or QSA indexer",
+  "protocol": "128 tokens/page, 512 columns, 64 RAM pages, 4 HBM pages; one observation per case; verification byte readbacks excluded from resolve timing; cold shapes include compilation",
+  "source_note": "A sixth CPU test for backend replacement was added after the hardware snapshot; production cache code is unchanged.",
+  "local_checks": {
+    "hisparse_tests": 6,
+    "workspace_tests": "passed",
+    "workspace_clippy": "passed",
+    "bf16_f32_mosaic_verifier": "passed"
+  },
+  "runs": {
+    "bf16": {
+      "cases": [
+        {
+          "case": "cold",
+          "evictions": 0,
+          "hits": 0,
+          "kv_upload_bytes": 524288,
+          "misses": 2,
+          "resolve_ms": 213.931742
+        },
+        {
+          "case": "warm",
+          "evictions": 0,
+          "hits": 2,
+          "kv_upload_bytes": 0,
+          "misses": 0,
+          "resolve_ms": 0.00214
+        },
+        {
+          "case": "mixed",
+          "evictions": 0,
+          "hits": 1,
+          "kv_upload_bytes": 524288,
+          "misses": 2,
+          "resolve_ms": 1.12527
+        },
+        {
+          "case": "evict",
+          "evictions": 2,
+          "hits": 1,
+          "kv_upload_bytes": 524288,
+          "misses": 2,
+          "resolve_ms": 1.1071600000000001
+        },
+        {
+          "case": "refetch",
+          "evictions": 2,
+          "hits": 1,
+          "kv_upload_bytes": 524288,
+          "misses": 2,
+          "resolve_ms": 1.10559
+        },
+        {
+          "case": "repeat",
+          "evictions": 0,
+          "hits": 3,
+          "kv_upload_bytes": 0,
+          "misses": 0,
+          "resolve_ms": 0.00153
+        },
+        {
+          "case": "full-cold",
+          "evictions": 4,
+          "hits": 0,
+          "kv_upload_bytes": 1048576,
+          "misses": 4,
+          "resolve_ms": 33.063407000000005
+        },
+        {
+          "case": "warm-full",
+          "evictions": 0,
+          "hits": 4,
+          "kv_upload_bytes": 0,
+          "misses": 0,
+          "resolve_ms": 0.00315
+        }
+      ],
+      "correct": true,
+      "dtype": "bf16",
+      "host_kv_bytes_before_release": 16777216,
+      "host_pages": 64,
+      "hot_kv_bytes": 1048576,
+      "hot_pages": 4,
+      "notes": "synthetic KV placement; resolve_ms includes first-use scatter compilation, upload and execution; verification readback excluded; not model decode throughput",
+      "page_rows": 128,
+      "setup_ms": 0.56982,
+      "width": 512
+    },
+    "f32": {
+      "cases": [
+        {
+          "case": "cold",
+          "evictions": 0,
+          "hits": 0,
+          "kv_upload_bytes": 1048576,
+          "misses": 2,
+          "resolve_ms": 210.985802
+        },
+        {
+          "case": "warm",
+          "evictions": 0,
+          "hits": 2,
+          "kv_upload_bytes": 0,
+          "misses": 0,
+          "resolve_ms": 0.00218
+        },
+        {
+          "case": "mixed",
+          "evictions": 0,
+          "hits": 1,
+          "kv_upload_bytes": 1048576,
+          "misses": 2,
+          "resolve_ms": 1.89011
+        },
+        {
+          "case": "evict",
+          "evictions": 2,
+          "hits": 1,
+          "kv_upload_bytes": 1048576,
+          "misses": 2,
+          "resolve_ms": 1.85073
+        },
+        {
+          "case": "refetch",
+          "evictions": 2,
+          "hits": 1,
+          "kv_upload_bytes": 1048576,
+          "misses": 2,
+          "resolve_ms": 1.884679
+        },
+        {
+          "case": "repeat",
+          "evictions": 0,
+          "hits": 3,
+          "kv_upload_bytes": 0,
+          "misses": 0,
+          "resolve_ms": 0.00181
+        },
+        {
+          "case": "full-cold",
+          "evictions": 4,
+          "hits": 0,
+          "kv_upload_bytes": 2097152,
+          "misses": 4,
+          "resolve_ms": 33.441968
+        },
+        {
+          "case": "warm-full",
+          "evictions": 0,
+          "hits": 4,
+          "kv_upload_bytes": 0,
+          "misses": 0,
+          "resolve_ms": 0.002571
+        }
+      ],
+      "correct": true,
+      "dtype": "f32",
+      "host_kv_bytes_before_release": 33554432,
+      "host_pages": 64,
+      "hot_kv_bytes": 2097152,
+      "hot_pages": 4,
+      "notes": "synthetic KV placement; resolve_ms includes first-use scatter compilation, upload and execution; verification readback excluded; not model decode throughput",
+      "page_rows": 128,
+      "setup_ms": 0.4935,
+      "width": 512
+    }
+  }
+}

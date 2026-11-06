@@ -383,6 +383,17 @@ fn project_int4(
     scales: &tpu_kernel::Ref,
     group: i64,
 ) -> Result<Tile, KernelError> {
+    project_int4_with(b, x, packed, scales, group, false)
+}
+
+fn project_int4_with(
+    b: &mut KernelBuilder<'_>,
+    x: Tile,
+    packed: &tpu_kernel::Ref,
+    scales: &tpu_kernel::Ref,
+    group: i64,
+    reconstruct: bool,
+) -> Result<Tile, KernelError> {
     let x = b.cast(x, DType::BF16)?;
     let (rows, k) = (b.dims(x)[0], b.dims(x)[1]);
     let slice = k / INT4_PER_WORD;
@@ -402,7 +413,19 @@ fn project_int4(
             let window_scales = b.load(&scales.at(rows_of_scales))?;
             let window_scales = b.cast(window_scales, DType::F32)?;
             let part = b.slice(x, &[0, first], &[rows, window])?;
-            let product = scaled_product(b, part, weights, window_scales, group)?;
+            let product = if reconstruct {
+                let mut rows_of_scales = Vec::new();
+                for g in 0..groups {
+                    let row = b.slice(window_scales, &[g, 0], &[1, b.dims(window_scales)[1]])?;
+                    rows_of_scales.push(b.broadcast_to(row, &[group, b.dims(window_scales)[1]])?);
+                }
+                let scales = b.concatenate(&rows_of_scales, 0)?;
+                let weights = b.mul(weights, scales)?;
+                let weights = b.cast(weights, DType::BF16)?;
+                b.dot(part, weights)?
+            } else {
+                scaled_product(b, part, weights, window_scales, group)?
+            };
             acc = Some(match acc {
                 Some(acc) => b.add(acc, product)?,
                 None => product,
@@ -476,6 +499,22 @@ pub fn linear_int4(
     residual: bool,
     numerics: Numerics,
 ) -> Result<Kernel, KernelError> {
+    linear_int4_with(rows, k, n, (group, scales), residual, numerics, false)
+}
+
+/// W4A16 with an explicit dequantized-weight boundary. When `reconstruct`
+/// is true each saved int4 integer is multiplied by its saved scale and
+/// rounded to bf16 BEFORE the MXU product; no scale is factored out of a dot.
+/// This changes no packed integers or scale values and performs no requantization.
+pub fn linear_int4_with(
+    rows: i64,
+    k: i64,
+    n: i64,
+    (group, scales): (i64, DType),
+    residual: bool,
+    numerics: Numerics,
+    reconstruct: bool,
+) -> Result<Kernel, KernelError> {
     check_int4(k, group)?;
     let bn = int4_block_width(n, k)?;
     let [packed, scales] = int4_operands(k, n, bn, group, scales);
@@ -497,7 +536,7 @@ pub fn linear_int4(
         .build(move |b, args| {
             let x = b.load(&args.input(0)?)?;
             let (packed, scales) = (args.input(1)?, args.input(2)?);
-            let mut y = project_int4(b, x, &packed, &scales, group)?;
+            let mut y = project_int4_with(b, x, &packed, &scales, group, reconstruct)?;
             if residual {
                 let r = b.load(&args.input(3)?)?;
                 let r = b.cast(r, DType::F32)?;
