@@ -39,39 +39,52 @@ lowered and inspected without a TPU or an installed `libtpu.so`.
 
 ## Rust kernel DSL
 
-The initial DSL describes whole static f32 VMEM tiles and produces a `Kernel`
-that the runtime can lower or execute:
+The Kiln-style builder uses ordinary Rust functions and real typed IR handles.
+No procedural attribute or source rewriting is required:
 
 ```rust
-use tpu_dsl::kernel;
-#[kernel]
-fn square(x: Input<16, 128>, out: Output<16, 128>) {
-    let value = load(x);
-    store(out, value * value);
+use tpu_dsl::kiln::{self, Tile};
+
+fn affine<'k>(x: Tile<'k,f32,16,128>) -> Tile<'k,f32,16,128> {
+    let mut y = x;
+    y *= 2.0;
+    y += 1.0;
+    y
 }
-let kernel = square()?;
+let kernel = kiln::build("affine", |s| {
+    let input = s.input::<f32,16,128>()?;
+    let mut output = s.output()?;
+    output.store(affine(input.load()))?;
+    Ok(())
+})?;
 # Ok::<(), tpu_dsl::KernelError>(())
 ```
 
-Run `cargo run -p tpu-dsl --example kernels -- --emit-mosaic` to emit its
+Run `cargo run -p tpu-dsl --example kiln` to emit an example's
 Mosaic without a TPU. See [the DSL guide](crates/tpu-dsl/README.md) for the
 supported syntax and execution example. The experimental
 [compiler translation validator](formal/compiler-validation.md) checks a
 narrow binary-arithmetic subset against actual emitted Mosaic using Lean.
 
-Reusable device functions can be grouped in `#[tpu_dsl::module]`, with
+Ordinary assignments, destructuring and compound arithmetic/bitwise assignments
+use Rust directly. `.cast::<T>()` converts device elements; `.into()` supports
+the exact widening pairs. `as` is not overloadable for tile objects. Scopes
+brand handles, buffers/semaphores move into DMAs, and missing waits or
+uninitialized memory are rejected before compilation. See
+[the macro-free app](crates/tpu-dsl/examples/kiln.rs).
+
+The optional macro frontends remain supported. The older whole-array form uses
 `Tile<ROWS, COLS>` parameters/returns and `#[entry]` launchable constructors.
 Rust checks a private typed witness of their bodies; the backend statically
 inlines the helpers. See [the device example](crates/tpu-dsl/examples/device.rs).
 The Lean certificate runner also checks nested helper calls and returned values.
 
-An opt-in execution path prepares the kernel once, checks its actual Mosaic
-with Lean, then compiles the same immutable artifact through PJRT. Run
-`cargo run -p tpu-dsl --example validated -- --check-only` to exercise the
-check without a TPU; omit `--check-only` to execute with `TPU_LIBRARY_PATH`.
-Lean 4.35.0 must be installed (`LEAN_BIN` can select its executable).
-This validates the restricted source/target model; source extraction,
-StableHLO wrapping and libtpu remain trusted.
+The newer macro form supports `Tile<T, R, C>`, const-generic functions, borrowed
+`Vmem`/`Hbm` operands, explicit owned DMA transfers and literal-bounded Rust
+`for` loops with tile carries. See [the TPU DSL example](crates/tpu-dsl/examples/tpu_dsl.rs)
+and [the design notes](docs/tpu-dsl-design.md). It emits real Mosaic with no
+Python. The ordinary compiler/runtime does not launch Lean; proof checking
+is a separate workflow under `formal/`.
 
 ## Start without a TPU
 

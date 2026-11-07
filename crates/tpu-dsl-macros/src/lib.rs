@@ -2,6 +2,8 @@
 use std::collections::{HashMap, HashSet};
 use syn::visit::Visit;
 
+mod typed;
+
 use proc_macro::TokenStream;
 use proc_macro2::{Ident, Span, TokenStream as Tokens};
 use quote::{format_ident, quote};
@@ -452,7 +454,9 @@ pub fn module(attr: TokenStream, item: TokenStream) -> TokenStream {
             .into();
     }
     let module = parse_macro_input!(item as ItemMod);
-    match lower_module(module) {
+    let result =
+        if typed::recognizes(&module) { typed::lower_module(module) } else { lower_module(module) };
+    match result {
         Ok(tokens) => tokens.into(),
         Err(error) => error.to_compile_error().into(),
     }

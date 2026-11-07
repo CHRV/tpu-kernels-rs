@@ -411,7 +411,7 @@ fn execute(
                 let register_op = name.starts_with("arith.")
                     || name.starts_with("math.")
                     || name.starts_with("vector.")
-                    || matches!(name.as_str(), "tpu.matmul" | "tpu.iota");
+                    || matches!(name.as_str(), "tpu.matmul" | "tpu.iota" | "tpu.transpose");
                 if !register_op
                     || args.iter().chain(&results).any(|v| {
                         let ty = v.get_type(ctx).deref(ctx);

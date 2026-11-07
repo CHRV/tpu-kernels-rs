@@ -17,7 +17,7 @@ with no `sorry` or custom axioms. Run `bash formal/check.sh` to check them.
 
 | Operation/property | Can have a safe interface when… | Current repository status |
 |---|---|---|
-| Pure tile arithmetic, helpers and returned tile values | Real element/shape types match and the lowering preserves their meaning | Builder checks operations; module helpers now have private Rust-typed witnesses for arguments/returns, plus a Lean call model. A general public typed frontend and refinement proof are still needed |
+| Pure tile arithmetic, helpers and returned tile values | Real element/shape types match and the lowering preserves their meaning | The no-macro `kiln` frontend now has real scoped typed handles and ordinary Rust functions/assignments; the macro frontend has typed witnesses. The Lean call model covers the older subset; refinement of either newer frontend is still needed |
 | HBM/VMEM/SMEM slicing and loads/stores | Bounds, layout, alignment, allocation identity and initialization are established | `checked_memory` handles supported static shapes and bounded index computations; general low-level API is less restrictive |
 | Shared read access | No active overlapping writer exists | Shared leases are modeled; the checked IR interpreter tracks outstanding local DMA leases |
 | Writing or passing a mutable view | Every overlapping reader/writer is excluded until completion | Checked local subset enforces this; copied raw handles alone do not establish exclusivity |
@@ -26,7 +26,7 @@ with no `sorry` or custom axioms. Run `bash formal/check.sh` to check them.
 | DMA and double buffering | Source/read and destination/write leases persist, counts and semaphore use agree, and reuse follows completion | Checked local streaming is supported. The formal model does not describe the physical DMA engine or semaphore counters |
 | Remote DMA over ICI | Sender/receiver allocations, authorized peer, transfer sizes, protocol and both completion conditions are validated | Raw remote API exists, but checked mode rejects it. Shape checks and a peer ID alone are insufficient |
 | Host launch and donation | Allocations remain owned/alive and donation consumes ownership or prevents subsequent use | Runtime `Arg::Donate` consumes `DeviceArray`; PJRT wrapper waits for all completion events. This is inspected implementation, not a Lean refinement proof |
-| Execute the artifact that was checked | Validation and compilation share the same immutable owned artifact | Opt-in `PreparedKernel`/`compile_validated` path prevents a second lowering; Lean checker is available for the arithmetic/helper subset. Caller callback, wrapper, cache and libtpu remain trusted; aliases are rejected by this path |
+| Execute the artifact that was checked | Validation and compilation share the same immutable owned artifact | Generic opt-in `PreparedKernel`/`compile_validated` path prevents a second lowering. Caller callback, wrapper, cache and libtpu remain trusted; aliases are rejected by this path. Lean checking runs separately under `formal/`, not in the Rust runtime |
 | Async cancellation/forgotten launch | A runtime/owned allocation retains protection independently of user guard destruction, or the API provides a genuinely scoped execution mechanism | Future API obligation: the current execution path waits synchronously. A `Drop`-only guard would not suffice |
 | Reading fresh scratch or partially written output | The entire read interval has been initialized | General checker does not track initialization. DSL requires each whole output to be stored and forbids reading outputs, but does not prove arbitrary scratch initialization |
 | Unchecked pointers, offsets, layout reinterpretation, alignment promises, raw device programs | The caller supplies every omitted invariant | These belong behind explicit unsafe escape hatches if not otherwise validated. No blanket safe execution guarantee for arbitrary precompiled binaries |
@@ -97,9 +97,12 @@ Other inspected boundaries:
   appropriate place to enforce that obligation by construction.
 - The DSL's `Input`/`Output` remain syntax markers. The module frontend now
   emits private typed Rust witnesses for helper arguments and tile returns;
-  rustc checks those bodies/signatures. Generic element types, public memory
-  view types, ownership-preserving returned views and formal correspondence
-  of typed witnesses to lowered code remain future work.
+  rustc checks those bodies/signatures. The newer no-macro `kiln` frontend
+  records through real context-branded handles and owning memory capabilities.
+  Compile-fail checks cover scope escape, nested-context mixing, moved DMA
+  buffers and exclusive HBM borrows. Dropped/forgotten DMA descriptors leave
+  independent pending records and reject the build. General sliced views,
+  backend refinement and physical-allocation guarantees remain future work.
 
 These are boundary findings, not claims that each will lead to host UB or that
 libtpu fails to reject the submitted program. This audit does not change the

@@ -1,0 +1,158 @@
+# A Rust DSL for the TPU memory model
+
+This implementation studies cuTile-rs at NVIDIA/cuda-rust revision
+[`367bc0f8e671070e00eebc7e5498f3e8eebefc72`](https://github.com/NVIDIA/cuda-rust/commit/367bc0f8e671070e00eebc7e5498f3e8eebefc72),
+then implements the language mechanisms against this repository's existing
+Mosaic builder. No CUDA compiler or CUDA runtime is used.
+
+## Ordinary Rust core without a procedural macro
+
+`tpu_dsl::kiln` now provides a separate ordinary-Rust frontend: real
+`Tile<'k,T,R,C>` handles refer to private, scoped graph nodes. Overloaded Rust
+operators append nodes directly. Functions, generics, scalar configuration
+parameters, local structs, assignments and destructuring run as normal Rust;
+there is no parsing of source or a second witness function on this path.
+
+`build` invokes a higher-ranked callback with an invariant context brand.
+Handles borrow that context and cannot escape or mix with a nested build's
+handles. The context owns a private `RefCell` graph, with no raw ambient
+thread-local builder. Constructors and graph IDs are private, and operations
+also check context identity. The recording graph is lowered once using the
+existing `tpu-kernel` API and its conservative final memory check.
+
+Input capabilities grant immutable loads. Output capabilities grant exclusive
+whole writes; every output must be initialized. Owned scratch checks
+initialization before reading or copying out. Buffers and semaphores move into
+DMA descriptors; an actual shared/exclusive HBM reference keeps the source or
+destination borrowed until wait. A separate graph pending set survives
+descriptor drop/forget, so losing a DMA cannot manufacture completion. No
+physical transfer starts until the resulting program is compiled and launched.
+
+Assignments rebind immutable value descriptors; memory writes use `store`.
+Arithmetic and i32 bitwise/remainder/shift compound assignments are standard
+Rust traits. `.cast::<U>()` emits an explicit numerical conversion. Exact
+bf16→f32 and i8/u8→i32/f32 conversions implement `From`/`Into`; ordinary Rust
+`as` cannot be overloaded for custom vector objects. Scalar `full` constructors
+require matching element-family literals. Device arithmetic follows the
+backend's overflow, division, shift and rounding contracts, not CPU Rust panic
+or saturation behavior.
+
+This first direct frontend is straight-line on the device: ordinary host
+loops unroll/specialize the graph. Device-side regions, dynamic shapes, slices
+and remote ICI operations are not exposed by it yet. The existing macro
+frontend remains available and can emit its restricted device-side `for`.
+Neither frontend is an untrusted-code sandbox. The returned backend `Kernel`,
+raw IR manipulation, runtime buffer mapping and libtpu remain outside the
+typed recording contract. These implementation checks are not an end-to-end
+proof of the compiler or physical memory isolation.
+
+## What comes from the cuTile-rs design
+
+The upstream [module macro](https://github.com/NVIDIA/cuda-rust/blob/367bc0f8e671070e00eebc7e5498f3e8eebefc72/cutile-rs/cutile-macro/src/_module.rs)
+has two consumers of device source: Rust checks emitted types and functions,
+while the JIT compiler works from the captured original source AST. Its
+[shadow dispatch](https://github.com/NVIDIA/cuda-rust/blob/367bc0f8e671070e00eebc7e5498f3e8eebefc72/cutile-rs/cutile-macro/src/shadow_dispatch.rs)
+bridges rank-polymorphic operations to Rust trait resolution. Its
+[device core](https://github.com/NVIDIA/cuda-rust/blob/367bc0f8e671070e00eebc7e5498f3e8eebefc72/cutile-rs/cutile/src/_core.rs)
+distinguishes values, borrowed tensor/partition access, ownership and ordered
+memory operations. Module discovery and specialization are separate compiler
+concerns, described by the upstream registry and specialization modules.
+
+The local DSL preserves private Rust device functions using real public
+`Tile<T,R,C>`, `Vmem<T,R,C>` and `Hbm<T,R,C>` witness types. It separately
+translates their parsed syntax into builder operations. Both consumers see the
+same pre-expansion module; the captured token source is available for inspection.
+Unlike cuTile's runtime AST compiler, this first TPU implementation generates
+the builder at macro expansion and uses ordinary Rust monomorphization for
+element/shape generics. It does not claim a new cross-crate JIT or arbitrary
+Rust compilation.
+
+## Adaptation decisions
+
+| Language concept | TPU representation and implementation |
+|---|---|
+| A tile value | Rank-two `Tile<T,R,C>`; shape/element mismatches are Rust type errors |
+| Type/shape specialization | `T: Element` / `Arithmetic` / `Float`, `const R: usize`, `const C: usize`; no unstable array const generics |
+| Whole vector operands | `&Vmem` input and `&mut Vmem` output; ordinary Mosaic whole-array operands |
+| External tensor memory | `&Hbm` input and `&mut Hbm` output; explicit copies to/from VMEM |
+| Local storage | Owned `vmem::<T,R,C>()`, lowered to a VMEM scratch operand |
+| Transfer ordering | `copy_in`/`copy_out` consume scratch and semaphore; `wait` returns both and ends the HBM borrow |
+| Initialization | Whole store or completed incoming transfer; fresh scratch/output reads are rejected |
+| Matrix multiplication | `dot` to MXU; f32 result for bf16/f32 inputs and i32 result for int8 |
+| Pure helper calls and returns | Generic Rust signatures checked by rustc, calls statically inlined into the builder |
+| Numeric literals | f32 literals with floating tiles and i32 literals with i32 tiles; explicit tile splats, including literal-left operand order |
+| Mutable tile variables | SSA updates; tile type/shape remains checked by the preserved Rust function |
+| Literal-bounded `for` | `scf.for` with nested tuple carries, preserving assignment order; not host unrolling |
+| Backend | Existing Mosaic export → StableHLO custom call → PJRT/libtpu, with no Python |
+
+Whole VMEM operands still have normal host-facing input/output arrays. Naming
+the device view `Vmem` does not assert that a host `HostArray` physically resides
+in VMEM. Mosaic handles whole-array staging. Static HBM memrefs retain the
+existing `any` pre-layout memory attribute, as real Pallas references do;
+the declared operand placement and explicit DMA establish their use. The
+exporter's serialization has not been changed.
+
+## What Kiln adds to the language design
+
+The upstream [Kiln umbrella header](https://github.com/google-pytorch/torch_tpu/blob/e48c9b9e8216c2e5f58fa7496271d50179706489/csrc/internal/mosaic/kiln/kiln.h)
+describes an embedded C++ language modeled on Pallas. This review uses the
+upstream source; the earlier local copy was not found in the searched parent
+directories. Kiln provides typed memory references, value/scalar arithmetic,
+slicing, scoped allocation, control flow and explicit transfers.
+
+Our existing `tpu-kernel` builder already follows much of that API; see
+[`reference/kiln-tests.md`](../reference/kiln-tests.md). The new Rust syntax
+builds on it rather than adding another Mosaic backend. It adds Kiln-style
+literal arithmetic (`x * 2.0`, `10.0 - x`) and ordinary Rust compound assignments
+(`+=`, `-=`, `*=`, `/=`), including inside tile-carry loops. Float literals are
+f32 and integer literals are i32, following the Rust operator signatures;
+there is no implicit integer-to-float conversion as in Kiln's literal wrapper.
+
+Kiln's [control-flow API](https://github.com/google-pytorch/torch_tpu/blob/e48c9b9e8216c2e5f58fa7496271d50179706489/csrc/internal/mosaic/kiln/core/control_flow.h)
+explicitly declares the values a `For` transports. Here the syntax translator
+finds assigned outer mutable tiles and produces the corresponding SSA carries,
+while rustc checks the original assignments. Kiln's
+[reference API](https://github.com/google-pytorch/torch_tpu/blob/e48c9b9e8216c2e5f58fa7496271d50179706489/csrc/internal/mosaic/kiln/core/ref.h)
+and [pipeline API](https://github.com/google-pytorch/torch_tpu/blob/e48c9b9e8216c2e5f58fa7496271d50179706489/csrc/internal/mosaic/kiln/lib/pipeline.h)
+remain the guides for future DSL slices, scoped scratch and double buffering.
+Those features exist in the low-level builder; they are not silently claimed
+as supported by the new typed syntax. Its checked subset remains conservative.
+
+The checked memory interpreter already validates local DMA leases and bounded
+`scf.for` interpretation. This change additionally allows the existing
+register-only `tpu.transpose` op through its pure-operation allowlist, with the
+same exclusion of pointer/semaphore operands and results.
+
+## Checks and boundaries
+
+The macro rejects unknown syntax, arbitrary CPU calls, recursive helper
+expansion, missing output writes, fresh scratch reads, incomplete DMA waits and
+unsupported memory spaces. It retains the 10,000 expression-visit and 64 helper
+depth limits. The preserved Rust functions check argument/return shapes, element
+types, `&mut` access, moved VMEM buffers and DMA HBM borrow lifetimes. The backend
+checker provides a second, independent check of its supported memory subset.
+These are implementation checks, not a proof that Rust's borrow semantics
+refine the real TPU DMA engine.
+The preserved Rust code establishes typing/ownership constraints, not ordinary
+CPU Rust arithmetic execution: tile overflow, division and floating-point
+rounding follow the device operations, with no inserted CPU panic checks.
+
+The language currently excludes distributed/ICI operations, dynamic indexing,
+blocked/partitioned grids, arbitrary user structs/traits, cross-module helper
+resolution, generic helper elements inferred solely from a return type, and
+memory-operand helper functions. Literal-bounded loops have an unused index,
+outer mutable tile carries, and tile-only bodies; nested loops and branch
+control flow are future additions. Hardware layouts, VMEM capacity and numerical
+behavior still depend on the target generation and libtpu.
+
+All Lean proofs and their checking stay in `formal/`. Rust only emits candidate
+certificates in the existing offline workflow. The newer typed/generic/DMA and
+loop syntax has not been added to that Lean translation validator. Acceptance
+of legacy certificates is not a proof of these new lowering rules.
+
+Tests cover generic specializations, casts across helper generic scopes, bf16
+and int8 accumulator types, DMA/wait IR, and tile-carry loops. Compile-fail
+examples cover incompatible returned shapes, incorrect accumulation types,
+uninitialized scratch, missing waits, use of a moved buffer and overlapping
+exclusive HBM borrows. The emitted examples are also checked by the real local
+Mosaic dialect verifier. These new paths have not yet been run on a TPU.

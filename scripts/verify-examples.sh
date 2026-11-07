@@ -26,6 +26,8 @@ for path in crates/tpu-runtime/examples/*.rs; do
   fi
 done
 
+bash scripts/verify-dsl.sh || status=1
+
 cargo build -q -p qwen35 --examples
 # RAM-backed KV scatter has no model/checkpoint dependency.
 for precision in bf16 f32; do

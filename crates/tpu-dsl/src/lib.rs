@@ -25,7 +25,14 @@
 //! and in the body are rejected. No other Rust expressions or statements are executed or accepted.
 //! All backend errors are returned. The conservative memory checker runs by
 //! default; it does not prove hardware or compiler safety.
+//!
+//! For typed/generic `#[module]` functions, borrowed HBM/VMEM operands and
+//! explicit DMA, see [`device`] and `examples/tpu_dsl.rs`. This newer language
+//! is a Rust subset with separate type checking and Mosaic generation. Lean
+//! proofs run separately under `formal/`; the runtime does not invoke Lean.
 
+pub mod device;
+pub mod kiln;
 pub mod validation;
 
 pub use tpu_dsl_macros::{kernel, module};
@@ -34,8 +41,26 @@ pub use tpu_kernel::{Kernel, KernelError};
 /// Implementation details used by generated code; not a stable DSL API.
 #[doc(hidden)]
 pub mod __private {
+    pub use tpu_kernel::ScratchSpec;
     pub use tpu_kernel::{Kernel, KernelError, OperandSpec};
-    pub use tpu_types::spec;
+    pub use tpu_types::{TensorSpec, spec};
+
+    /// Validate a concrete Rust const-generic shape before building IR.
+    pub fn tensor_spec<T: crate::device::Element>(
+        rows: usize,
+        cols: usize,
+    ) -> Result<TensorSpec, KernelError> {
+        if rows == 0 || cols == 0 || rows > i32::MAX as usize || cols > i32::MAX as usize {
+            return Err(KernelError::Shape(
+                "DSL dimensions must be positive i32-sized values".into(),
+            ));
+        }
+        let spec = TensorSpec::new(T::DTYPE, vec![rows as i64, cols as i64]);
+        if spec.size_in_bytes().is_none() {
+            return Err(KernelError::Shape("DSL tensor size overflows usize".into()));
+        }
+        Ok(spec)
+    }
 }
 
 /// Invalid DSL programs fail at macro expansion.
