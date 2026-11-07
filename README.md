@@ -250,6 +250,17 @@ The GSM8K template **disables thinking** by closing an empty thinking block.
 It still asks for visible step-by-step reasoning. Thinking is controlled
 by the input template, not by batch size or the context limit.
 
+The `tpu-runtime` example `int8_bench` compares a synthetic 2048×2048
+projection with resident BF16 and symmetric INT8 weights, for 16 and 128
+activation rows. It reports synchronized host elapsed time, host-side
+activation quantization time, and projection error against BF16; a few INT8
+outputs are also checked against exact integer products. It is a kernel
+microbenchmark, not Qwen inference or a model-quality evaluation:
+
+```sh
+scripts/colab-run-example.sh tpu tpu-runtime int8_bench
+```
+
 ## RAM-backed KV cache and Flash-Next QSA
 
 `tpu-kv-cache` (also exported as `qwen35::hisparse`) provides a RAM history and a bounded TPU hot-page cache,
