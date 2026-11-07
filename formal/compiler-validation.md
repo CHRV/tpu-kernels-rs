@@ -6,15 +6,20 @@ It is separate from the memory-protocol proofs in `TPUMemory` and `TPUSafety`.
 
 ## Supported slice
 
-One top-level `#[kernel]` function, with positive literal dimensions and
+One top-level `#[kernel]` function, or an entry inside `#[tpu_dsl::module]`,
+with positive literal dimensions and
 same-shaped, whole f32 VMEM arrays. Its body may contain immutable tile
 bindings/copies, `load(input)`, parentheses, binary `+`, `-`, `*`, `/`, and
-`store(output, tile)`. Every output must be written. Multiple inputs/outputs
+`store(output, tile)`. Pure helpers can take and return `Tile<R,C>`, call other
+helpers, and use immutable bindings followed by a tail return expression.
+Select a module entry as `module_name::entry_name`. Certificate extraction
+currently requires every helper argument and return to have the entry's same
+shape, including unused helpers. Every output must be written. Multiple inputs/outputs
 and interleaved parameter declarations are supported. Outputs cannot alias
 inputs or be read back in this model. Inputs denote fixed immutable values.
 
-Unary negation, literals in arithmetic, matmul, conversions, loops, device
-functions, DMA, grids, blocked operands and dynamic shapes are outside this
+Unary negation, literals in arithmetic, matmul, conversions, loops, generics,
+recursive functions, tuples, DMA, grids, blocked operands and dynamic shapes are outside this
 certificate subset and are rejected. The ordinary DSL/backend may support
 more operations than the certificate generator. No unsupported operation is
 silently treated as an arithmetic primitive.
@@ -25,13 +30,16 @@ silently treated as an arithmetic primitive.
    original file is captured independently with `include_str!`.
 2. `tpu-runtime::lower` emits the actual serialized `Lowered.mosaic` body.
 3. `tpu_dsl::validation::generate_certificate` separately traverses the original
-   Rust syntax with syn to extract source expressions and ordered whole-output
+   Rust syntax with syn to extract helper declarations, source expressions and ordered whole-output
    writes. It does not use the macro's expression-lowering implementation.
 4. A restricted decoder reads SSA dependencies and operation names from the
    actual emitted text and produces a target instruction list.
 5. The generated Lean file contains source expressions, target instructions,
    and **every line of the actual Mosaic text, including newline bytes**.
-6. Lean symbolically executes the target instructions and compares the
+6. Lean evaluates helper calls in the source model with explicit parameter
+   environments, arity checks and a depth/fuel bound of 128. The Rust extractor
+   keeps a table of functions and call nodes rather than inlining helpers first.
+   Lean then symbolically executes the target instructions and compares the
    reconstructed output expressions with the source expressions. It also
    compares all artifact lines with its own canonical version-17 renderer.
 7. Only a successful Lean check establishes an accepted certificate. Merely
@@ -56,6 +64,9 @@ kernel reduction tractable, then reconstructed with `String.join`.
   register references return `none`;
 - `symbolic`: the same machine instantiated with expression trees;
 - `validate`: equality of reconstructed and declared output-write traces;
+- `SourceExpr`, `Function`, `evalCalls`: source calls, arguments and tail returns;
+- `expandSource`: symbolic interpretation of calls with 128 fuel in certificates;
+- `validateFunctions`: source-call evaluation followed by artifact validation;
 - `renderLines`: the supported generic-Mosaic grammar;
 - `validateArtifact`: trace validation **and** exact artifact-line equality.
 
@@ -83,7 +94,14 @@ appropriate primitive functions. Establishing that those functions correctly
 model the real Mosaic floating-point instructions is still an external
 obligation. Nondeterministic rounding/traps require richer semantics.
 
-All three general theorems and the accepted certificates check with Lean
+`calls_map` and `source_map` establish preservation of helper evaluation under
+interpretation of values and operators. `function_artifact_sound` composes
+these results with `artifact_validation_sound`: target execution equals the
+source execution **with calls**, including parameter substitution and returned
+values. Fuel exhaustion rejects a certificate, rather than assuming success.
+It is a bound on proof computation, not a promise of general recursive Rust.
+
+All six general theorems and the accepted certificates check with Lean
 4.35.0 using `propext` and `Quot.sound`, without `sorry`, custom axioms,
 `native_decide`, or `Lean.ofReduceBool`. No theorem about a second handwritten
 Rust implementation is substituted for a theorem about this Lean checker.
@@ -98,8 +116,13 @@ Rust implementation is substituted for a theorem about this Lean checker.
   text's extracted model, not evidence of the application's source provenance.
 - The source model is an untyped expression calculus; homogeneous f32 tile
   shapes and legal input/output indices are checked by the Rust boundary.
-  General Rust type preservation, borrow checking, lifetimes and function
-  returns are not proved here.
+  The frontend now emits a private, typed Rust witness module containing the
+  helper bodies/signatures. Rust checks argument shapes and return shapes in
+  that module, while a separate lowering statically inlines the helpers into
+  the TPU builder. These witness types are uninhabited and cannot be used to
+  run the helper on the CPU. Correspondence of that witness to the lowered IR
+  remains a compiler obligation; it is not a Lean proof of Rust type
+  preservation, borrow checking or lifetimes.
 - The canonical renderer specifies a restricted MLIR grammar. We have not
   formally proved a correspondence to the actual jaxlib/libtpu MLIR parser or
   the semantics of its primitive operations. Actual dialect verification is
@@ -121,8 +144,8 @@ end-to-end verified Rust compiler.
 
 Next reductions of this trusted boundary are a verified source parser/typed
 elaboration, a validated MLIR decoder/primitive specification, and a runtime
-path that executes only the exact validated artifact. Extensions to function
-calls and DMA should carry their own preservation/safety theorems.
+path that executes only the exact validated artifact. Loops and DMA still
+need their own preservation/safety theorems.
 
 ## Reproduce and mutation tests
 
@@ -143,12 +166,15 @@ Checked locally on 2026-11-07:
 |---|---|
 | `certified_square` | Accepted Lean certificate for the actual emitted body |
 | `certified_arithmetic` | Accepted, including interleaved parameters and all four binary operators |
+| `certified_helpers` | Accepted: helper calling another helper, arguments and return value preserved |
 | `wrong_operator` | Rejected: emitted multiply changed to add, source unchanged |
 | `wrong_attributes` | Rejected: fast-math changed from `none` to `fast`, dataflow unchanged |
+| `wrong_helper_return` | Rejected: the inlined helper's multiplication changed to addition |
+| `wrong_helper_arguments` | Rejected: valid SSA operands swapped in the helper's subtraction |
 
 The negative tests must fail specifically because Lean proves the validation
 proposition false. Syntax failures, recursion limits and resource failures
-are not counted as successful mutation detection. Both positive artifacts
+are not counted as successful mutation detection. All three positive artifacts
 also pass `tools/mosaic/check.py` with local jaxlib.
 
 Rust tests in `crates/tpu-dsl/tests/certificates.rs` exercise extraction,

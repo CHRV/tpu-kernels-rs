@@ -37,3 +37,41 @@ can generate candidate Lean certificates for the narrower whole-tile binary
 arithmetic subset. `RUSTC_WRAPPER= bash formal/check-compiler.sh` checks real
 emitted artifacts and two deliberately corrupted compilations. Candidate
 creation alone is not validation; Lean must accept the generated proof.
+
+## Device helper functions
+
+`#[tpu_dsl::module]` groups private device helpers and one or more `#[entry]`
+functions. Each entry becomes a zero-argument kernel constructor. Helpers take
+and return `Tile<ROWS, COLS>`; dimensions are positive integer literals.
+Helper bodies contain immutable tile bindings and a final expression made of
+helper calls, tiles, arithmetic and parentheses. Entry bodies retain the
+`#[kernel]` subset and may also call helpers. Calls are statically inlined,
+arguments are evaluated once, and helpers cannot recurse. Names cannot be
+shadowed within a function. Attributes inside functions, unknown functions,
+qualified calls, generics, control flow, tuples, grids and DMA are unsupported.
+
+```rust
+#[tpu_dsl::module]
+mod ops {
+    fn twice(x: Tile<16, 128>) -> Tile<16, 128> { x + x }
+    fn square_twice(x: Tile<16, 128>) -> Tile<16, 128> {
+        let y = twice(x);
+        y * y
+    }
+    #[entry]
+    pub fn apply(x: Input<16, 128>, out: Output<16, 128>) {
+        store(out, square_twice(load(x)));
+    }
+}
+let kernel = ops::apply()?;
+# Ok::<(), tpu_dsl::KernelError>(())
+```
+
+The expansion also creates a private module containing typed Rust versions of
+these functions, so rustc checks argument, operation and return tile shapes.
+Its tile and operand types are uninhabited, and its functions are inaccessible
+to host callers: this is a compile-time witness, not a CPU implementation or a
+proof of TPU execution. The kernel construction path emits builder operations
+and propagates their errors. As with `#[kernel]`, the conservative memory
+checker runs by default. Run `cargo run -p tpu-dsl --example device` to emit
+the resulting Mosaic.

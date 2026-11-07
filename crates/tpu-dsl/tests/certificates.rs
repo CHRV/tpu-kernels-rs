@@ -29,7 +29,7 @@ fn certificate_contains_source_target_and_actual_bytes() {
     for line in ir.split_inclusive('\n') {
         assert!(certificate.contains(&serde_json::to_string(line).unwrap()));
     }
-    assert!(certificate.contains("artifact_validation_sound"));
+    assert!(certificate.contains("function_artifact_sound"));
 }
 
 #[test]
@@ -59,4 +59,57 @@ fn unsupported_operations_and_invalid_registers_fail_closed() {
     assert!(generate_certificate(&cpu, "square", &emitted()).is_err());
     let dot = SOURCE.replace("value * value", "dot(value, value)");
     assert!(generate_certificate(&dot, "square", &emitted()).is_err());
+}
+
+#[tpu_dsl::module]
+mod helpers {
+    fn twice(x: Tile<16, 128>) -> Tile<16, 128> {
+        x + x
+    }
+    fn square_twice(x: Tile<16, 128>) -> Tile<16, 128> {
+        let y = twice(x);
+        y * y
+    }
+    #[entry]
+    pub fn apply(x: Input<16, 128>, out: Output<16, 128>) {
+        store(out, square_twice(load(x)));
+    }
+}
+const HELPERS: &str = r#"
+#[tpu_dsl::module]
+mod helpers {
+    fn twice(x: Tile<16,128>) -> Tile<16,128> { x + x }
+    fn square_twice(x: Tile<16,128>) -> Tile<16,128> {
+        let y = twice(x);
+        y * y
+    }
+    #[entry]
+    pub fn apply(x: Input<16,128>, out: Output<16,128>) {
+        store(out, square_twice(load(x)));
+    }
+}
+"#;
+
+#[test]
+fn function_calls_remain_explicit_in_the_lean_source_model()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ir = tpu_runtime::lower(&helpers::apply()?, Default::default())?.mosaic;
+    let certificate = generate_certificate(HELPERS, "helpers::apply", &ir)?;
+    assert!(certificate.contains("def functions : List Function := [⟨1,"));
+    assert!(certificate.contains("(.call 0 [("));
+    assert!(certificate.contains("def source : Trace SourceExpr := [(0, (.call 1"));
+    assert!(certificate.contains("validateFunctions signature 128"));
+    assert!(certificate.contains("function_artifact_sound"));
+    Ok(())
+}
+
+#[test]
+fn helper_source_signature_errors_are_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = tpu_runtime::lower(&helpers::apply()?, Default::default())?.mosaic;
+    let wrong = HELPERS.replace("square_twice(load(x))", "square_twice(load(x), load(x))");
+    assert!(generate_certificate(&wrong, "helpers::apply", &ir).is_err());
+    let wrong = HELPERS.replace("-> Tile<16,128>", "-> Tile<32,128>");
+    assert!(generate_certificate(&wrong, "helpers::apply", &ir).is_err());
+    assert!(generate_certificate(HELPERS, "helpers::missing", &ir).is_err());
+    Ok(())
 }

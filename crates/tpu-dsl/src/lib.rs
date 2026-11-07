@@ -28,7 +28,7 @@
 
 pub mod validation;
 
-pub use tpu_dsl_macros::kernel;
+pub use tpu_dsl_macros::{kernel, module};
 pub use tpu_kernel::{Kernel, KernelError};
 
 /// Implementation details used by generated code; not a stable DSL API.
@@ -65,3 +65,37 @@ pub mod __private {
 /// ```
 #[doc(hidden)]
 pub struct Diagnostics;
+
+/// Examples of device helper diagnostics.
+///
+/// A return shape is checked by rustc against the typed helper body:
+/// ```compile_fail
+/// #[tpu_dsl::module]
+/// mod wrong {
+///     fn bad(x: Tile<16, 128>) -> Tile<32, 128> { x }
+///     #[entry]
+///     pub fn run(x: Input<16, 128>, out: Output<16, 128>) { store(out, load(x)); }
+/// }
+/// ```
+///
+/// Recursive device calls are rejected even when unused:
+/// ```compile_fail
+/// #[tpu_dsl::module]
+/// mod wrong {
+///     fn bad(x: Tile<16, 128>) -> Tile<16, 128> { bad(x) }
+///     #[entry]
+///     pub fn run(x: Input<16, 128>, out: Output<16, 128>) { store(out, load(x)); }
+/// }
+/// ```
+///
+/// Helper argument shapes must agree:
+/// ```compile_fail
+/// #[tpu_dsl::module]
+/// mod wrong {
+///     fn helper(x: Tile<32, 128>) -> Tile<32, 128> { x + x }
+///     #[entry]
+///     pub fn run(x: Input<16, 128>, out: Output<16, 128>) { store(out, helper(load(x))); }
+/// }
+/// ```
+#[doc(hidden)]
+pub struct DeviceDiagnostics;

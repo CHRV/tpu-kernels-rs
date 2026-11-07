@@ -17,7 +17,7 @@ with no `sorry` or custom axioms. Run `bash formal/check.sh` to check them.
 
 | Operation/property | Can have a safe interface when… | Current repository status |
 |---|---|---|
-| Pure tile arithmetic, helpers and returned tile values | Real element/shape types match and the lowering preserves their meaning | Builder checks operations; DSL currently erases marker signatures and has no device helper returns. A typed frontend is still needed |
+| Pure tile arithmetic, helpers and returned tile values | Real element/shape types match and the lowering preserves their meaning | Builder checks operations; module helpers now have private Rust-typed witnesses for arguments/returns, plus a Lean call model. A general public typed frontend and refinement proof are still needed |
 | HBM/VMEM/SMEM slicing and loads/stores | Bounds, layout, alignment, allocation identity and initialization are established | `checked_memory` handles supported static shapes and bounded index computations; general low-level API is less restrictive |
 | Shared read access | No active overlapping writer exists | Shared leases are modeled; the checked IR interpreter tracks outstanding local DMA leases |
 | Writing or passing a mutable view | Every overlapping reader/writer is excluded until completion | Checked local subset enforces this; copied raw handles alone do not establish exclusivity |
@@ -94,9 +94,11 @@ Other inspected boundaries:
   buffers at the low-level PJRT interface; its contract prohibits subsequent
   use after donation. The higher-level runtime's owning `Arg::Donate` is the
   appropriate place to enforce that obligation by construction.
-- The DSL's `Input`/`Output` are currently syntax markers. Real shape/element
-  types, ownership-preserving returned views, and checked helper signatures
-  remain future typed-frontend work, not established compiler guarantees.
+- The DSL's `Input`/`Output` remain syntax markers. The module frontend now
+  emits private typed Rust witnesses for helper arguments and tile returns;
+  rustc checks those bodies/signatures. Generic element types, public memory
+  view types, ownership-preserving returned views and formal correspondence
+  of typed witnesses to lowered code remain future work.
 
 These are boundary findings, not claims that each will lead to host UB or that
 libtpu fails to reject the submitted program. This audit does not change the

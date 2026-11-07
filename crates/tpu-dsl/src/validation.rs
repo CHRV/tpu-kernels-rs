@@ -1,6 +1,7 @@
 //! Candidate Lean certificates for actual emitted Mosaic, not just builder IR.
 //!
-//! Restricted to one straight-line function over same-shaped f32 VMEM arrays,
+//! Restricted to one straight-line entry over same-shaped f32 VMEM arrays,
+//! with pure nonrecursive helpers selected through `module::entry`,
 //! whole loads/stores and binary + - * /. Source extraction uses a separate syn
 //! traversal, not the macro's lowering. This parser is still trusted. The Lean
 //! certificate must be checked before calling the artifact validated.
@@ -21,12 +22,17 @@ fn error(message: impl Into<String>) -> Error {
 enum Expression {
     Input(usize),
     Binary(&'static str, Box<Self>, Box<Self>),
+    Call(usize, Vec<Self>),
 }
 impl Expression {
     fn lean(&self) -> String {
         match self {
             Self::Input(i) => format!("(.input {i})"),
             Self::Binary(op, a, b) => format!("(.binary .{op} {} {})", a.lean(), b.lean()),
+            Self::Call(i, args) => format!(
+                "(.call {i} [{}])",
+                args.iter().map(Self::lean).collect::<Vec<_>>().join(", ")
+            ),
         }
     }
 }
@@ -40,6 +46,7 @@ struct Signature {
 struct Source {
     signature: Signature,
     trace: Vec<(usize, Expression)>,
+    functions: Vec<(usize, Expression)>,
 }
 
 fn ident(expr: &Expr) -> Result<String> {
@@ -55,9 +62,10 @@ fn expression(
     expr: &Expr,
     inputs: &HashMap<String, usize>,
     locals: &HashMap<String, Expression>,
+    helpers: &HashMap<String, (usize, usize)>,
 ) -> Result<Expression> {
     match expr {
-        Expr::Paren(p) if p.attrs.is_empty() => expression(&p.expr, inputs, locals),
+        Expr::Paren(p) if p.attrs.is_empty() => expression(&p.expr, inputs, locals, helpers),
         Expr::Path(p) if p.attrs.is_empty() => {
             locals.get(&ident(expr)?).cloned().ok_or_else(|| error("unknown tile"))
         }
@@ -79,8 +87,24 @@ fn expression(
             };
             Ok(Expression::Binary(
                 op,
-                Box::new(expression(&b.left, inputs, locals)?),
-                Box::new(expression(&b.right, inputs, locals)?),
+                Box::new(expression(&b.left, inputs, locals, helpers)?),
+                Box::new(expression(&b.right, inputs, locals, helpers)?),
+            ))
+        }
+        Expr::Call(call) if call.attrs.is_empty() => {
+            let name = ident(&call.func)?;
+            let &(index, arity) = helpers
+                .get(&name)
+                .ok_or_else(|| error("unknown helper or unsupported operation"))?;
+            if call.args.len() != arity {
+                return Err(error("helper arity mismatch"));
+            }
+            Ok(Expression::Call(
+                index,
+                call.args
+                    .iter()
+                    .map(|a| expression(a, inputs, locals, helpers))
+                    .collect::<Result<_>>()?,
             ))
         }
         _ => Err(error("source outside certificate subset (only load, + - * / and tile bindings)")),
@@ -88,8 +112,39 @@ fn expression(
 }
 fn source(text: &str, name: &str) -> Result<Source> {
     let file = syn::parse_file(text).map_err(|e| error(e.to_string()))?;
-    let mut matches = file.items.iter().filter_map(|i| match i {
-        Item::Fn(f) if f.sig.ident == name => Some(f),
+    let path: Vec<_> = name.split("::").collect();
+    let mut items = &file.items;
+    for module in &path[..path.len() - 1] {
+        let mut matching = items.iter().filter_map(|i| match i {
+            Item::Mod(m) if m.ident == module => Some(m),
+            _ => None,
+        });
+        let module = matching.next().ok_or_else(|| error("source module not found"))?;
+        if matching.next().is_some() {
+            return Err(error("ambiguous source module"));
+        }
+        items = &module.content.as_ref().ok_or_else(|| error("module must be inline"))?.1;
+    }
+    let entry_name = path[path.len() - 1];
+    let helper_functions: Vec<_> = if path.len() > 1 {
+        items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Fn(f) if f.attrs.is_empty() => Some(f),
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut helpers = HashMap::new();
+    for (index, f) in helper_functions.iter().enumerate() {
+        if helpers.insert(f.sig.ident.to_string(), (index, f.sig.inputs.len())).is_some() {
+            return Err(error("duplicate helper"));
+        }
+    }
+    let mut matches = items.iter().filter_map(|i| match i {
+        Item::Fn(f) if f.sig.ident == entry_name => Some(f),
         _ => None,
     });
     let function = matches.next().ok_or_else(|| error("source function not found"))?;
@@ -109,7 +164,10 @@ fn source(text: &str, name: &str) -> Result<Source> {
         return Err(error("unsupported function signature"));
     }
     for attr in &function.attrs {
-        if !attr.path().is_ident("kernel") && !attr.path().is_ident("doc") {
+        if !attr.path().is_ident("kernel")
+            && !attr.path().is_ident("doc")
+            && !attr.path().is_ident("entry")
+        {
             return Err(error("unsupported function attribute"));
         }
     }
@@ -190,7 +248,7 @@ fn source(text: &str, name: &str) -> Result<Source> {
                 if init.diverge.is_some() {
                     return Err(error("let else unsupported"));
                 }
-                let value = expression(&init.expr, &inputs, &locals)?;
+                let value = expression(&init.expr, &inputs, &locals, &helpers)?;
                 let name = pat.ident.to_string();
                 if inputs.contains_key(&name)
                     || outputs.contains_key(&name)
@@ -210,7 +268,7 @@ fn source(text: &str, name: &str) -> Result<Source> {
                     .get(&name)
                     .copied()
                     .ok_or_else(|| error("store must name an output"))?;
-                trace.push((out, expression(&call.args[1], &inputs, &locals)?));
+                trace.push((out, expression(&call.args[1], &inputs, &locals, &helpers)?));
             }
             _ => return Err(error("unsupported source statement")),
         }
@@ -221,16 +279,119 @@ fn source(text: &str, name: &str) -> Result<Source> {
     {
         return Err(error("inputs and initialized outputs required"));
     }
+    let functions = helper_functions
+        .iter()
+        .map(|f| helper(f, (rows, cols), &helpers))
+        .collect::<Result<Vec<_>>>()?;
     Ok(Source {
         signature: Signature {
-            name: name.into(),
+            name: entry_name.into(),
             rows,
             cols,
             inputs: inputs.len(),
             outputs: outputs.len(),
         },
         trace,
+        functions,
     })
+}
+
+fn helper(
+    f: &syn::ItemFn,
+    dims: (i64, i64),
+    helpers: &HashMap<String, (usize, usize)>,
+) -> Result<(usize, Expression)> {
+    let sig = &f.sig;
+    if !matches!(f.vis, syn::Visibility::Inherited)
+        || sig.asyncness.is_some()
+        || sig.constness.is_some()
+        || sig.unsafety.is_some()
+        || sig.abi.is_some()
+        || sig.variadic.is_some()
+        || !sig.generics.params.is_empty()
+        || sig.generics.where_clause.is_some()
+    {
+        return Err(error("unsupported helper signature"));
+    }
+    let check_type = |ty: &Type| -> Result<()> {
+        let Type::Path(path) = ty else {
+            return Err(error("helper requires Tile<R,C>"));
+        };
+        if path.qself.is_some()
+            || path.path.segments.len() != 1
+            || path.path.segments[0].ident != "Tile"
+        {
+            return Err(error("helper requires Tile<R,C>"));
+        }
+        let PathArguments::AngleBracketed(args) = &path.path.segments[0].arguments else {
+            return Err(error("helper requires dimensions"));
+        };
+        let mut values = Vec::new();
+        for arg in &args.args {
+            let GenericArgument::Const(Expr::Lit(lit)) = arg else {
+                return Err(error("helper dimensions must be literals"));
+            };
+            let syn::Lit::Int(value) = &lit.lit else {
+                return Err(error("helper dimensions must be integers"));
+            };
+            values.push(value.base10_parse::<i64>().map_err(|e| error(e.to_string()))?);
+        }
+        if values != [dims.0, dims.1] {
+            return Err(error("certificate requires homogeneous helper shapes"));
+        }
+        Ok(())
+    };
+    let syn::ReturnType::Type(_, ty) = &sig.output else {
+        return Err(error("helper requires a tile return"));
+    };
+    check_type(ty)?;
+    let mut locals = HashMap::new();
+    for (i, arg) in sig.inputs.iter().enumerate() {
+        let FnArg::Typed(arg) = arg else {
+            return Err(error("helper parameter unsupported"));
+        };
+        if !arg.attrs.is_empty() {
+            return Err(error("helper attributes unsupported"));
+        }
+        check_type(&arg.ty)?;
+        let Pat::Ident(pat) = &*arg.pat else {
+            return Err(error("helper parameter must be a name"));
+        };
+        if pat.mutability.is_some()
+            || pat.by_ref.is_some()
+            || pat.subpat.is_some()
+            || locals.insert(pat.ident.to_string(), Expression::Input(i)).is_some()
+        {
+            return Err(error("invalid helper binding"));
+        }
+    }
+    let inputs = HashMap::new();
+    for (i, statement) in f.block.stmts.iter().enumerate() {
+        match statement {
+            Stmt::Local(local) if local.attrs.is_empty() => {
+                let Pat::Ident(pat) = &local.pat else {
+                    return Err(error("unsupported helper binding"));
+                };
+                if pat.mutability.is_some() || pat.by_ref.is_some() || pat.subpat.is_some() {
+                    return Err(error("unsupported helper binding"));
+                }
+                let init =
+                    local.init.as_ref().ok_or_else(|| error("missing helper initializer"))?;
+                if init.diverge.is_some() {
+                    return Err(error("helper let else unsupported"));
+                }
+                let value = expression(&init.expr, &inputs, &locals, helpers)?;
+                if locals.insert(pat.ident.to_string(), value).is_some() {
+                    return Err(error("helper rebinding unsupported"));
+                }
+            }
+            Stmt::Expr(expr, None) if i + 1 == f.block.stmts.len() => {
+                return Ok((sig.inputs.len(), expression(expr, &inputs, &locals, helpers)?));
+            }
+            _ => return Err(error("helper requires immutable bindings and a tail return")),
+        }
+    }
+    Err(error("helper return missing"))
 }
 
 fn reg(name: &str, registers: &HashMap<String, usize>) -> Result<usize> {
@@ -318,7 +479,9 @@ fn target(text: &str, signature: &Signature) -> Result<Vec<String>> {
 /// and `formal/CompilerProof.lean` on LEAN_PATH. Success establishes the
 /// parametric trace theorem and exact canonical text correspondence. Original
 /// Rust extraction and the primitive MLIR semantics remain trusted boundaries.
-/// Unsupported operations fail closed; harmless formatting/SSA changes may
+/// Helpers are preserved as call nodes in the Lean source model; the extractor
+/// does not perform their inlining. Certificates use fuel 128. Unsupported
+/// operations fail closed; harmless formatting/SSA changes may
 /// also cause Lean to reject. No libtpu or hardware proof is implied.
 pub fn generate_certificate(rust_source: &str, function: &str, mosaic: &str) -> Result<String> {
     let source = source(rust_source, function)?;
@@ -326,15 +489,21 @@ pub fn generate_certificate(rust_source: &str, function: &str, mosaic: &str) -> 
     let s = source.signature;
     let quote = |s: &str| serde_json::to_string(s).map_err(|e| error(e.to_string()));
     let events: Vec<_> = source.trace.iter().map(|(i, e)| format!("({i}, {})", e.lean())).collect();
+    let functions: Vec<_> = source
+        .functions
+        .iter()
+        .map(|(arity, body)| format!("⟨{arity}, {}⟩", body.lean()))
+        .collect();
     let lines = mosaic.split_inclusive('\n').map(quote).collect::<Result<Vec<_>>>()?;
     Ok(format!(
-        "import CompilerProof\nopen CompilerProof\nset_option maxRecDepth 4096\nset_option maxHeartbeats 2000000\ndef originalRust : String := {}\ndef signature : Signature := ⟨{}, {}, {}, {}, {}⟩\ndef source : Trace Expr := [{}]\ndef code : List Instr := [{}]\ndef actualLines : List String := [{}]\ndef actualMosaic : String := String.join actualLines\ntheorem accepted : validateArtifact signature source code actualLines = true := by decide\ntheorem semantics (input : Nat → α) (op : Bin → α → α → α) :\n    actualMosaic = render signature code ∧ run input op code [] = some (mapTrace (eval input op) source) :=\nby\n  have h := artifact_validation_sound signature source code actualLines accepted input op\n  exact ⟨congrArg String.join h.1, h.2⟩\n#print axioms semantics\n",
+        "import CompilerProof\nopen CompilerProof\nset_option maxRecDepth 4096\nset_option maxHeartbeats 2000000\ndef originalRust : String := {}\ndef signature : Signature := ⟨{}, {}, {}, {}, {}⟩\ndef functions : List Function := [{}]\ndef source : Trace SourceExpr := [{}]\ndef code : List Instr := [{}]\ndef actualLines : List String := [{}]\ndef actualMosaic : String := String.join actualLines\ntheorem accepted : validateFunctions signature 128 functions source code actualLines = true := by decide\ntheorem semantics (input : Nat → α) (op : Bin → α → α → α) :\n    actualMosaic = render signature code ∧ run input op code [] = runSource 128 functions op ((List.range signature.inputs).map input) source :=\nby\n  have h := function_artifact_sound signature 128 functions source code actualLines accepted input op\n  exact ⟨congrArg String.join h.1, h.2⟩\n#print axioms semantics\n",
         quote(rust_source)?,
         quote(&s.name)?,
         s.rows,
         s.cols,
         s.inputs,
         s.outputs,
+        functions.join(", "),
         events.join(", "),
         code.join(", "),
         lines.join(", ")

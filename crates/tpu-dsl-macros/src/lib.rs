@@ -6,8 +6,8 @@ use proc_macro::TokenStream;
 use proc_macro2::{Ident, Span, TokenStream as Tokens};
 use quote::{format_ident, quote};
 use syn::{
-    BinOp, Expr, ExprCall, FnArg, GenericArgument, ItemFn, Pat, PathArguments, ReturnType, Stmt,
-    Type, parse_macro_input, spanned::Spanned,
+    BinOp, Expr, ExprCall, FnArg, GenericArgument, Item, ItemFn, ItemMod, Pat, PathArguments,
+    ReturnType, Stmt, Type, parse_macro_input, spanned::Spanned,
 };
 
 /// Lower the documented restricted DSL into a checked Mosaic kernel builder.
@@ -19,7 +19,8 @@ pub fn kernel(attr: TokenStream, item: TokenStream) -> TokenStream {
             .into();
     }
     let function = parse_macro_input!(item as ItemFn);
-    match lower(function) {
+    let mut budget = usize::MAX;
+    match lower(function, &HashMap::new(), &mut budget) {
         Ok(tokens) => tokens.into(),
         Err(error) => error.to_compile_error().into(),
     }
@@ -31,16 +32,24 @@ enum Role {
     Output,
     Tile,
 }
+#[derive(Clone)]
 struct Binding {
     role: Role,
     ident: Ident,
 }
-struct Lower {
+const MODULE_EXPANSION_BUDGET: usize = 10_000;
+const MAX_HELPER_DEPTH: usize = 64;
+
+struct Lower<'a> {
     bindings: HashMap<String, Binding>,
     next: usize,
     builder: Ident,
+    helpers: &'a HashMap<String, ItemFn>,
+    stack: Vec<String>,
+    in_helper: bool,
+    budget: &'a mut usize,
 }
-impl Lower {
+impl Lower<'_> {
     fn fresh(&mut self) -> Ident {
         let n = self.next;
         self.next += 1;
@@ -74,6 +83,13 @@ impl Lower {
         Ok(call.args.iter().collect())
     }
     fn expr(&mut self, expr: &Expr) -> syn::Result<Tokens> {
+        if *self.budget == 0 {
+            return Err(syn::Error::new(
+                expr.span(),
+                "device module expansion budget exceeded (10000 expression visits)",
+            ));
+        }
+        *self.budget -= 1;
         let builder = self.builder.clone();
         match expr {
             Expr::Path(_) => {
@@ -101,12 +117,18 @@ impl Lower {
                 let method = Ident::new(method, Span::mixed_site());
                 Ok(quote!({ let #l = #lhs; let #r = #rhs; #builder.#method(#l, #r)? }))
             }
-            Expr::Call(call) if matches!(&*call.func, Expr::Path(p) if p.path.is_ident("load")) => {
+            Expr::Call(call)
+                if !self.in_helper
+                    && matches!(&*call.func, Expr::Path(p) if p.path.is_ident("load")) =>
+            {
                 let args = self.call(call, "load", 1)?;
                 let src = self.lookup(args[0], Role::Input)?;
                 Ok(quote!(#builder.load(&#src)?))
             }
-            Expr::Call(call) if matches!(&*call.func, Expr::Path(p) if p.path.is_ident("dot")) => {
+            Expr::Call(call)
+                if !self.in_helper
+                    && matches!(&*call.func, Expr::Path(p) if p.path.is_ident("dot")) =>
+            {
                 let args = self.call(call, "dot", 2)?;
                 let a = self.expr(args[0])?;
                 let b = self.expr(args[1])?;
@@ -114,11 +136,108 @@ impl Lower {
                 let r = self.fresh();
                 Ok(quote!({ let #l = #a; let #r = #b; #builder.dot(#l, #r)? }))
             }
+            Expr::Call(call) if !self.helpers.is_empty() => self.helper_call(call),
             _ => Err(syn::Error::new(
                 expr.span(),
                 "unsupported DSL expression; expected a tile, load, dot, or arithmetic",
             )),
         }
+    }
+    fn helper_call(&mut self, call: &ExprCall) -> syn::Result<Tokens> {
+        let Expr::Path(path) = &*call.func else {
+            return Err(syn::Error::new(call.span(), "expected a helper name"));
+        };
+        let Some(name) = path.path.get_ident() else {
+            return Err(syn::Error::new(path.span(), "expected an unqualified helper name"));
+        };
+        let key = name.to_string();
+        let Some(helper) = self.helpers.get(&key) else {
+            return Err(syn::Error::new(name.span(), "unknown or unsupported DSL function"));
+        };
+        if self.stack.contains(&key) {
+            return Err(syn::Error::new(name.span(), "recursive device helpers are unsupported"));
+        }
+        if self.stack.len() >= MAX_HELPER_DEPTH {
+            return Err(syn::Error::new(name.span(), "device helper expansion depth exceeds 64"));
+        }
+        if helper.sig.inputs.len() != call.args.len() {
+            return Err(syn::Error::new(call.span(), "helper argument count mismatch"));
+        }
+        let mut argument_values = Vec::new();
+        for arg in &call.args {
+            argument_values.push(self.expr(arg)?);
+        }
+        let saved = std::mem::take(&mut self.bindings);
+        let old_helper = self.in_helper;
+        self.in_helper = true;
+        self.stack.push(key);
+        let mut emitted = Vec::new();
+        for (arg, value) in helper.sig.inputs.iter().zip(argument_values) {
+            let FnArg::Typed(arg) = arg else {
+                return Err(syn::Error::new(arg.span(), "expected tile parameter"));
+            };
+            let Pat::Ident(pat) = &*arg.pat else {
+                return Err(syn::Error::new(arg.pat.span(), "expected tile parameter"));
+            };
+            let id = self.fresh();
+            self.bindings
+                .insert(pat.ident.to_string(), Binding { role: Role::Tile, ident: id.clone() });
+            emitted.push(quote!(let #id = #value;));
+        }
+        let result = self.helper_body(helper)?;
+        self.stack.pop();
+        self.in_helper = old_helper;
+        self.bindings = saved;
+        Ok(quote!({ #(#emitted)* #result }))
+    }
+    fn helper_body(&mut self, helper: &ItemFn) -> syn::Result<Tokens> {
+        let mut emitted = Vec::new();
+        let mut stmts = helper.block.stmts.iter().peekable();
+        while let Some(stmt) = stmts.next() {
+            match stmt {
+                Stmt::Local(local) => {
+                    let Pat::Ident(pat) = &local.pat else {
+                        return Err(syn::Error::new(
+                            local.pat.span(),
+                            "expected an immutable tile name",
+                        ));
+                    };
+                    if pat.mutability.is_some() || pat.by_ref.is_some() || pat.subpat.is_some() {
+                        return Err(syn::Error::new(pat.span(), "expected an immutable tile name"));
+                    }
+                    let init = local.init.as_ref().ok_or_else(|| {
+                        syn::Error::new(local.span(), "tile binding needs an initializer")
+                    })?;
+                    if init.diverge.is_some() {
+                        return Err(syn::Error::new(local.span(), "let-else is unsupported"));
+                    }
+                    let value = self.expr(&init.expr)?;
+                    let id = self.fresh();
+                    if self
+                        .bindings
+                        .insert(
+                            pat.ident.to_string(),
+                            Binding { role: Role::Tile, ident: id.clone() },
+                        )
+                        .is_some()
+                    {
+                        return Err(syn::Error::new(pat.span(), "DSL names cannot be rebound"));
+                    }
+                    emitted.push(quote!(let #id = #value;));
+                }
+                Stmt::Expr(expr, None) if stmts.peek().is_none() => {
+                    let result = self.expr(expr)?;
+                    return Ok(quote!({ #(#emitted)* #result }));
+                }
+                _ => {
+                    return Err(syn::Error::new(
+                        stmt.span(),
+                        "helper requires immutable tile bindings followed by a return expression",
+                    ));
+                }
+            }
+        }
+        Err(syn::Error::new(helper.block.span(), "helper requires a return expression"))
     }
 }
 struct AttributeCheck(Option<syn::Error>);
@@ -130,7 +249,11 @@ impl<'ast> Visit<'ast> for AttributeCheck {
         }
     }
 }
-fn lower(function: ItemFn) -> syn::Result<Tokens> {
+fn lower(
+    function: ItemFn,
+    helpers: &HashMap<String, ItemFn>,
+    budget: &mut usize,
+) -> syn::Result<Tokens> {
     let mut attr_check = AttributeCheck(None);
     for arg in &function.sig.inputs {
         attr_check.visit_fn_arg(arg);
@@ -157,7 +280,15 @@ fn lower(function: ItemFn) -> syn::Result<Tokens> {
     }
     let builder = Ident::new("__tpu_builder", Span::mixed_site());
     let args_ident = Ident::new("__tpu_args", Span::mixed_site());
-    let mut lower = Lower { bindings: HashMap::new(), next: 0, builder: builder.clone() };
+    let mut lower = Lower {
+        bindings: HashMap::new(),
+        next: 0,
+        builder: builder.clone(),
+        helpers,
+        stack: Vec::new(),
+        in_helper: false,
+        budget,
+    };
     let mut specs = Vec::new();
     let mut refs = Vec::new();
     let mut inputs = 0usize;
@@ -309,13 +440,273 @@ fn lower(function: ItemFn) -> syn::Result<Tokens> {
     )
 }
 
+/// Define a module of statically inlined device helpers and kernel entries.
+///
+/// Expansion is limited to 10,000 expression visits per module (including
+/// validation of unused helpers) and 64 nested helper calls.
+#[proc_macro_attribute]
+pub fn module(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if !attr.is_empty() {
+        return syn::Error::new(Span::call_site(), "module does not accept arguments")
+            .to_compile_error()
+            .into();
+    }
+    let module = parse_macro_input!(item as ItemMod);
+    match lower_module(module) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
+
+fn tile_type(ty: &Type) -> syn::Result<()> {
+    let Type::Path(path) = ty else {
+        return Err(syn::Error::new(ty.span(), "expected Tile<ROWS, COLS>"));
+    };
+    if path.qself.is_some() || path.path.segments.len() != 1 {
+        return Err(syn::Error::new(ty.span(), "expected Tile<ROWS, COLS>"));
+    }
+    let segment = &path.path.segments[0];
+    if segment.ident != "Tile" {
+        return Err(syn::Error::new(ty.span(), "expected Tile<ROWS, COLS>"));
+    }
+    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return Err(syn::Error::new(ty.span(), "expected two positive literal dimensions"));
+    };
+    if args.args.len() != 2 {
+        return Err(syn::Error::new(ty.span(), "expected two positive literal dimensions"));
+    }
+    for arg in &args.args {
+        let GenericArgument::Const(Expr::Lit(lit)) = arg else {
+            return Err(syn::Error::new(
+                arg.span(),
+                "dimension must be a positive integer literal",
+            ));
+        };
+        let syn::Lit::Int(value) = &lit.lit else {
+            return Err(syn::Error::new(
+                arg.span(),
+                "dimension must be a positive integer literal",
+            ));
+        };
+        if value.base10_parse::<i64>()? <= 0 {
+            return Err(syn::Error::new(value.span(), "dimension must be positive"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_helper(helper: &ItemFn) -> syn::Result<()> {
+    let sig = &helper.sig;
+    if !matches!(helper.vis, syn::Visibility::Inherited) {
+        return Err(syn::Error::new(helper.vis.span(), "device helpers must be private"));
+    }
+    if sig.constness.is_some()
+        || sig.asyncness.is_some()
+        || sig.unsafety.is_some()
+        || sig.abi.is_some()
+        || sig.variadic.is_some()
+        || !sig.generics.params.is_empty()
+        || sig.generics.where_clause.is_some()
+    {
+        return Err(syn::Error::new(sig.span(), "helper qualifiers and generics are unsupported"));
+    }
+    let mut check = AttributeCheck(None);
+    let mut names = HashSet::new();
+    for arg in &sig.inputs {
+        check.visit_fn_arg(arg);
+        let FnArg::Typed(arg) = arg else {
+            return Err(syn::Error::new(arg.span(), "expected a tile parameter"));
+        };
+        let Pat::Ident(pat) = &*arg.pat else {
+            return Err(syn::Error::new(arg.pat.span(), "expected a tile parameter"));
+        };
+        if pat.mutability.is_some() || pat.by_ref.is_some() || pat.subpat.is_some() {
+            return Err(syn::Error::new(pat.span(), "expected a plain tile parameter"));
+        }
+        if !names.insert(pat.ident.to_string()) {
+            return Err(syn::Error::new(pat.span(), "duplicate DSL name"));
+        }
+        tile_type(&arg.ty)?;
+    }
+    check.visit_block(&helper.block);
+    if let Some(error) = check.0 {
+        return Err(error);
+    }
+    let ReturnType::Type(_, ty) = &sig.output else {
+        return Err(syn::Error::new(sig.span(), "helper must return Tile<ROWS, COLS>"));
+    };
+    tile_type(ty)
+}
+
+fn lower_module(module: ItemMod) -> syn::Result<Tokens> {
+    if !module.attrs.is_empty() {
+        return Err(syn::Error::new(module.attrs[0].span(), "module attributes are unsupported"));
+    }
+    let Some((_, items)) = module.content else {
+        return Err(syn::Error::new(module.ident.span(), "expected an inline module"));
+    };
+    let mut helpers = HashMap::new();
+    let mut entries = Vec::new();
+    let mut all = HashSet::new();
+    let mut typed = Vec::new();
+    for item in items {
+        let Item::Fn(mut function) = item else {
+            return Err(syn::Error::new(
+                item.span(),
+                "only helper and entry functions are supported",
+            ));
+        };
+        let name = function.sig.ident.to_string();
+        if !all.insert(name.clone()) {
+            return Err(syn::Error::new(function.sig.ident.span(), "duplicate function name"));
+        }
+        if ["Tile", "Input", "Output", "load", "store", "dot", "__tpu_typecheck"]
+            .contains(&name.as_str())
+        {
+            return Err(syn::Error::new(function.sig.ident.span(), "reserved DSL name"));
+        }
+        let is_entry = function.attrs.len() == 1
+            && function.attrs[0].path().is_ident("entry")
+            && matches!(function.attrs[0].meta, syn::Meta::Path(_));
+        if !function.attrs.is_empty() && !is_entry {
+            return Err(syn::Error::new(
+                function.attrs[0].span(),
+                "only the #[entry] function attribute is supported",
+            ));
+        }
+        function.attrs.clear();
+        let mut checked = function.clone();
+        checked.vis = syn::Visibility::Inherited;
+        typed.push(checked);
+        if is_entry {
+            entries.push(function);
+        } else {
+            validate_helper(&function)?;
+            helpers.insert(name, function);
+        }
+    }
+    let mut budget = MODULE_EXPANSION_BUDGET;
+    // Validate every helper, including unused ones, so recursion and unsupported
+    // syntax cannot hide outside the entry points.
+    for helper in helpers.values() {
+        let mut checker = Lower {
+            bindings: HashMap::new(),
+            next: 0,
+            builder: Ident::new("__tpu_builder", Span::mixed_site()),
+            helpers: &helpers,
+            stack: vec![helper.sig.ident.to_string()],
+            in_helper: true,
+            budget: &mut budget,
+        };
+        for arg in &helper.sig.inputs {
+            if let FnArg::Typed(arg) = arg
+                && let Pat::Ident(pat) = &*arg.pat
+            {
+                let id = checker.fresh();
+                checker
+                    .bindings
+                    .insert(pat.ident.to_string(), Binding { role: Role::Tile, ident: id });
+            }
+        }
+        checker.helper_body(helper)?;
+    }
+    if entries.is_empty() {
+        return Err(syn::Error::new(module.ident.span(), "module needs at least one #[entry]"));
+    }
+    let lowered = entries
+        .into_iter()
+        .map(|entry| lower(entry, &helpers, &mut budget))
+        .collect::<syn::Result<Vec<_>>>()?;
+    let vis = module.vis;
+    let name = module.ident;
+    Ok(quote! {
+        #vis mod #name {
+            #[allow(dead_code, unused_variables, unreachable_code)]
+            mod __tpu_typecheck {
+                // Uninhabited values make the following witnesses impossible to
+                // call from host code. They exist only for rustc type checking.
+                #[derive(Clone, Copy)] enum Tile<const R: usize, const C: usize> {}
+                #[derive(Clone, Copy)] enum Input<const R: usize, const C: usize> {}
+                #[derive(Clone, Copy)] enum Output<const R: usize, const C: usize> {}
+                impl<const R: usize, const C: usize> ::std::ops::Add for Tile<R,C> { type Output = Self; fn add(self, _: Self) -> Self { match self {} } }
+                impl<const R: usize, const C: usize> ::std::ops::Sub for Tile<R,C> { type Output = Self; fn sub(self, _: Self) -> Self { match self {} } }
+                impl<const R: usize, const C: usize> ::std::ops::Mul for Tile<R,C> { type Output = Self; fn mul(self, _: Self) -> Self { match self {} } }
+                impl<const R: usize, const C: usize> ::std::ops::Div for Tile<R,C> { type Output = Self; fn div(self, _: Self) -> Self { match self {} } }
+                impl<const R: usize, const C: usize> ::std::ops::Neg for Tile<R,C> { type Output = Self; fn neg(self) -> Self { match self {} } }
+                fn load<const R: usize, const C: usize>(x: Input<R,C>) -> Tile<R,C> { match x {} }
+                fn store<const R: usize, const C: usize>(x: Output<R,C>, _: Tile<R,C>) { match x {} }
+                fn dot<const M: usize, const K: usize, const N: usize>(x: Tile<M,K>, _: Tile<K,N>) -> Tile<M,N> { match x {} }
+                #(#typed)*
+            }
+            #(#lowered)*
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn rejected(source: &str, message: &str) {
         let function: ItemFn = syn::parse_str(source).unwrap();
-        let error = lower(function).err().unwrap();
+        let mut budget = usize::MAX;
+        let error = lower(function, &HashMap::new(), &mut budget).err().unwrap();
         assert!(error.to_string().contains(message), "{error}");
+    }
+    fn rejected_module(source: &str, message: &str) {
+        let module: ItemMod = syn::parse_str(source).unwrap();
+        let error = lower_module(module).err().unwrap();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    #[test]
+    fn bounds_device_expansion() {
+        let mut source = String::from("mod m { fn f0(x: Tile<16,128>) -> Tile<16,128> { x }");
+        for n in 1..16 {
+            let prev = n - 1;
+            source.push_str(&format!(
+                "fn f{n}(x: Tile<16,128>) -> Tile<16,128> {{ f{prev}(x) + f{prev}(x) }}"
+            ));
+        }
+        source.push_str(
+            "#[entry] fn e(x: Input<16,128>, y: Output<16,128>) { store(y, load(x)); } }",
+        );
+        rejected_module(&source, "expansion budget exceeded");
+
+        let mut source = String::from("mod m { fn f0(x: Tile<16,128>) -> Tile<16,128> { x }");
+        for n in 1..70 {
+            let prev = n - 1;
+            source.push_str(&format!("fn f{n}(x: Tile<16,128>) -> Tile<16,128> {{ f{prev}(x) }}"));
+        }
+        source.push_str(
+            "#[entry] fn e(x: Input<16,128>, y: Output<16,128>) { store(y, load(x)); } }",
+        );
+        rejected_module(&source, "expansion depth exceeds 64");
+    }
+    #[test]
+    fn rejects_invalid_device_functions() {
+        rejected_module(
+            "mod m { fn f(x: Tile<16,128>) -> Tile<16,128> { f(x) } #[entry] fn e(x: Input<16,128>, y: Output<16,128>) { store(y, load(x)); } }",
+            "recursive",
+        );
+        rejected_module(
+            "mod m { fn f(x: Tile<16,128>) -> Tile<16,128> { other(x) } #[entry] fn e(x: Input<16,128>, y: Output<16,128>) { store(y, load(x)); } }",
+            "unknown",
+        );
+        rejected_module(
+            "mod m { fn f(x: Tile<16,128>) -> Tile<16,128> { x } #[entry] fn e(x: Input<16,128>, y: Output<16,128>) { store(y, f(load(x), load(x))); } }",
+            "argument count",
+        );
+        rejected_module(
+            "mod m { fn f(x: Tile<16,128>) -> Tile<16,128> { #[allow(unused)] let z = x; z } #[entry] fn e(x: Input<16,128>, y: Output<16,128>) { store(y, load(x)); } }",
+            "attributes inside",
+        );
+        rejected_module(
+            "mod m { fn f(x: Tile<0,128>) -> Tile<16,128> { x } #[entry] fn e(x: Input<16,128>, y: Output<16,128>) { store(y, load(x)); } }",
+            "positive",
+        );
+        rejected_module(
+            "mod m { fn f(x: Tile<16,128>) -> Tile<16,128> { let x = x; x } #[entry] fn e(x: Input<16,128>, y: Output<16,128>) { store(y, load(x)); } }",
+            "rebound",
+        );
     }
     #[test]
     fn rejects_unwritten_outputs_and_attributes() {

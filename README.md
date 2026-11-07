@@ -59,6 +59,12 @@ supported syntax and execution example. The experimental
 [compiler translation validator](formal/compiler-validation.md) checks a
 narrow binary-arithmetic subset against actual emitted Mosaic using Lean.
 
+Reusable device functions can be grouped in `#[tpu_dsl::module]`, with
+`Tile<ROWS, COLS>` parameters/returns and `#[entry]` launchable constructors.
+Rust checks a private typed witness of their bodies; the backend statically
+inlines the helpers. See [the device example](crates/tpu-dsl/examples/device.rs).
+The Lean certificate runner also checks nested helper calls and returned values.
+
 ## Start without a TPU
 
 Install Rust **1.91 or newer** with rustfmt and Clippy. From the repository root:

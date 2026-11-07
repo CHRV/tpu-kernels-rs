@@ -144,4 +144,120 @@ theorem artifact_validation_sound (s : Signature) (source : Trace Expr)
 #print axioms run_map
 #print axioms validation_sound
 #print axioms artifact_validation_sound
+
+/-! Source functions are pure, non-mutating tile computations. Fuel bounds
+certificate work; exhausted fuel rejects, never assumes termination. -/
+inductive SourceExpr where
+  | input (index : Nat)
+  | binary (op : Bin) (lhs rhs : SourceExpr)
+  | call (function : Nat) (arguments : List SourceExpr)
+  deriving Repr
+
+structure Function where
+  arity : Nat
+  body : SourceExpr
+  deriving Repr
+
+def evalCalls (fuel : Nat) (functions : List Function) (op : Bin → α → α → α)
+    (env : List α) (expr : SourceExpr) : Option α :=
+  match fuel with
+  | 0 => none
+  | fuel + 1 => match expr with
+    | .input i => env[i]?
+    | .binary b x y => do
+        let x ← evalCalls fuel functions op env x
+        let y ← evalCalls fuel functions op env y
+        pure (op b x y)
+    | .call i args => do
+        let f ← functions[i]?
+        if args.length != f.arity then none else do
+          let values ← args.mapM (evalCalls fuel functions op env)
+          evalCalls fuel functions op values f.body
+
+private theorem mapM_option_map (f : α → Option β) (g : α → Option γ) (h : β → γ)
+    (agree : ∀ x, g x = (f x).map h) (xs : List α) :
+    xs.mapM g = (xs.mapM f).map (List.map h) := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    simp [List.mapM_cons, agree, ih]
+    cases f x <;> cases xs.mapM f <;> rfl
+
+theorem calls_map (f : α → β) (functions : List Function)
+    (oa : Bin → α → α → α) (ob : Bin → β → β → β)
+    (ho : ∀ b x y, ob b (f x) (f y) = f (oa b x y))
+    (fuel : Nat) (env : List α) (expr : SourceExpr) :
+    evalCalls fuel functions ob (env.map f) expr =
+      (evalCalls fuel functions oa env expr).map f := by
+  induction fuel generalizing env expr with
+  | zero => rfl
+  | succ n ih =>
+    cases expr with
+    | input i => simp [evalCalls, List.getElem?_map]
+    | binary b x y =>
+      simp [evalCalls, ih]
+      cases evalCalls n functions oa env x <;>
+        cases evalCalls n functions oa env y <;> simp [ho]
+    | call i args =>
+      have hm := mapM_option_map (evalCalls n functions oa env)
+        (evalCalls n functions ob (env.map f)) f (fun x => ih env x) args
+      cases hf : functions[i]? with
+      | none => simp [evalCalls, hf]
+      | some fn =>
+        by_cases arity : args.length = fn.arity
+        · cases ha : args.mapM (evalCalls n functions oa env) with
+          | none => simp [evalCalls, hf, arity, hm, ha]
+          | some values => simpa [evalCalls, hf, arity, hm, ha] using ih values fn.body
+        · simp [evalCalls, hf, arity]
+
+def runSource (fuel : Nat) (functions : List Function) (op : Bin → α → α → α)
+    (env : List α) (source : Trace SourceExpr) : Option (Trace α) :=
+  source.mapM fun (i, e) => (evalCalls fuel functions op env e).map fun x => (i, x)
+
+theorem source_map (f : α → β) (functions : List Function)
+    (oa : Bin → α → α → α) (ob : Bin → β → β → β)
+    (ho : ∀ b x y, ob b (f x) (f y) = f (oa b x y))
+    (fuel : Nat) (env : List α) (source : Trace SourceExpr) :
+    runSource fuel functions ob (env.map f) source =
+      (runSource fuel functions oa env source).map (mapTrace f) := by
+  apply mapM_option_map
+  intro (i, e)
+  simp [calls_map f functions oa ob ho fuel env e, Option.map_map]
+  rfl
+
+def expandSource (s : Signature) (fuel : Nat) (functions : List Function)
+    (source : Trace SourceExpr) : Option (Trace Expr) :=
+  runSource fuel functions Expr.binary ((List.range s.inputs).map Expr.input) source
+
+def validateFunctions (s : Signature) (fuel : Nat) (functions : List Function)
+    (source : Trace SourceExpr) (code : List Instr) (actual : List String) : Bool :=
+  match expandSource s fuel functions source with
+  | none => false
+  | some expanded => validateArtifact s expanded code actual
+
+theorem function_artifact_sound (s : Signature) (fuel : Nat) (functions : List Function)
+    (source : Trace SourceExpr) (code : List Instr) (actual : List String)
+    (accepted : validateFunctions s fuel functions source code actual = true)
+    (input : Nat → α) (op : Bin → α → α → α) :
+    actual = renderLines s code ∧
+      run input op code [] = runSource fuel functions op ((List.range s.inputs).map input) source := by
+  cases hx : expandSource s fuel functions source with
+  | none => simp [validateFunctions, hx] at accepted
+  | some expanded =>
+    have hv : validateArtifact s expanded code actual = true := by
+      simpa [validateFunctions, hx] using accepted
+    have ht := artifact_validation_sound s expanded code actual hv input op
+    refine ⟨ht.1, ?_⟩
+    have hm := source_map (eval input op) functions Expr.binary op
+      (fun _ _ _ => rfl) fuel ((List.range s.inputs).map Expr.input) source
+    simp only [List.map_map] at hm
+    change runSource fuel functions op ((List.range s.inputs).map input) source =
+      (expandSource s fuel functions source).map (mapTrace (eval input op)) at hm
+    rw [hm, hx, Option.map_some]
+    exact ht.2
+
+#print axioms calls_map
+#print axioms source_map
+#print axioms function_artifact_sound
+
 end CompilerProof
