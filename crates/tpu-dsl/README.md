@@ -35,7 +35,7 @@ run through PJRT using `TPU_LIBRARY_PATH`.
 An experimental offline [translation validator](../../formal/compiler-validation.md)
 can generate candidate Lean certificates for the narrower whole-tile binary
 arithmetic subset. `RUSTC_WRAPPER= bash formal/check-compiler.sh` checks real
-emitted artifacts and two deliberately corrupted compilations. Candidate
+three emitted artifacts and four deliberately corrupted compilations. Candidate
 creation alone is not validation; Lean must accept the generated proof.
 
 ## Device helper functions
@@ -75,3 +75,40 @@ proof of TPU execution. The kernel construction path emits builder operations
 and propagates their errors. As with `#[kernel]`, the conservative memory
 checker runs by default. Run `cargo run -p tpu-dsl --example device` to emit
 the resulting Mosaic.
+
+## Execute the accepted artifact
+
+`LeanChecker` invokes pinned Lean 4.35.0 against an embedded copy of the proof
+core in a fresh private temporary directory. It generates the candidate itself,
+replaces `LEAN_PATH`, rejects failed checks or version mismatches, and kills and
+reaps a checker process after its deadline (60 seconds per process by default).
+The embedded core is compiled once per checker; every artifact is checked anew.
+The configured executable is trusted. This is a local developer tool, not a
+sandbox for adversarial Rust or Lean programs.
+
+```rust,ignore
+use tpu_dsl::validation::LeanChecker;
+use tpu_runtime::{PreparedKernel, Runtime};
+
+let prepared = PreparedKernel::new(&ops::apply()?, Default::default())?;
+let checker = LeanChecker::new("lean");
+let accepted = prepared.validate(|mosaic| {
+    checker.verify(include_str!("my_kernels.rs"), "ops::apply", mosaic)
+})?;
+let runtime = Runtime::from_env()?;
+let compiled = runtime.compile_validated(accepted)?;
+```
+
+The prepared artifact owns its Mosaic, StableHLO, argument specifications and
+alias metadata; callers have read-only access. Validation returns an opaque
+token on success. `compile_validated` consumes it and uses the same texts,
+without lowering the kernel again. Preparation currently rejects input/output
+aliases to preserve the model's immutable-input assumption. The callback must
+actually run a sound check: supplying `Ok(())` bypasses proof checking, and
+ordinary `Runtime::compile` is still available. This API is not a tenant
+isolation boundary or a proof of StableHLO/PJRT/libtpu semantics.
+
+Run `cargo run -p tpu-dsl --example validated -- --check-only` for a complete
+helper-call example with no TPU. Omit `--check-only` to run it through PJRT.
+Set `LEAN_BIN` if `lean` is not on PATH. The numerical TPU portion of this
+example has not yet been run on hardware.

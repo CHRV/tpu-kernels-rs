@@ -65,6 +65,14 @@ Rust checks a private typed witness of their bodies; the backend statically
 inlines the helpers. See [the device example](crates/tpu-dsl/examples/device.rs).
 The Lean certificate runner also checks nested helper calls and returned values.
 
+An opt-in execution path prepares the kernel once, checks its actual Mosaic
+with Lean, then compiles the same immutable artifact through PJRT. Run
+`cargo run -p tpu-dsl --example validated -- --check-only` to exercise the
+check without a TPU; omit `--check-only` to execute with `TPU_LIBRARY_PATH`.
+Lean 4.35.0 must be installed (`LEAN_BIN` can select its executable).
+This validates the restricted source/target model; source extraction,
+StableHLO wrapping and libtpu remain trusted.
+
 ## Start without a TPU
 
 Install Rust **1.91 or newer** with rustfmt and Clippy. From the repository root:

@@ -132,10 +132,11 @@ Rust implementation is substituted for a theorem about this Lean checker.
   initialization of arbitrary scratch, device faults or termination of all
   accepted hardware programs. Those require additional invariants and
   simulation relations.
-- Only `Lowered.mosaic` is bound. StableHLO custom-call metadata, PJRT argument
-  plumbing, runtime buffer donation, libtpu code generation, firmware and
-  hardware remain outside this proof. A candidate certificate does not
-  automatically gate every runtime compilation or launch.
+- Only `Lowered.mosaic` is bound by the Lean theorem. StableHLO custom-call
+  metadata, PJRT argument plumbing, runtime buffer donation, libtpu code
+  generation, firmware and hardware remain outside this proof. An opt-in
+  `PreparedKernel`/`compile_validated` path now prevents regeneration or
+  replacement of the accepted artifact; ordinary compilation is still available.
 
 Consequently, the precise claim is: *a proved translation validator for a
 small model, applied to models extracted from real source/output artifacts,
@@ -143,9 +144,47 @@ with exact canonical binding of the emitted Mosaic text*. It is not yet an
 end-to-end verified Rust compiler.
 
 Next reductions of this trusted boundary are a verified source parser/typed
-elaboration, a validated MLIR decoder/primitive specification, and a runtime
-path that executes only the exact validated artifact. Loops and DMA still
-need their own preservation/safety theorems.
+elaboration and a validated MLIR decoder/primitive specification. Loops and DMA
+still need their own preservation/safety theorems.
+
+## Opt-in runtime gate
+
+[`validated.rs`](../crates/tpu-dsl/examples/validated.rs) captures its source
+with `include_str!`, prepares its kernel once without a device, runs Lean on
+the actual Mosaic, then creates the TPU runtime and compiles the accepted
+artifact. `--check-only` stops before opening libtpu:
+
+```sh
+RUSTC_WRAPPER= cargo run -p tpu-dsl --example validated -- --check-only
+LEAN_BIN=/absolute/path/to/lean RUSTC_WRAPPER= cargo test -p tpu-dsl --test lean -- --ignored
+```
+
+`LeanChecker` creates a fresh private directory, writes the embedded proof
+core and generated certificate, compiles that core, and checks the certificate
+with `-DwarningAsError=true`. It checks the pinned version, replaces ambient
+`LEAN_PATH`, and imposes a process deadline; failure or timeout returns an
+error. The core is compiled once per checker; certificate checks are never
+cached. Concurrent calls on one checker are serialized and its temporary
+directory is removed on drop. The executable and processes running with the same
+OS identity are trusted. This is not an untrusted-code service or a
+resource-isolation sandbox.
+It neither reads user-supplied `.olean` proof caches nor accepts caller-written
+certificate scripts. The existing offline runner remains useful for preserving
+proof artifacts and diagnostics for review.
+
+`PreparedKernel` owns its texts, types and alias metadata with no mutable public
+access. Validation consumes it and returns an opaque `ValidatedKernel` only
+on success. Preparation rejects input/output aliases, which are outside the
+immutable-input model. `Runtime::compile_validated` consumes that token and
+passes its already-prepared StableHLO to PJRT (or the ordinary compilation
+cache), with no second lowering. Wrapper generation, cache integrity and the
+runtime's use of the artifact remain inspected Rust code, not Lean theorems.
+
+The validator callback is caller-supplied and trusted: a callback returning
+`Ok(())` provides no proof. Other compilation APIs remain available. This API
+prevents an accidental change of artifact on the opt-in path; it is not an
+enforcement mechanism against a malicious application. The new numerical
+execution example has not been tested on a physical TPU.
 
 ## Reproduce and mutation tests
 

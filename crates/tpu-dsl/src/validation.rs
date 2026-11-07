@@ -9,6 +9,9 @@ use std::collections::HashMap;
 
 use syn::{Expr, FnArg, GenericArgument, Item, Pat, PathArguments, Stmt, Type};
 
+mod lean;
+pub use lean::{CheckError, LeanChecker};
+
 /// An unsupported source or target artifact.
 #[derive(Debug, thiserror::Error)]
 #[error("translation certificate: {0}")]

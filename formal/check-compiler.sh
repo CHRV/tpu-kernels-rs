@@ -33,3 +33,6 @@ if rg -q 'sorryAx|ofReduceBool' "$certificate_dir/core.log"; then
     cat "$certificate_dir/core.log"; exit 1
 fi
 echo 'Compiler validation core, three actual artifacts and four mutation rejections checked.'
+(cd .. && LEAN_BIN="$LEAN_BIN" cargo test -q -p tpu-dsl --test lean -- --ignored)
+(cd .. && LEAN_BIN="$LEAN_BIN" cargo run -q -p tpu-dsl --example validated -- --check-only)
+echo 'Runtime gate: real Lean acceptance/rejection and immutable prepared artifact checked (no TPU).'

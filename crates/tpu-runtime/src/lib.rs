@@ -20,6 +20,9 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 mod cache;
+mod validated;
+
+pub use validated::{PreparedKernel, ValidatedKernel};
 
 pub use mosaic_export::ExportOptions;
 use mosaic_export::{ExportError, export};
@@ -431,6 +434,28 @@ impl Runtime {
 }
 
 impl Runtime {
+    /// Compiles the exact, immutable artifact accepted by a caller's validator.
+    ///
+    /// No kernel is lowered again. The validation callback is trusted: this
+    /// method does not itself establish that the callback used a proof checker.
+    /// Ordinary compilation remains available and is not gated by this API.
+    pub fn compile_validated(&self, kernel: ValidatedKernel) -> Result<CompiledKernel> {
+        let PreparedKernel { lowered, inputs, outputs, aliases } = kernel.into_prepared();
+        let options = CompileOptions::on_devices(&self.ids[..self.cores]);
+        let executable = self.compile_text(&lowered.stablehlo, &options)?;
+        Ok(CompiledKernel {
+            executable: Executable {
+                client: self.client.clone(),
+                devices: self.devices[..self.cores].to_vec(),
+                executable,
+                inputs,
+                outputs,
+                aliases,
+            },
+            lowered,
+        })
+    }
+
     /// Compiles `stablehlo`, or loads it from the compilation cache.
     fn compile_text(&self, stablehlo: &str, options: &CompileOptions) -> Result<LoadedExecutable> {
         let (Some(dir), Some(identity)) = (&self.cache, self.cache_identity) else {
