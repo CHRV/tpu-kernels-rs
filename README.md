@@ -355,6 +355,13 @@ startup costs, methodology and per-request data.
   requests, so prompt admission can increase inter-token latency.
 - There is no automatic hardware or full-model numerical test in public CI.
 
+Use `Kernel::builder("name").checked_memory()` to check static bounds and
+DMA read/write leases in straight-line kernels with an empty grid. This
+opt-in subset tracks declared aliases and rejects dynamic indices, unproved
+alignment annotations, nested regions and remote operations. The
+[Lean/TLA+ model and checker scope](formal/README.md) explain the caller
+assumptions and remaining obligations; hardware isolation is not established.
+
 For implementation conventions, new-operation acceptance checks and remote
 hardware workflows, read [AGENTS.md](AGENTS.md). Read
 [reference/README.md](reference/README.md) before changing serialization.

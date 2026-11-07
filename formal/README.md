@@ -1,0 +1,182 @@
+# TPU memory: first formal model
+
+This experiment specifies obligations for a checked Rust kernel DSL. Lean
+proves properties of an abstract memory protocol; TLA+ checks concurrent DMA
+interleavings in a finite instance. **Neither proves the current Rust code,
+Mosaic compiler, libtpu, firmware or TPU hardware memory-safe.** Production
+code now includes an opt-in checker for a conservative subset described below.
+These checks require no TPU.
+
+## Memory hierarchy and scope
+
+| Space | Role | Obligation represented here |
+|---|---|---|
+| Host RAM | Host allocations and device transfers | Explicit owner and authorized host-DMA route |
+| HBM | Main device memory | Bounds, ownership, and leases on DMA source/destination |
+| VMEM | Local vector scratch memory | Bounds and no conflicting accesses while DMA owns a region |
+| SMEM | Local scalar scratch memory | Same abstract region/ownership rules |
+| Registers | Computation after loads | Not modeled |
+| ICI | Communication between devices, not another memory tier | Separate authorization obligation |
+
+HBM data is transferred to lower memory levels for computation; VMEM and SMEM
+are distinct spaces, not successive automatic CPU-style caches. See the
+[Pallas TPU memory description](https://docs.jax.dev/en/latest/pallas/tpu/details.html).
+Remote transfers have separate send/receive completion conditions; our first
+model conservatively collapses them into one completion event. See
+[Pallas distributed DMA semantics](https://docs.jax.dev/en/latest/pallas/tpu/distributed.html#async-remote-copy-operation).
+
+Lean's `Space.hbm chip`, `Space.vmem chip core` and `Space.smem chip core`
+are **logical allocation domains**, not claims about physical chiplets,
+memory controllers, or hardware access restrictions on every TPU generation.
+Distinct domain labels denote disjoint memory by assumption. The allocator
+must justify that assumption, including aliases between views.
+
+## What Lean checks
+
+[`TPUMemory.lean`](TPUMemory.lean) uses only `Std` and the pinned Lean 4.35.0:
+
+- A slice satisfying `offset + count <= size` stays inside its parent.
+- Its addresses remain below a machine-address limit if the entire parent
+  allocation does. Arithmetic uses natural numbers; conversion to bytes,
+  signed indices and fixed-width arithmetic remain implementation obligations.
+- Ordered, non-overlapping slices cannot alias; different logical spaces
+  cannot alias under the domain assumption above.
+- Every reachable state of an exclusive destination follows
+  `available -> inFlight -> completed -> available`; its outstanding ticket
+  retains the current owner and allocation generation.
+- The abstract access policy forbids reading/writing during a transfer and
+  reading an allocation immediately after reassignment, until initialized.
+- Concrete witnesses show why bounds do not imply alignment and why
+  reassignment during a transfer breaks the ownership invariant.
+- A two-route policy requires sound authorization for both host DMA and ICI.
+  A countermodel permits cross-owner ICI access even with a sound host policy.
+  This is a logical independence result, not a hardware vulnerability test.
+
+The file prints the axiom dependencies of 12 results. All checked without
+`sorry` or custom axioms; some use Lean's standard `propext`, `Quot.sound`
+and `Classical.choice`. There is no automatic translation from Rust to Lean.
+
+## What TLA+ checks
+
+[`DmaLifecycle.tla`](DmaLifecycle.tla) has four disjoint whole-buffer regions
+(HBM, two VMEM buffers, SMEM), two transfer slots and two owners. Shared DMA
+reads are allowed; overlapping writes and read/write pairs are forbidden.
+Leases persist until wait observes completion. Reassignment invalidates
+initialization. Writes and completed transfers initialize the *whole* region.
+
+Measured locally on 2026-11-07 with `bash formal/check.sh`, Lean 4.35.0,
+TLC 2.19 (revision `5a47802`), Java 21.0.5, two workers, fingerprint 0, seed 1:
+
+| Configuration | Result |
+|---|---|
+| `DmaLifecycle.cfg` | Six invariants hold; 185,472 distinct states, 4,562,689 generated states, empty queue, maximum depth 21; about 5 seconds |
+| `NoLocks.cfg` | Expected `NoConflictingDma` violation after two transitions |
+| `EarlyWait.cfg` | Expected `LeaseHoldsUntilCompletion` violation after two transitions |
+| `BusyReassign.cfg` | Expected `OwnersStable` violation after two transitions |
+
+The six invariants check types, conflicting DMA accesses, lease duration,
+stable owners, initialized sources and initialized completed destinations.
+TLC uses fingerprints; this finite exploration is not a universal Lean proof.
+
+Counterexample traces, omitting unchanged fields:
+
+1. **No locks:** start transfer 0 HBM -> VMEM0; start transfer 1 HBM -> VMEM0.
+   Both now write the same destination.
+2. **Early wait:** start transfer 0; return its slot to idle before completion.
+   Hardware is still active although the software lease has been released.
+3. **Busy reassignment:** start transfer 0 HBM -> VMEM0 for owner 0; reassign
+   HBM to owner 1. The transfer still holds owner 0's ticket.
+
+These intentionally broken configurations test the specification's ability
+to detect errors. They are not reproductions of bugs on a TPU.
+
+## Implemented Rust subset
+
+`Kernel::builder("name").checked_memory()` now validates the final body IR
+before returning a kernel, reporting `KernelError::Memory` if a rule cannot
+be established. It does not change the emitted operations and adds no
+execution-time work. The ordinary low-level API remains available.
+
+The checker tracks allocation identities (including `KernelDef::alias`),
+rectangular static regions in allocation coordinates, and pending transfers.
+It supports straight-line local HBM/VMEM/SMEM DMAs, static slices and squeezes,
+vector/scalar loads and stores, and register computations. Sources acquire
+shared read leases; destinations acquire exclusive write leases until the
+matching semaphore/source/destination wait. This also checks SMEM accesses
+through copied handles. A transfer cannot overlap its own source/destination.
+
+Bounds use checked integer addition and positive static extents; allocation
+products must fit a conservative `i32::MAX / 8` element bound. Regions are
+tracked in element coordinates under the existing dense same-type layout
+contract, not arbitrary byte-strided or reinterpreted views. Alignment
+annotations are accepted only when their scalar operand is a known constant
+and a positive divisor divides it exactly. Dynamic indices, even mathematically
+constant arithmetic not propagated by the checker, are rejected.
+
+This first subset requires an empty grid and no blocked operands. All nested
+regions (loops, conditionals, scoped allocations, pipelines), unknown memory
+operations, remote DMAs and remote synchronization are rejected. This prevents
+assuming that a single authoring traversal proves concurrent or repeated
+execution safe. Host RAM is not an operand space of this checker.
+
+Callers must supply independent allocations unless an alias is declared,
+use handles from the current kernel, and initialize all data before reading
+or copying it. These assumptions are not checked at execution time. The
+checker does not implement tenant reassignment or capability enforcement.
+Generation tickets, initialization tracking, ICI permissions and a formal
+Rust-to-Lean refinement remain future work. It therefore enforces a portion
+of the modeled obligations, not the full Lean/TLA+ specification.
+
+Run its integration tests with `cargo test -p tpu-kernel --test memory_check`.
+They exercise overlapping/disjoint writes, shared reads, release at wait,
+input/output aliases, self-copies, SMEM accesses, sliced/squeezed views,
+dynamic indices, alignment promises, and rejection of remote/control-flow cases.
+
+## Remaining obligations for the Rust DSL
+
+| Current implementation | Next obligation |
+|---|---|
+| [`VmemBuffer`](../crates/tpu-kernel/src/values.rs) is owned by a pending DMA | Preserve that ownership through every DSL lowering |
+| `HbmRef` is `Copy`, `HbmView` is cloneable; checked IR analysis now tracks static regions for [`copy_in` / `copy_out` / `copy_hbm`](../crates/tpu-kernel/src/builder.rs) | Extend static same-type region analysis to dynamic ranges and arbitrary layouts |
+| [`resolve`](../crates/tpu-kernel/src/slicing.rs) checks static windows; checked mode rejects dynamic indices | Prove dynamic bounds or emit checks, including nonnegative indices and arithmetic overflow |
+| `multiple_of` is an unchecked promise in the ordinary API; checked mode verifies constant divisibility | Add witnesses for symbolic alignment |
+| [`remote.rs`](../crates/tpu-kernel/src/remote.rs) exposes peer operations | Carry authorization for the destination allocation and peer; a valid peer ID alone is not a tenant policy |
+
+Start with checked regions and DMA leases, then connect the generated IR to
+those rules. Register/memory capacity accounting, layouts and byte strides,
+partial initialization, stale external handles, semaphore byte counts,
+independent remote send/receive completion, process crashes, cancellation,
+and progress/deadlock freedom are not proved here. The model assumes callers
+cannot bypass the access policy. It does not establish secure erasure,
+noninterference, or isolation against arbitrary precompiled executables.
+
+## Reproduce
+
+```sh
+bash formal/check.sh
+```
+
+The runner checks Lean with warnings treated as errors, then expects one
+successful TLC run and three specific invariant violations (exit code 12).
+Syntax errors or unexpected failures are not accepted as counterexamples.
+Full logs and state files are retained in the printed temporary directory.
+The Lean axiom audit is in `lean.log`.
+
+Tools found on this workstation:
+
+- Lean through `$HOME/.elan/bin/lean` (4.35.0 pinned in `lean-toolchain`).
+- TLA+ at `$HOME/.cache/tla/tla2tools-1.7.4.jar`. Despite its filename, this
+  jar reports **TLC 2.19**, not TLC 1.7.4.
+- Java at `$HOME/development/android-studio/jbr/bin/java`.
+
+Override `LEAN_BIN`, `TLA_JAR` and `JAVA_BIN` for another installation. The
+runner does not install tools. TLC needs permission to open a local RMI
+socket even for this standalone check; a sandbox denying sockets prevents
+the model checker from starting. No distributed workers or TPU are used.
+
+Implementation validation: `cargo test --workspace` passed, the final
+`tpu-kernel` suite includes 11 memory-policy integration tests and the
+`checked_memory` documentation example, and
+`cargo clippy --workspace --all-targets` passed without diagnostics from the
+new code. No hardware run was performed: this change validates authoring IR
+without changing its operations or the exporter.

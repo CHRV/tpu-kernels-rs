@@ -95,6 +95,7 @@ mod builder;
 mod devices;
 mod index_map;
 mod kernel;
+mod memory_check;
 mod pipeline;
 mod remote;
 mod scalar;
@@ -131,6 +132,9 @@ pub use values::{
 /// Errors raised while building a kernel.
 #[derive(Debug, thiserror::Error)]
 pub enum KernelError {
+    /// The conservative memory checker cannot establish an access obligation.
+    #[error("memory check: {0}")]
+    Memory(String),
     /// Two tiles combined by an op differ in shape or type.
     #[error("tile mismatch in {op}: {lhs} vs {rhs}")]
     TileMismatch {

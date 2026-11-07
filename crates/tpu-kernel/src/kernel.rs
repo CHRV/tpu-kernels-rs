@@ -20,6 +20,7 @@ use mosaic_ir::pliron::op::Op;
 use mosaic_ir::pliron::operation::Operation;
 use mosaic_ir::pliron::region::Region;
 use mosaic_ir::pliron::r#type::TypeHandle;
+use mosaic_ir::pliron::value::Value;
 use mosaic_ir::types::MemorySpace;
 use tpu_types::TensorSpec;
 
@@ -59,6 +60,7 @@ pub struct KernelDef {
     aliases: Vec<(usize, usize)>,
     vmem_limit: Option<u64>,
     needs_hlo_passes: bool,
+    checked_memory: bool,
 }
 
 /// What the body receives: one handle per operand and scratch buffer.
@@ -217,6 +219,7 @@ impl Kernel {
             aliases: Vec::new(),
             vmem_limit: None,
             needs_hlo_passes: false,
+            checked_memory: false,
         }
     }
 
@@ -278,6 +281,36 @@ impl Kernel {
 }
 
 impl KernelDef {
+    /// Checks static memory bounds and DMA leases in the constructed IR.
+    ///
+    /// This conservative subset requires an empty grid, static whole operands,
+    /// and a straight-line body. Dynamic indices, nested regions, remote DMA,
+    /// and unproved alignment promises are rejected. Declared aliases are
+    /// tracked; callers must not supply undeclared overlapping allocations.
+    /// Initialization, hardware isolation and compiler correctness are outside
+    /// this check. See `formal/README.md` for its precise scope.
+    ///
+    /// ```
+    /// use tpu_kernel::{Kernel, OperandSpec, ScratchSpec};
+    /// use tpu_types::spec;
+    /// let t = spec::f32([8, 128]);
+    /// let kernel = Kernel::builder("copy")
+    ///     .checked_memory()
+    ///     .input(OperandSpec::hbm(t.clone()))
+    ///     .output(OperandSpec::hbm(t))
+    ///     .scratch(ScratchSpec::DmaSemaphore)
+    ///     .build(|k, a| {
+    ///         let dma = k.copy_hbm(a.hbm_input(0)?, a.hbm_output(0)?, a.take_semaphore(0)?)?;
+    ///         let _ = k.wait_hbm(dma);
+    ///         Ok(())
+    ///     })?;
+    /// # Ok::<(), tpu_kernel::KernelError>(())
+    /// ```
+    pub fn checked_memory(mut self) -> Self {
+        self.checked_memory = true;
+        self
+    }
+
     /// Sets the grid.
     pub fn grid(mut self, grid: Grid) -> Self {
         self.grid = grid;
@@ -431,6 +464,24 @@ impl KernelDef {
             body(&mut builder, &mut args)?;
             builder.finish()?;
             communicates = builder.communicates;
+        }
+        if self.checked_memory {
+            if self.grid.rank() != 0
+                || operands.iter().any(|s| matches!(s.placement, Placement::Blocked { .. }))
+            {
+                return Err(KernelError::Memory(
+                    "checked memory requires an empty grid and whole operands".into(),
+                ));
+            }
+            let roots: Vec<Value> = (0..next_arg).map(|i| func.argument(&ctx, i)).collect();
+            let aliases: Vec<(usize, usize)> = self
+                .aliases
+                .iter()
+                .map(|&(i, o)| {
+                    (self.prefetch.len() + i, self.prefetch.len() + self.inputs.len() + o)
+                })
+                .collect();
+            crate::memory_check::verify(&ctx, block, &roots, &aliases)?;
         }
         let ret = ReturnOp::new(&mut ctx, vec![]);
         ret.get_operation().insert_at_back(block, &ctx);
@@ -627,7 +678,7 @@ impl KernelDef {
     }
 }
 
-fn smem_ref(ctx: &Context, value: mosaic_ir::pliron::value::Value, array: &TensorSpec) -> SmemRef {
+fn smem_ref(ctx: &Context, value: Value, array: &TensorSpec) -> SmemRef {
     SmemRef {
         value,
         dtype: array.dtype,
