@@ -19,6 +19,14 @@ pub enum Error {
     /// usually because the plugin implements an older API version.
     #[error("PJRT plugin does not implement {0}")]
     MissingFunction(&'static str),
+    /// A profiler extension call failed.
+    #[error("{function} failed: {message}")]
+    Profiler {
+        /// The failing profiler call.
+        function: &'static str,
+        /// The message supplied by the plugin.
+        message: String,
+    },
     /// A PJRT call failed.
     #[error("{function} failed ({code}): {message}")]
     Pjrt {

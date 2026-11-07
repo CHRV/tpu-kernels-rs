@@ -8,7 +8,9 @@
 //!
 //! ```text
 //! serve DIR [--requests 32] [--tokens 64] [--max-len 1024] [--every 0] [--f32]
-//!           [--slots 32] [--mega] [--mega-only] [--cores N [--xla-sum | --ordered-sum]]
+//!           [--slots 32] [--mega] [--mega-only] [--profile-mega FILE]
+//!           [--profile-steps 3] [--profile-compute]
+//!           [--cores N [--xla-sum | --ordered-sum]]
 //! ```
 //!
 //! With `--every K`, a new request is submitted every `K` steps instead of
@@ -24,7 +26,7 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use qwen35::{Completion, CoreSum, GenerateOptions, Model, Numerics, Request, Server, Tokenizer};
-use tpu_runtime::Runtime;
+use tpu_runtime::{Profiler, Runtime};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -59,17 +61,32 @@ fn serve(
     requests: &[Request],
     every: usize,
     sequential: (usize, Duration),
+    profile: Option<(&Runtime, &str, usize, bool)>,
 ) -> Result<Vec<Completion>, Failure> {
     let started = Instant::now();
     let mut pending = requests.iter().cloned();
     let mut completions = Vec::new();
     let (mut steps, mut busy, mut batch_sizes) = (0usize, Duration::ZERO, 0usize);
+    let (mut decode_busy, mut decode_steps) = (Duration::ZERO, 0usize);
+    let mut profiler = None;
+    let mut captured = false;
     if every == 0 {
         for request in pending.by_ref() {
             server.submit(request)?;
         }
     }
     while !server.is_idle() || pending.len() > 0 {
+        // One step admits the prompts and warms the decode before capturing.
+        if steps == 1
+            && let Some((runtime, _, _, compute)) = profile
+        {
+            let options = if compute {
+                Profiler::compute_and_sync_options()
+            } else {
+                Profiler::default_options().to_vec()
+            };
+            profiler = Some(runtime.plugin().start_profiler(&options)?);
+        }
         if every > 0
             && steps.is_multiple_of(every)
             && let Some(request) = pending.next()
@@ -78,10 +95,34 @@ fn serve(
         }
         let step = Instant::now();
         let finished = server.step()?;
-        busy += step.elapsed();
+        let duration = step.elapsed();
+        busy += duration;
+        if steps > 0 {
+            decode_busy += duration;
+            decode_steps += 1;
+        }
         batch_sizes += server.active() + finished.len();
         completions.extend(finished);
         steps += 1;
+        if let Some((_, path, count, _)) = profile
+            && steps == count + 1
+        {
+            let trace = profiler.take().ok_or("profiler was not started")?.finish()?;
+            if trace.is_empty() {
+                return Err("profiler returned an empty trace".into());
+            }
+            std::fs::write(path, &trace)?;
+            println!("profile: wrote {} bytes to {path} ({count} decode steps)", trace.len());
+            captured = true;
+        }
+    }
+    if profile.is_some() && !captured {
+        return Err("not enough decode steps for the requested profile".into());
+    }
+    if profile.is_some() {
+        println!(
+            "{label}: profiling and trace collection affect timing; benchmark separately without --profile-mega"
+        );
     }
     let elapsed = started.elapsed();
     let tokens: usize = completions.iter().map(|c| c.tokens.len()).sum();
@@ -99,6 +140,12 @@ fn serve(
         milliseconds(busy) / steps as f64,
         batch_sizes as f64 / steps as f64
     );
+    if decode_steps > 0 {
+        println!(
+            "{label}: after first step: {decode_steps} steps, {:.3} ms/step (host elapsed)",
+            milliseconds(decode_busy) / decode_steps as f64
+        );
+    }
     if let (Some(median), Some(max)) = (first.get(first.len() / 2), first.last()) {
         println!("{label}: time to first token: median {median:.0} ms, max {max:.0} ms");
     }
@@ -144,6 +191,19 @@ fn run() -> Result<bool, Failure> {
     let started = Instant::now();
     let cores = flag(&args, "--cores", 1);
     let runtime = Runtime::from_env()?.with_cores(cores)?;
+    let profile_path = args
+        .iter()
+        .position(|a| a == "--profile-mega")
+        .map(|i| args.get(i + 1).ok_or("--profile-mega requires a file path"))
+        .transpose()?;
+    if profile_path.is_some() && !mega {
+        return Err("--profile-mega requires --mega or --mega-only".into());
+    }
+    let profile_steps = flag(&args, "--profile-steps", 3usize);
+    if profile_steps == 0 || profile_steps >= usize::MAX - 1 {
+        return Err("invalid --profile-steps".into());
+    }
+    let profile_runtime = runtime.clone();
     let sum = if args.iter().any(|a| a == "--xla-sum") {
         CoreSum::AllReduce
     } else if args.iter().any(|a| a == "--ordered-sum") {
@@ -184,14 +244,16 @@ fn run() -> Result<bool, Failure> {
     let measured = (sequential_tokens, sequential);
     if !mega_only {
         let server = Server::with_slots(&model, slots)?;
-        let completions = serve("batched", server, &requests, every, measured)?;
+        let completions = serve("batched", server, &requests, every, measured, None)?;
         passed &= matching("batched", &completions, &alone) == completions.len() || cores > 1;
     }
     if mega {
         let started = Instant::now();
         let server = Server::mega_with_slots(&model, slots)?;
         println!("megakernel compiled in {:.1}s", started.elapsed().as_secs_f32());
-        let completions = serve("megakernel", server, &requests, every, measured)?;
+        let compute = args.iter().any(|a| a == "--profile-compute");
+        let profile = profile_path.map(|p| (&profile_runtime, p.as_str(), profile_steps, compute));
+        let completions = serve("megakernel", server, &requests, every, measured, profile)?;
         passed &= matching("megakernel", &completions, &alone) == completions.len();
     }
     Ok(passed)

@@ -25,6 +25,7 @@ pub use mosaic_export::ExportOptions;
 use mosaic_export::{ExportError, export};
 pub use tpu_hlo::{Graph, GraphError, Groups, MosaicCall, ReduceOp, Value};
 use tpu_kernel::{Kernel, OperandSpec};
+pub use tpu_pjrt::Profiler;
 use tpu_pjrt::{Client, CompileOptions, Device, LoadedExecutable, Plugin};
 use tpu_types::{HostArray, TensorSpec};
 

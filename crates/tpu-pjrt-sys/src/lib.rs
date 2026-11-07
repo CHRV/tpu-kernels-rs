@@ -1,6 +1,6 @@
 //! Raw FFI bindings to the PJRT C API.
 //!
-//! `bindings.rs` is generated from `include/pjrt_c_api.h` (vendored from
+//! `bindings.rs` is generated from `include/pjrt_bindings.h` (vendored from
 //! `openxla/xla`, `xla/pjrt/c/pjrt_c_api.h`) by
 //! `scripts/regen-pjrt-bindings.sh`. Regenerate it instead of editing it.
 //!

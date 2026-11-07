@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # Regenerates crates/tpu-pjrt-sys/src/bindings.rs from the vendored PJRT C API
-# header. Needs `bindgen` (cargo install bindgen-cli) and libclang. The output
+# headers, including the profiler extension. Needs `bindgen` (cargo install
+# bindgen-cli) and libclang. The output
 # is committed so that normal builds need neither.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 crate="$root/crates/tpu-pjrt-sys"
 
-bindgen "$crate/include/pjrt_c_api.h" \
+bindgen "$crate/include/pjrt_bindings.h" \
   --allowlist-type 'PJRT_.*' \
+  --allowlist-type 'PLUGIN_Profiler.*' \
   --allowlist-var 'PJRT_.*' \
+  --allowlist-var 'PLUGIN_Profiler.*' \
   --allowlist-function 'GetPjrtApi' \
   --default-enum-style newtype \
   --constified-enum '_bindgen_ty_.*' \

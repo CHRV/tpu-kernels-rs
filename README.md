@@ -118,6 +118,58 @@ be inspected, so use an absolute plugin path. Keep the plugin file unchanged
 while a runtime is alive. The fingerprint is computed when caching is enabled;
 it is not an integrity check for untrusted cache files.
 
+### TPU profiling
+
+`Plugin::start_profiler(Profiler::default_options())` starts an optional PJRT
+device trace. Wait for every relevant device output before calling `finish()`;
+it returns serialized XSpace protobuf bytes. This captures the plugin's device
+trace rather than TorchTPU's complete CPU/Python tracing session. A plugin
+without the profiler extension returns `MissingFunction`. Profiling can change
+timings; benchmark separately with tracing disabled.
+
+For a minimal kernel, place a capture where XProf can discover it:
+
+```sh
+mkdir -p /tmp/tpu-traces/plugins/profile/run1
+cargo run --release -p tpu-runtime --example profile -- \
+  /tmp/tpu-traces/plugins/profile/run1/worker.xplane.pb
+xprof --logdir /tmp/tpu-traces
+```
+
+The example warms the kernel and waits for each output before ending the trace.
+XProf is only needed to inspect the result, not to run the Rust program. Device
+events and detailed counters vary with the libtpu version and TPU generation;
+the example does not enable hardware counter sampling. Multi-host capture and
+CPU-side TraceMe correlation are not implemented here.
+The example was exercised on a Colab v5e on 2026-11-07: the captured XSpace
+contained `/device:TPU:0` with 20 events and the `profile_double_module` name.
+This checks device capture, not attribution inside a fused kernel or accuracy
+of hardware counters.
+
+To capture Qwen3.5's megakernel (bf16 checkpoint, one chip), add
+`--mega-only --profile-mega /tmp/mega.xplane.pb` to `qwen35`'s `serve`
+example. After prompt admission and one warm-up step, the capture covers three
+decode steps (`--profile-steps` changes this). `--profile-compute` requests
+compute and synchronization events. Throughput printed
+while tracing is not an uninstrumented benchmark. Put the file under an XProf
+`plugins/profile/<run>/` directory to view it.
+
+For optional low-level custom-call investigation, set
+`LIBTPU_INIT_ARGS=--xla_xprof_register_llo_debug_info=true` before starting the
+process, and compile the kernel again. With a compatible libtpu, also adding
+`--xla_xprof_enable_custom_call_tracing=true` instruments execution inside the
+kernel. Verify flag support in the installed libtpu first: unknown flags can
+abort the process. Use a separate compilation cache (or disable it), capture
+only a few steps and check for dropped events; instrumentation may distort
+timings. `xprof >= 2.24` provides `get_kernel_stats` and `get_llo_analysis`.
+On v5e, LLO information is distinct from the fine-grained periodic hardware
+counters supported on TPU7x and later. See
+<https://openxla.org/xprof/custom_call_profiling>.
+On a Colab v5e on 2026-11-07, four requests of 16 tokens with four slots
+produced a trace containing `decode_step_module` and 1,394 TPU events; all four
+completions matched the requests run individually. This validates capture of
+the megakernel, not timing accuracy under profiler overhead.
+
 For the existing remote runners:
 
 ```sh
