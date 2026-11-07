@@ -1,15 +1,18 @@
-//! Conservative validation of straight-line memory operations after authoring.
+//! Conservative validation of bounded memory operations after authoring.
 //!
 //! Inspecting final IR also catches low-level helpers that bypass the ordinary
-//! DMA builders. Unknown memory operations and nested regions fail closed.
+//! DMA builders. Unknown memory operations and unbounded control flow fail closed.
 use std::collections::HashMap;
 
 use mosaic_ir::attr_names;
 use mosaic_ir::attributes::TypedIntAttr;
 use mosaic_ir::dialects::stablehlo::mlir_op_name;
 use mosaic_ir::pliron::basic_block::BasicBlock;
+use mosaic_ir::pliron::builtin::attributes::BoolAttr;
+use mosaic_ir::pliron::builtin::types::IntegerType;
 use mosaic_ir::pliron::context::{Context, Ptr};
 use mosaic_ir::pliron::linked_list::ContainsLinkedList;
+use mosaic_ir::pliron::operation::Operation;
 use mosaic_ir::pliron::r#type::Typed;
 use mosaic_ir::pliron::value::Value;
 use mosaic_ir::types::{MemRefType, VectorType};
@@ -21,7 +24,7 @@ fn fail(message: impl Into<String>) -> KernelError {
     KernelError::Memory(message.into())
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Region {
     root: Value,
     // Half-open coordinates in the original allocation, retaining squeezed axes.
@@ -50,10 +53,9 @@ impl Region {
         Ok(view)
     }
 }
+#[derive(Clone, PartialEq, Eq)]
 struct Transfer {
-    semaphore: Value,
-    source: Value,
-    target: Value,
+    semaphore: Region,
     read: Region,
     write: Region,
 }
@@ -118,16 +120,134 @@ pub(crate) fn verify(
         }
         dst.root = src.root;
     }
-    let mut known = HashMap::new();
-    let mut active: Vec<Transfer> = Vec::new();
+    let mut state = State { views, known: HashMap::new(), active: Vec::new() };
+    let mut budget = 100_000;
+    execute(ctx, block, &mut state, &mut budget, 0)?;
+    if !state.active.is_empty() {
+        return Err(fail("DMA lease remains outstanding"));
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct State {
+    views: HashMap<Value, Region>,
+    known: HashMap<Value, i64>,
+    active: Vec<Transfer>,
+}
+fn assign(state: &mut State, value: Value, constant: Option<i64>) {
+    state.known.remove(&value);
+    if let Some(n) = constant {
+        state.known.insert(value, n);
+    }
+}
+fn integer_attr(op: Ptr<Operation>, ctx: &Context) -> Option<i64> {
+    op.deref(ctx)
+        .attributes
+        .0
+        .get(&attr_names::PREDICATE)
+        .and_then(|a| a.downcast_ref::<TypedIntAttr>())
+        .map(|a| a.value())
+}
+
+// Exact bounded interpretation of index/control values; vectors remain unknown.
+// It verifies each iteration but never unrolls or changes the emitted program.
+fn execute(
+    ctx: &Context,
+    block: Ptr<BasicBlock>,
+    state: &mut State,
+    budget: &mut usize,
+    depth: usize,
+) -> Result<Vec<Option<i64>>> {
+    if depth > 64 {
+        return Err(fail("control-flow nesting exceeds check budget"));
+    }
+
     for op in block.deref(ctx).iter(ctx) {
         let operation = op.deref(ctx);
         let name = mlir_op_name(op, ctx);
         let args: Vec<Value> = operation.operands().collect();
         let results: Vec<Value> = operation.results().collect();
+        if *budget == 0 {
+            return Err(fail("bounded control-flow check budget exhausted"));
+        }
+        *budget -= 1;
+        for &value in &results {
+            state.known.remove(&value);
+            state.views.remove(&value);
+        }
+        if name == "scf.yield" {
+            return Ok(args.iter().map(|v| state.known.get(v).copied()).collect());
+        }
+        if name == "scf.for" {
+            let bounds = constants(&args[..3], &state.known)?;
+            let (mut i, end, step) = (bounds[0], bounds[1], bounds[2]);
+            if step <= 0 || bounds.iter().any(|n| i32::try_from(*n).is_err()) {
+                return Err(fail("loop bounds require positive step and signed i32 range"));
+            }
+            let body = operation
+                .get_region(0)
+                .deref(ctx)
+                .get_head()
+                .ok_or_else(|| fail("missing loop body"))?;
+            let mut carry: Vec<Option<i64>> =
+                args[3..].iter().map(|v| state.known.get(v).copied()).collect();
+            while i < end {
+                if *budget == 0 {
+                    return Err(fail("bounded control-flow check budget exhausted"));
+                }
+                *budget -= 1;
+                assign(state, body.deref(ctx).get_argument(0), Some(i));
+                for (n, &value) in carry.iter().enumerate() {
+                    assign(state, body.deref(ctx).get_argument(n + 1), value);
+                }
+                carry = execute(ctx, body, state, budget, depth + 1)?;
+                if carry.len() != results.len() {
+                    return Err(fail("invalid loop carry"));
+                }
+                i = i
+                    .checked_add(step)
+                    .filter(|n| i32::try_from(*n).is_ok())
+                    .ok_or_else(|| fail("loop induction overflow"))?;
+            }
+            for (&result, value) in results.iter().zip(carry) {
+                assign(state, result, value);
+            }
+            continue;
+        }
+        if name == "scf.if" {
+            let branches: Vec<_> = operation
+                .regions()
+                .map(|r| r.deref(ctx).get_head().ok_or_else(|| fail("missing conditional body")))
+                .collect::<Result<_>>()?;
+            if branches.len() != 2 {
+                return Err(fail("expected two branches"));
+            }
+            let values = if let Some(&condition) = state.known.get(&args[0]) {
+                execute(ctx, branches[usize::from(condition == 0)], state, budget, depth + 1)?
+            } else {
+                let mut then_state = state.clone();
+                let mut else_state = state.clone();
+                let lhs = execute(ctx, branches[0], &mut then_state, budget, depth + 1)?;
+                let rhs = execute(ctx, branches[1], &mut else_state, budget, depth + 1)?;
+                if then_state.active != else_state.active {
+                    return Err(fail("conditional branches leave different DMA leases"));
+                }
+                state.active = then_state.active;
+                lhs.iter().zip(rhs).map(|(&a, b)| if a == b { a } else { None }).collect()
+            };
+            if values.len() != results.len() {
+                return Err(fail("invalid conditional yield"));
+            }
+            for (&result, value) in results.iter().zip(values) {
+                assign(state, result, value);
+            }
+            continue;
+        }
         if operation.regions().next().is_some() {
             return Err(fail(format!("nested operation {name} requires a control-flow proof")));
         }
+        let State { views, known, active } = state;
         match name.as_str() {
             "arith.constant" => {
                 if let Some(attr) = operation
@@ -136,7 +256,56 @@ pub(crate) fn verify(
                     .get(&attr_names::VALUE)
                     .and_then(|a| a.downcast_ref::<TypedIntAttr>())
                 {
-                    known.insert(results[0], attr.value());
+                    let ty = results[0].get_type(ctx).deref(ctx);
+                    if ty.downcast_ref::<IntegerType>().is_some_and(|t| t.width() == 32)
+                        && i32::try_from(attr.value()).is_ok()
+                        || ty.downcast_ref::<mosaic_ir::types::IndexType>().is_some()
+                    {
+                        known.insert(results[0], attr.value());
+                    }
+                } else if let Some(attr) = operation
+                    .attributes
+                    .0
+                    .get(&attr_names::VALUE)
+                    .and_then(|a| a.downcast_ref::<BoolAttr>())
+                {
+                    known.insert(results[0], i64::from(bool::from(attr.clone())));
+                }
+            }
+            "arith.addi" | "arith.subi" | "arith.muli" | "arith.remsi" | "arith.divsi"
+            | "arith.cmpi" => {
+                if let (Some(&a), Some(&b)) = (known.get(&args[0]), known.get(&args[1])) {
+                    let n = match name.as_str() {
+                        "arith.addi" => a.checked_add(b),
+                        "arith.subi" => a.checked_sub(b),
+                        "arith.muli" => a.checked_mul(b),
+                        "arith.remsi" if a == i64::from(i32::MIN) && b == -1 => None,
+                        "arith.remsi" => a.checked_rem(b),
+                        "arith.divsi" => a.checked_div(b),
+                        _ => match integer_attr(op, ctx) {
+                            Some(0) => Some(i64::from(a == b)),
+                            Some(1) => Some(i64::from(a != b)),
+                            Some(2) => Some(i64::from(a < b)),
+                            Some(3) => Some(i64::from(a <= b)),
+                            Some(4) => Some(i64::from(a > b)),
+                            Some(5) => Some(i64::from(a >= b)),
+                            _ => None,
+                        },
+                    };
+                    // Only signed i32 arithmetic is interpreted; other types stay unknown.
+                    let ty = args[0].get_type(ctx).deref(ctx);
+                    if ty.downcast_ref::<IntegerType>().is_some_and(|t| t.width() == 32)
+                        && let Some(n) = n.filter(|n| i32::try_from(*n).is_ok())
+                    {
+                        known.insert(results[0], n);
+                    }
+                }
+            }
+            "arith.select" => {
+                if let Some(&condition) = known.get(&args[0])
+                    && let Some(&n) = known.get(&args[if condition != 0 { 1 } else { 2 }])
+                {
+                    known.insert(results[0], n);
                 }
             }
             "arith.index_cast" => {
@@ -163,13 +332,13 @@ pub(crate) fn verify(
                 }
             }
             "tpu.memref_slice" => {
-                let parent = lookup(&views, args[0])?;
+                let parent = lookup(views, args[0])?;
                 let dims = shape(ctx, results[0])?;
-                let offsets = constants(&args[1..], &known)?;
+                let offsets = constants(&args[1..], known)?;
                 views.insert(results[0], parent.cut(&offsets, &dims)?);
             }
             "tpu.memref_squeeze" => {
-                let mut parent = lookup(&views, args[0])?;
+                let mut parent = lookup(views, args[0])?;
                 let dims = shape(ctx, results[0])?;
                 let mut next = 0;
                 let mut axes = Vec::new();
@@ -192,42 +361,38 @@ pub(crate) fn verify(
                 if args.len() != 3 {
                     return Err(fail("remote DMA requires a peer authorization proof"));
                 }
-                let read = lookup(&views, args[0])?;
-                let write = lookup(&views, args[1])?;
+                let read = lookup(views, args[0])?;
+                let write = lookup(views, args[1])?;
                 if read.overlaps(&write) {
                     return Err(fail("DMA source overlaps its destination"));
                 }
-                access(&read, false, &active)?;
-                access(&write, true, &active)?;
-                if active.iter().any(|t| t.semaphore == args[2]) {
+                access(&read, false, active)?;
+                access(&write, true, active)?;
+                let semaphore = lookup(views, args[2])?;
+                if active.iter().any(|t| t.semaphore.overlaps(&semaphore)) {
                     return Err(fail("DMA semaphore reused before wait"));
                 }
-                active.push(Transfer {
-                    semaphore: args[2],
-                    source: args[0],
-                    target: args[1],
-                    read,
-                    write,
-                });
+                active.push(Transfer { semaphore, read, write });
             }
             "tpu.wait_dma2" => {
                 if args.len() != 3 {
                     return Err(fail("remote wait is outside checked subset"));
                 }
+                let semaphore = lookup(views, args[0])?;
+                let read = lookup(views, args[1])?;
+                let write = lookup(views, args[2])?;
                 let index = active
                     .iter()
-                    .position(|t| {
-                        t.semaphore == args[0] && t.source == args[1] && t.target == args[2]
-                    })
+                    .position(|t| t.semaphore == semaphore && t.read == read && t.write == write)
                     .ok_or_else(|| fail("wait does not match an outstanding DMA"))?;
                 active.remove(index);
             }
             "vector.load" | "tpu.vector_store" | "memref.load" | "memref.store" => {
                 let write = matches!(name.as_str(), "tpu.vector_store" | "memref.store");
                 let mem = usize::from(write);
-                let parent = lookup(&views, args[mem])?;
+                let parent = lookup(views, args[mem])?;
                 let rank = parent.axes.len();
-                let offsets = constants(&args[mem + 1..mem + 1 + rank], &known)?;
+                let offsets = constants(&args[mem + 1..mem + 1 + rank], known)?;
                 let dims = if name.starts_with("memref.") {
                     vec![1; rank]
                 } else {
@@ -238,7 +403,7 @@ pub(crate) fn verify(
                         .shape()
                         .to_vec()
                 };
-                access(&parent.cut(&offsets, &dims)?, write, &active)?;
+                access(&parent.cut(&offsets, &dims)?, write, active)?;
             }
             _ => {
                 // Register-only computations cannot touch allocations. Fail closed
@@ -259,8 +424,5 @@ pub(crate) fn verify(
             }
         }
     }
-    if !active.is_empty() {
-        return Err(fail("DMA lease remains outstanding"));
-    }
-    Ok(())
+    Ok(Vec::new())
 }

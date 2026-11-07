@@ -110,7 +110,10 @@ fn self_copy_and_alias_copy_rejected() {
 fn dynamic_bounds_are_rejected() {
     rejected(
         kernel().build(|k, a| {
-            let offset = k.iadd(0, 0);
+            let x = a.take_vmem(1)?;
+            let tile = k.zeros_like(&x)?;
+            let tile = k.cast(tile, tpu_kernel::DType::S32)?;
+            let offset = k.extract_int(tile, &[0, 0])?;
             let src = a.hbm_input(0)?.at([Ix::ds(offset, 8)]);
             let x = a.take_vmem(0)?;
             let s = a.take_semaphore(2)?;
@@ -143,7 +146,7 @@ fn nested_regions_and_grids_require_separate_proofs() {
     rejected(kernel().grid(Grid::new([2])).build(|_, _| Ok(())), "empty grid");
     rejected(
         kernel().build(|k, _| {
-            k.fori_loop(0, 2, (), |_, _, ()| Ok(()))?;
+            k.run_scoped(&[], |_, _| Ok(()))?;
             Ok(())
         }),
         "control-flow",
@@ -222,5 +225,151 @@ fn squeezed_aliases_retain_allocation_coordinates() {
                 Ok(())
             }),
         "overlaps",
+    );
+}
+
+#[test]
+fn loop_offsets_alignment_and_last_iteration_bounds() {
+    for (steps, success) in [(2, true), (3, false)] {
+        let result = kernel().build(|k, a| {
+            let src = a.hbm_input(0)?;
+            let mut buf = Some(a.take_vmem(0)?);
+            let mut sem = Some(a.take_semaphore(2)?);
+            k.fori_loop(0, steps, (), |k, i, ()| {
+                let start = k.imul(i, 8);
+                let start = k.multiple_of(start, 8);
+                let dma = k.copy_in(
+                    src.at([Ix::ds(start, 8)]),
+                    buf.take().unwrap(),
+                    sem.take().unwrap(),
+                )?;
+                let (b, s) = k.wait(dma);
+                buf = Some(b);
+                sem = Some(s);
+                Ok(())
+            })?;
+            Ok(())
+        });
+        if success {
+            assert!(result.is_ok(), "{:?}", result.err());
+        } else {
+            rejected(result, "outside");
+        }
+    }
+}
+
+#[test]
+fn scalar_carries_follow_every_iteration_and_overflow_is_not_a_proof() {
+    for overflow in [false, true] {
+        rejected(
+            kernel().build(|k, a| {
+                let start = k.constant(if overflow { i32::MAX } else { 0 });
+                let start = k.fori_loop(0, 3, start, |k, _, offset| Ok(k.iadd(offset, 8)))?;
+                let x = a.take_vmem(0)?;
+                let sem = a.take_semaphore(2)?;
+                let dma = k.copy_in(a.hbm_input(0)?.at([Ix::ds(start, 8)]), x, sem)?;
+                let _ = k.wait(dma);
+                Ok(())
+            }),
+            if overflow { "dynamic index" } else { "outside" },
+        );
+    }
+}
+
+#[test]
+fn budget_limits_large_loops() {
+    rejected(
+        kernel().build(|k, _| {
+            k.fori_loop(0, i32::MAX, (), |_, _, ()| Ok(()))?;
+            Ok(())
+        }),
+        "budget exhausted",
+    );
+}
+
+#[test]
+fn unknown_condition_checks_both_branches() {
+    for bad in [false, true] {
+        let result = Kernel::builder("branches")
+            .checked_memory()
+            .input(OperandSpec::smem(spec::s32([1])))
+            .output(OperandSpec::vmem(spec::f32([8, 128])))
+            .build(|k, a| {
+                let flag = k.smem_load(&a.smem_input(0)?, &[0.into()])?;
+                let cond = k.eq(flag, 0);
+                let out = a.output(0)?;
+                let zero = k.zeros_like(&out)?;
+                k.when_else(
+                    cond,
+                    |k| k.store(&out, zero),
+                    |k| {
+                        let offset = k.constant(if bad { 1 } else { 0 });
+                        k.store(&out.at([Ix::ds(offset, 8)]), zero)
+                    },
+                )
+            });
+        if bad {
+            rejected(result, "outside");
+        } else {
+            assert!(result.is_ok(), "{:?}", result.err());
+        }
+    }
+}
+
+#[test]
+fn semaphore_aliases_are_canonicalized() {
+    rejected(
+        Kernel::builder("semaphore_alias")
+            .checked_memory()
+            .input(OperandSpec::hbm(spec::f32([8, 128])))
+            .scratch(ScratchSpec::Vmem(spec::f32([8, 128])))
+            .scratch(ScratchSpec::Vmem(spec::f32([8, 128])))
+            .scratch(ScratchSpec::DmaSemaphoreGrid(vec![2]))
+            .build(|k, a| {
+                let grid = a.take_dma_semaphore_grid(2)?;
+                let s = k.dma_semaphore_grid_at(&grid, &[0.into()])?;
+                let t = k.dma_semaphore_grid_at(&grid, &[0.into()])?;
+                let x = a.take_vmem(0)?;
+                let y = a.take_vmem(1)?;
+                let src = a.hbm_input(0)?;
+                let first = k.copy_in(src, x, s)?;
+                let second = k.copy_in(src, y, t)?;
+                let _ = k.wait(first);
+                let _ = k.wait(second);
+                Ok(())
+            }),
+        "semaphore reused",
+    );
+}
+
+#[test]
+fn stream_prefetch_retains_source_lease() {
+    rejected(
+        Kernel::builder("stream_conflict")
+            .checked_memory()
+            .input(OperandSpec::hbm(spec::f32([32, 128])))
+            .output(OperandSpec::hbm(spec::f32([32, 128])))
+            .alias(0, 0)
+            .scratch(ScratchSpec::Vmem(spec::f32([2, 8, 128])))
+            .scratch(ScratchSpec::DmaSemaphores(2))
+            .scratch(ScratchSpec::DmaSemaphore)
+            .build(|k, a| {
+                let src = a.hbm_input(0)?;
+                let dst = a.hbm_output(0)?;
+                let slots = a.take_vmem(0)?;
+                let sems = a.take_semaphores(1)?;
+                let mut extra = Some(a.take_semaphore(2)?);
+                let _ = k.stream_in(src, slots, sems, (), |k, _, _, ()| {
+                    let dma = k.copy_hbm(
+                        src.at([Ix::ds(0, 8)]),
+                        dst.at([Ix::ds(8, 8)]),
+                        extra.take().unwrap(),
+                    )?;
+                    extra = Some(k.wait_hbm(dma));
+                    Ok(())
+                })?;
+                Ok(())
+            }),
+        "conflicts",
     );
 }

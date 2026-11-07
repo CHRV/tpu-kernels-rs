@@ -1183,6 +1183,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "tpu-dsl"
+version = "0.1.0"
+dependencies = [
+ "mosaic-export",
+ "serde_json",
+ "syn 2.0.119",
+ "thiserror",
+ "tpu-dsl-macros",
+ "tpu-kernel",
+ "tpu-runtime",
+ "tpu-types",
+]
+
+[[package]]
+name = "tpu-dsl-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "tpu-hlo"
 version = "0.1.0"
 dependencies = [

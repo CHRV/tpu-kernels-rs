@@ -18,6 +18,7 @@ const CHUNK: i64 = 8;
 
 fn build_kernel() -> Result<Kernel, KernelError> {
     Kernel::builder("double_buffer")
+        .checked_memory()
         .input(OperandSpec::hbm(spec::f32([ROWS, COLS])))
         .output(OperandSpec::vmem(spec::f32([ROWS, COLS])))
         .output(OperandSpec::vmem(spec::f32([CHUNK, COLS])))

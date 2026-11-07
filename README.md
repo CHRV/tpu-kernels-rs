@@ -22,6 +22,7 @@ tpu-kernel → mosaic-ir → mosaic-export → tpu-hlo → tpu-pjrt → libtpu.s
 | `tpu-types` | Tensor specifications, dtypes and host arrays |
 | `mosaic-ir` | pliron operations, types and attributes for Mosaic |
 | `mosaic-export` | Versioned, generic Mosaic MLIR text |
+| `tpu-dsl` / `tpu-dsl-macros` | Restricted Rust syntax lowering to checked Mosaic kernels |
 | `tpu-kernel` | Typed kernel authoring, tiles, slicing, DMAs and collectives |
 | `tpu-hlo` | StableHLO custom calls and graphs of kernels and collectives |
 | `tpu-pjrt-sys` | Generated PJRT C bindings |
@@ -35,6 +36,28 @@ tpu-kernel → mosaic-ir → mosaic-export → tpu-hlo → tpu-pjrt → libtpu.s
 
 The execution stack does not depend on pliron. Kernels and programs can be
 lowered and inspected without a TPU or an installed `libtpu.so`.
+
+## Rust kernel DSL
+
+The initial DSL describes whole static f32 VMEM tiles and produces a `Kernel`
+that the runtime can lower or execute:
+
+```rust
+use tpu_dsl::kernel;
+#[kernel]
+fn square(x: Input<16, 128>, out: Output<16, 128>) {
+    let value = load(x);
+    store(out, value * value);
+}
+let kernel = square()?;
+# Ok::<(), tpu_dsl::KernelError>(())
+```
+
+Run `cargo run -p tpu-dsl --example kernels -- --emit-mosaic` to emit its
+Mosaic without a TPU. See [the DSL guide](crates/tpu-dsl/README.md) for the
+supported syntax and execution example. The experimental
+[compiler translation validator](formal/compiler-validation.md) checks a
+narrow binary-arithmetic subset against actual emitted Mosaic using Lean.
 
 ## Start without a TPU
 
@@ -356,11 +379,15 @@ startup costs, methodology and per-request data.
 - There is no automatic hardware or full-model numerical test in public CI.
 
 Use `Kernel::builder("name").checked_memory()` to check static bounds and
-DMA read/write leases in straight-line kernels with an empty grid. This
-opt-in subset tracks declared aliases and rejects dynamic indices, unproved
-alignment annotations, nested regions and remote operations. The
+DMA read/write leases in kernels with an empty grid. This opt-in subset
+tracks declared aliases, bounded loops, conditions and double-buffered
+streams. It rejects unknown indices, unproved alignment annotations,
+unsupported regions and remote operations. Try
+`cargo run -p tpu-runtime --example checked_matmul -- --emit`. The
 [Lean/TLA+ model and checker scope](formal/README.md) explain the caller
 assumptions and remaining obligations; hardware isolation is not established.
+The [safe/unsafe audit](formal/safety-audit.md) classifies accelerator operations
+and records additional Lean proofs and concrete low-level guard findings.
 
 For implementation conventions, new-operation acceptance checks and remote
 hardware workflows, read [AGENTS.md](AGENTS.md). Read

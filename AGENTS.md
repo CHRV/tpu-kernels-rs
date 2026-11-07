@@ -23,6 +23,8 @@ tpu-kernel ──► mosaic-ir ──► mosaic-export ──► tpu-hlo ──�
 | `tpu-pjrt` | safe PJRT wrapper: plugin, client, buffers, executables | tpu-pjrt-sys, tpu-types |
 | `mosaic-ir` | pliron ops/types/attrs mirroring MLIR (`func`, `arith`, `math`, `scf`, `vector`, `tpu`) | tpu-types |
 | `mosaic-export` | pliron module → `stable_mosaic.`-prefixed generic MLIR | mosaic-ir |
+| `tpu-dsl` | restricted Rust syntax for checked Mosaic kernels | tpu-dsl-macros, tpu-kernel, tpu-types |
+| `tpu-dsl-macros` | procedural macro lowering the TPU DSL | none (leaf) |
 | `tpu-kernel` | Kiln-shaped authoring API (`Kernel`, `Ref`, `Tile`) | mosaic-ir, tpu-types |
 | `tpu-runtime` | `lower` / `lower_call` (no TPU), `Runtime::compile` / `run`, `compile_graph` (programs), `with_cores` / `upload_shards` and `compile_replicated` / `run_replicated` for several cores, and `DeviceArray` / `run_device` for arrays that stay in TPU memory | all of the above |
 | `tpu-transformer-kernels` | shared transformer TPU primitives (qwen35 compatibility exports); Flash options preserve original quantized parameters | tpu-kernel, tpu-types |

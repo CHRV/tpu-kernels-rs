@@ -52,7 +52,7 @@ must justify that assumption, including aliases between views.
   A countermodel permits cross-owner ICI access even with a sound host policy.
   This is a logical independence result, not a hardware vulnerability test.
 
-The file prints the axiom dependencies of 12 results. All checked without
+The file prints the axiom dependencies of 14 results. All checked without
 `sorry` or custom axioms; some use Lean's standard `propext`, `Quot.sound`
 and `Classical.choice`. There is no automatic translation from Rust to Lean.
 
@@ -99,8 +99,9 @@ execution-time work. The ordinary low-level API remains available.
 
 The checker tracks allocation identities (including `KernelDef::alias`),
 rectangular static regions in allocation coordinates, and pending transfers.
-It supports straight-line local HBM/VMEM/SMEM DMAs, static slices and squeezes,
-vector/scalar loads and stores, and register computations. Sources acquire
+It supports local HBM/VMEM/SMEM DMAs, static slices and squeezes,
+vector/scalar loads and stores, register computations, bounded loops,
+conditions and the `stream_in` double-buffering helper. Sources acquire
 shared read leases; destinations acquire exclusive write leases until the
 matching semaphore/source/destination wait. This also checks SMEM accesses
 through copied handles. A transfer cannot overlap its own source/destination.
@@ -110,14 +111,27 @@ products must fit a conservative `i32::MAX / 8` element bound. Regions are
 tracked in element coordinates under the existing dense same-type layout
 contract, not arbitrary byte-strided or reinterpreted views. Alignment
 annotations are accepted only when their scalar operand is a known constant
-and a positive divisor divides it exactly. Dynamic indices, even mathematically
-constant arithmetic not propagated by the checker, are rejected.
+and a positive divisor divides it exactly. Indices that cannot be reduced by
+the checker, including unsupported scalar arithmetic, are rejected. Loop induction and
+carried scalar values are evaluated exactly, as are supported signed i32
+addition, subtraction, multiplication, division, remainder, comparisons and
+selects. Overflow prevents the result from being used as a proof. Every
+visited offset must be in bounds and each alignment annotation divisible.
 
-This first subset requires an empty grid and no blocked operands. All nested
-regions (loops, conditionals, scoped allocations, pipelines), unknown memory
-operations, remote DMAs and remote synchronization are rejected. This prevents
-assuming that a single authoring traversal proves concurrent or repeated
-execution safe. Host RAM is not an operand space of this checker.
+The subset requires an empty grid and no blocked operands. For a loop with
+known bounds and positive step, checking visits every iteration and preserves
+pending DMA leases across iterations. It tracks semaphores by allocation and
+coordinates, so reconstructing a slice cannot bypass its outstanding lease.
+A known condition selects its actual branch; an unknown condition checks both
+branches and requires equal outgoing DMA leases, retaining a yielded constant
+only when both branches agree. Checks are limited to 100,000 operation/iteration
+visits and nesting depth 64; exceeding either limit is a rejection, not an
+assumed success. These checks do not unroll or rewrite the emitted TPU loops.
+
+Other nested regions (scoped allocations and `emit_pipeline`), unknown memory
+operations, remote DMAs and synchronization remain rejected. Runtime-loaded
+indices, runtime loop bounds and dynamic allocation shapes remain unsupported.
+Host RAM is not an operand space of this checker.
 
 Callers must supply independent allocations unless an alias is declared,
 use handles from the current kernel, and initialize all data before reading
@@ -130,7 +144,15 @@ of the modeled obligations, not the full Lean/TLA+ specification.
 Run its integration tests with `cargo test -p tpu-kernel --test memory_check`.
 They exercise overlapping/disjoint writes, shared reads, release at wait,
 input/output aliases, self-copies, SMEM accesses, sliced/squeezed views,
-dynamic indices, alignment promises, and rejection of remote/control-flow cases.
+unknown indices, alignment promises, bounded loops and carries, unknown
+conditional branches, late-iteration bounds errors, arithmetic overflow,
+semaphore aliases, prefetch source conflicts and check-budget exhaustion.
+`crates/tpu-runtime/examples/checked_matmul.rs` computes A[128,512] times
+B[512,128], streaming B through two 128-row slots while multiplying the
+current block. `double_buffer.rs` also enables the checker. Both pass the
+real Mosaic verifier locally. The new Lean lemmas prove the mathematical
+per-tile bound and distinction of alternating slots; they do not prove that
+our Rust interpreter implements Lean's semantics.
 
 ## Remaining obligations for the Rust DSL
 
@@ -138,7 +160,7 @@ dynamic indices, alignment promises, and rejection of remote/control-flow cases.
 |---|---|
 | [`VmemBuffer`](../crates/tpu-kernel/src/values.rs) is owned by a pending DMA | Preserve that ownership through every DSL lowering |
 | `HbmRef` is `Copy`, `HbmView` is cloneable; checked IR analysis now tracks static regions for [`copy_in` / `copy_out` / `copy_hbm`](../crates/tpu-kernel/src/builder.rs) | Extend static same-type region analysis to dynamic ranges and arbitrary layouts |
-| [`resolve`](../crates/tpu-kernel/src/slicing.rs) checks static windows; checked mode rejects dynamic indices | Prove dynamic bounds or emit checks, including nonnegative indices and arithmetic overflow |
+| [`resolve`](../crates/tpu-kernel/src/slicing.rs) checks static windows; checked mode rejects unknown indices | Prove dynamic bounds or emit checks, including nonnegative indices and arithmetic overflow |
 | `multiple_of` is an unchecked promise in the ordinary API; checked mode verifies constant divisibility | Add witnesses for symbolic alignment |
 | [`remote.rs`](../crates/tpu-kernel/src/remote.rs) exposes peer operations | Carry authorization for the destination allocation and peer; a valid peer ID alone is not a tenant policy |
 
@@ -174,9 +196,36 @@ runner does not install tools. TLC needs permission to open a local RMI
 socket even for this standalone check; a sandbox denying sockets prevents
 the model checker from starting. No distributed workers or TPU are used.
 
-Implementation validation: `cargo test --workspace` passed, the final
-`tpu-kernel` suite includes 11 memory-policy integration tests and the
+Implementation validation: `cargo test --workspace -j 1` passed, the final
+`tpu-kernel` suite includes 17 memory-policy integration tests and the
 `checked_memory` documentation example, and
 `cargo clippy --workspace --all-targets` passed without diagnostics from the
-new code. No hardware run was performed: this change validates authoring IR
-without changing its operations or the exporter.
+new code. The checker validates authoring IR without changing its operations or the
+exporter. `scripts/verify-examples.sh` verified every `tpu-runtime` example
+(including `checked_matmul` and `double_buffer`) and both KV scatter variants;
+the subsequent Qwen stage was stopped during expensive CPU reference
+construction. The entire script is therefore not reported as passed.
+Hardware validation of the new examples is recorded below.
+
+On 2026-11-07, `colab new --tpu v5e1 -s checked-memory` failed with
+`Service Unavailable`. A subsequent `colab sessions` reported no active
+sessions. Numerical validation of `checked_matmul` on TPU remains pending.
+When capacity is available, run:
+
+```sh
+colab new --tpu v5e1 -s checked-memory
+scripts/colab-run-example.sh checked-memory tpu-runtime "checked_matmul double_buffer"
+colab stop -s checked-memory
+```
+
+See the [safe/unsafe accelerator audit](safety-audit.md) for a source-level
+classification, 14 additional Lean results in `TPUSafety.lean`, concrete
+low-level guard probes, and the boundary between safe interfaces, unsafe
+escape hatches, progress properties and trusted hardware/compiler assumptions.
+The proof runner now checks both Lean modules.
+
+The [first compiler translation validator](compiler-validation.md) links a
+small functional theorem to real DSL-generated Mosaic artifacts. Run
+`RUSTC_WRAPPER= bash formal/check-compiler.sh` for the general proof, accepted
+certificates and deliberate wrong-compilation rejection tests. Its source
+extraction and backend semantics remain explicit trusted boundaries.

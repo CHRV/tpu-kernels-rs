@@ -283,9 +283,11 @@ impl Kernel {
 impl KernelDef {
     /// Checks static memory bounds and DMA leases in the constructed IR.
     ///
-    /// This conservative subset requires an empty grid, static whole operands,
-    /// and a straight-line body. Dynamic indices, nested regions, remote DMA,
-    /// and unproved alignment promises are rejected. Declared aliases are
+    /// This conservative subset requires an empty grid and static whole operands.
+    /// Bounded loops, conditions and double-buffered streams are checked by
+    /// interpreting scalar indices, with a limit of 100,000 visits and depth 64.
+    /// Unknown indices, other nested regions, remote DMA and unproved alignment
+    /// promises are rejected. Declared aliases are
     /// tracked; callers must not supply undeclared overlapping allocations.
     /// Initialization, hardware isolation and compiler correctness are outside
     /// this check. See `formal/README.md` for its precise scope.

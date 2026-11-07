@@ -23,7 +23,10 @@ check_dir=$(mktemp -d "${TMPDIR:-/tmp}/tpu-formal.XXXXXXXX")
 echo "Logs and model states: $check_dir"
 
 "$LEAN_BIN" --version
-"$LEAN_BIN" -DwarningAsError=true TPUMemory.lean >"$check_dir/lean.log" 2>&1 || {
+"$LEAN_BIN" -DwarningAsError=true -o "$check_dir/TPUMemory.olean" TPUMemory.lean >"$check_dir/lean.log" 2>&1 || {
+    cat "$check_dir/lean.log"; exit 1;
+}
+LEAN_PATH="$check_dir${LEAN_PATH:+:$LEAN_PATH}" "$LEAN_BIN" -DwarningAsError=true TPUSafety.lean >>"$check_dir/lean.log" 2>&1 || {
     cat "$check_dir/lean.log"; exit 1;
 }
 if rg -q 'sorryAx' "$check_dir/lean.log"; then

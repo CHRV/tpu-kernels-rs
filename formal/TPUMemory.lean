@@ -60,6 +60,15 @@ theorem ordered_slices_disjoint (r : Region) (a na b nb : Nat)
   simp only at left right
   omega
 
+-- Obligations of a bounded tile loop and its two-slot prefetch schedule.
+theorem tiled_loop_fits (steps block i : Nat) (inside : i < steps) :
+    i * block + block ≤ steps * block := by
+  have bound : i + 1 ≤ steps := by omega
+  simpa [Nat.add_mul] using Nat.mul_le_mul_right block bound
+
+theorem double_buffer_slots_distinct (i : Nat) : i % 2 ≠ 1 - i % 2 := by
+  omega
+
 -- A range check alone cannot justify an alignment annotation.
 theorem bounds_do_not_imply_alignment :
     Fits ⟨.vmem 0 0, 0, 256⟩ 1 128 ∧ ¬ (128 ∣ (1 : Nat)) := by
@@ -182,6 +191,8 @@ theorem host_isolation_alone_insufficient :
       a.tenant ≠ a.targetOwner := by
   exact ⟨⟨0, 1, .ici⟩, True.intro, by decide⟩
 
+#print axioms tiled_loop_fits
+#print axioms double_buffer_slots_distinct
 #print axioms slice_contained
 #print axioms slice_address_bounded
 #print axioms separate_spaces
