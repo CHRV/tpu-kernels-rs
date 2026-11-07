@@ -39,6 +39,11 @@ target/debug/examples/kernel_check emit "$work/qwen35"
 for path in "$work"/qwen35/*.mlir; do
   "$python" -I tools/mosaic/check.py "$path" | sed "s|$work/||" || status=1
 done
+# Flash QSA kernels do not require a checkpoint to build or verify.
+cargo run -q -p qwen38-flash-next --example qsa_emit -- "$work/flash-qsa"
+for path in "$work"/flash-qsa/*.mlir; do
+  "$python" -I tools/mosaic/check.py "$path" | sed "s|$work/||" || status=1
+done
 # The mixture-of-experts kernels and programs.
 mkdir -p "$work/moe"
 target/debug/examples/moe_check emit "$work/moe"

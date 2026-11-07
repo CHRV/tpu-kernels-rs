@@ -166,6 +166,8 @@ pub struct Runtime {
     export_options: ExportOptions,
     /// The plugin's path, used to fingerprint its contents for caching.
     library: OsString,
+    /// Compiler flags in effect when the plugin was loaded.
+    libtpu_init_args: Option<OsString>,
     /// Where compiled programs are kept, if anywhere.
     cache: Option<PathBuf>,
     cache_identity: Option<u128>,
@@ -178,6 +180,7 @@ impl Runtime {
     /// order the client lists them in).
     pub fn new(libtpu: impl AsRef<OsStr>) -> Result<Self> {
         let library = libtpu.as_ref().to_owned();
+        let libtpu_init_args = std::env::var_os("LIBTPU_INIT_ARGS");
         let plugin = Plugin::load(libtpu)?;
         let client = plugin.create_client()?;
         let mut devices = client.addressable_devices()?;
@@ -200,6 +203,7 @@ impl Runtime {
             cores: 1,
             export_options: ExportOptions::default(),
             library,
+            libtpu_init_args,
             cache: None,
             cache_identity: None,
         })
@@ -433,7 +437,13 @@ impl Runtime {
             return Ok(self.client.compile_mlir(stablehlo, options)?);
         };
         let encoded = options.encode();
-        let key = cache::key(&[&identity.to_le_bytes(), stablehlo.as_bytes(), &encoded]);
+        let flags = self.libtpu_init_args.as_deref().unwrap_or(OsStr::new(""));
+        let key = cache::key(&[
+            &identity.to_le_bytes(),
+            stablehlo.as_bytes(),
+            &encoded,
+            flags.as_encoded_bytes(),
+        ]);
         let path = dir.join(format!("{key:032x}.pjrt"));
         if let Ok(bytes) = std::fs::read(&path)
             && let Ok(executable) = self.client.deserialize(&bytes)

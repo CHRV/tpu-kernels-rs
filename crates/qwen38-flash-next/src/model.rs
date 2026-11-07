@@ -767,10 +767,11 @@ impl<'r> Model<'r> {
         } else {
             let count = self.ints(&[completed as i32])?;
             let blocks = self.index_blocks;
+            let active = completed.max(128).next_power_of_two().min(blocks);
             let cache = index.as_ref().ok_or_else(|| Error::Request("index cache lost".into()))?;
             let scores = one(self.run(
-                format!("qsa_scores:{ih}:{id}:{blocks}"),
-                || kernels::qsa_scores(ih as i64, id as i64, blocks as i64, N),
+                format!("qsa_scores:{ih}:{id}:{blocks}:{active}"),
+                || kernels::qsa_scores(ih as i64, id as i64, blocks as i64, active as i64, N),
                 &[&count, &iq, cache],
             )?)?
             .to_host()?

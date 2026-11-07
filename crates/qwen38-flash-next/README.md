@@ -56,6 +56,10 @@ float32 scales. Both RAM history and the HBM hot pool store the packed data;
 only selected rows are dequantized on TPU into bf16 attention staging.
 Repeated refetches copy saved encoded bytes, without quantizing again.
 Compressed QSA index keys stay bf16 and DeltaNet recurrence stays float32.
+Score programs grow in power-of-two context buckets, and the int4 gather
+reuses a hot page across consecutive selected rows. These kernels have passed
+local Mosaic verification but have not yet been benchmarked or checked for
+numerical equivalence on TPU.
 
 For this checkpoint's KV width of 512 and 16-token pages, K plus V uses
 9,216 bytes per int4 page versus 32,768 bytes in bf16: **3.56× smaller**,

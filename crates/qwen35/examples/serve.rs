@@ -107,7 +107,7 @@ fn serve(
         if let Some((_, path, count, _)) = profile
             && steps == count + 1
         {
-            let trace = profiler.take().ok_or("profiler was not started")?.finish()?;
+            let trace = profiler.take().ok_or("profiler was not started")?.finish_libtpu()?;
             if trace.is_empty() {
                 return Err("profiler returned an empty trace".into());
             }

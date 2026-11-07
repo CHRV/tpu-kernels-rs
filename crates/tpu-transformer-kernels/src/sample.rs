@@ -30,7 +30,7 @@ fn block_width(rows: i64, vocab: i64, bytes: i64) -> Result<i64, KernelError> {
 /// With `sample`, row `r` is first scaled by `1 / temperature[r]` and given
 /// Gumbel noise, which makes the argmax a sample of `softmax(logits /
 /// temperature)` (the Gumbel-max trick). The noise of element `(r, i)` is
-/// `-ln(-ln(u))`, with `u` from [`uniform`] of the counter `r * vocab + i`
+/// `-ln(-ln(u))`, with `u` from [`uniform`] of the vocabulary index `i`
 /// and the row's key: the same key gives the same sample. Two extra inputs,
 /// in SMEM: `s32[rows]` (the keys, as bits) and `f32[rows]` (`1 /
 /// temperature`), one per row, so that each row can be its own request.
@@ -85,10 +85,7 @@ pub fn pick(
                     key = b.select_tiles(is_row, row_key, key)?;
                     scale = b.select_tiles(is_row, row_inverse, scale)?;
                 }
-                let width = b.splat(vocab as f64, row)?;
-                let counter = b.mul(row, width)?;
-                let counter = b.add(counter, index)?;
-                let u = uniform(b, counter, key)?;
+                let u = uniform(b, index, key)?;
                 let inner = b.log(u)?;
                 let inner = b.neg(inner)?;
                 let outer = b.log(inner)?;
@@ -266,7 +263,9 @@ fn uniform(b: &mut KernelBuilder<'_>, counter: Tile, key: Tile) -> Result<Tile, 
     let half = b.splat(0.5, top)?;
     let top = b.add(top, half)?;
     let step = b.splat(1.0 / f64::from(1u32 << 24), top)?;
-    b.mul(top, step)
+    let value = b.mul(top, step)?;
+    let upper = b.splat(f64::from(f32::from_bits(0x3f7f_ffff)), value)?;
+    b.min(value, upper)
 }
 
 /// MurmurHash3's 32-bit finalizer on a `u32` tile.
@@ -298,11 +297,23 @@ fn fmix32_host(mut h: u32) -> u32 {
 /// The value [`pick`] draws for `counter` with `key`, on the host.
 pub fn uniform_host(counter: u32, key: u32) -> f32 {
     let mixed = fmix32_host(fmix32_host(counter ^ key).wrapping_add(key));
-    ((mixed >> 8) as f32 + 0.5) * (1.0 / (1u32 << 24) as f32)
+    (((mixed >> 8) as f32 + 0.5) * (1.0 / (1u32 << 24) as f32)).min(f32::from_bits(0x3f7f_ffff))
 }
 
 /// The key of draw `step` of a generation seeded with `seed`.
 pub fn sample_key(seed: u64, step: u64) -> u32 {
     let folded = (seed ^ (seed >> 32)) as u32;
     fmix32_host(folded ^ fmix32_host(step as u32 ^ ((step >> 32) as u32).rotate_left(16)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uniform_host;
+
+    #[test]
+    fn uniform_excludes_rounded_upper_endpoint() {
+        // This counter hashes to 0xffffff00 with key zero.
+        assert_eq!(uniform_host(2_522_823_171, 0), f32::from_bits(0x3f7f_ffff));
+        assert!(uniform_host(0, 0) > 0.0);
+    }
 }

@@ -135,7 +135,16 @@ impl Profiler {
 
     /// Stop tracing and return the serialized XSpace. All device work to be
     /// included must have completed before this call.
-    pub fn finish(mut self) -> Result<Vec<u8>> {
+    pub fn finish(self) -> Result<Vec<u8>> {
+        self.finish_with_libtpu_terminator(false)
+    }
+
+    /// Finish a trace from libtpu, whose plugin-owned buffer includes a NUL terminator.
+    pub fn finish_libtpu(self) -> Result<Vec<u8>> {
+        self.finish_with_libtpu_terminator(true)
+    }
+
+    fn finish_with_libtpu_terminator(mut self, strip_terminator: bool) -> Result<Vec<u8>> {
         self.stop()?;
         let mut args = sys::PLUGIN_Profiler_CollectData_Args {
             struct_size: sys::PLUGIN_Profiler_CollectData_Args_STRUCT_SIZE as usize,
@@ -160,7 +169,7 @@ impl Profiler {
             let mut bytes = unsafe {
                 std::slice::from_raw_parts(args.buffer, args.buffer_size_in_bytes).to_vec()
             };
-            if bytes.last() == Some(&0) {
+            if strip_terminator && bytes.last() == Some(&0) {
                 bytes.pop();
             }
             return Ok(bytes);
@@ -371,6 +380,10 @@ mod tests {
         OWNED_BUFFER.store(1, Ordering::SeqCst);
         assert_eq!(
             plugin.start_profiler(Profiler::default_options()).unwrap().finish().unwrap(),
+            [0x0a, 0, 0]
+        );
+        assert_eq!(
+            plugin.start_profiler(Profiler::default_options()).unwrap().finish_libtpu().unwrap(),
             [0x0a, 0]
         );
         OWNED_BUFFER.store(0, Ordering::SeqCst);

@@ -42,7 +42,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         // The host read waits for the execution; finish must not race queued work.
         kernel.run_device(&[&input])?[0].to_host()?;
     }
-    let trace = profiler.finish()?;
+    let trace = profiler.finish_libtpu()?;
     if trace.is_empty() {
         return Err("profiler returned an empty trace".into());
     }

@@ -460,9 +460,12 @@ pub fn index_write(dim: i64, blocks: i64, n: Numerics) -> KResult<Kernel> {
 }
 /// Aggregate rectified index-head scores on TPU; only one row is returned
 /// for host top-k. Invalid future index blocks are masked before readback.
-pub fn qsa_scores(heads: i64, dim: i64, blocks: i64, n: Numerics) -> KResult<Kernel> {
+pub fn qsa_scores(heads: i64, dim: i64, blocks: i64, active: i64, n: Numerics) -> KResult<Kernel> {
+    if active <= 0 || active > blocks || active % 128 != 0 {
+        return Err(KernelError::Shape("invalid active QSA index size".into()));
+    }
     Kernel::builder("flash_qsa_scores")
-        .grid(Grid::new([blocks / 128]))
+        .grid(Grid::new([active / 128]))
         .scalar_prefetch(spec::s32([1]))
         .input(act(n, heads * dim))
         .input(OperandSpec::blocked(
@@ -471,7 +474,7 @@ pub fn qsa_scores(heads: i64, dim: i64, blocks: i64, n: Numerics) -> KResult<Ker
             IndexMap::new(|b, g| Ok(vec![g[0], b.constant(0)])),
         ))
         .output(OperandSpec::blocked(
-            spec::f32([1, blocks]),
+            spec::f32([1, active]),
             [1, 128],
             IndexMap::new(|b, g| Ok(vec![b.constant(0), g[0]])),
         ))
@@ -619,17 +622,20 @@ pub fn kv_gather_int4(
         .alias(2, 0)
         .alias(3, 1)
         .scratch(ScratchSpec::Vmem(spec::s32([1, page_words])))
+        .scratch(ScratchSpec::Vmem(spec::s32([1, page_words])))
         .scratch(ScratchSpec::Vmem(spec::bf16([16, width])))
         .build(move |k, a| {
             let pref = a.prefetch(0)?;
             let count = k.smem_load(&pref, &[0.into()])?;
-            let packed = a.take_vmem(0)?;
-            let decoded = a.take_vmem(1)?;
+            let packed_k = a.take_vmem(0)?;
+            let packed_v = a.take_vmem(1)?;
+            let decoded = a.take_vmem(2)?;
             let hotk = a.hbm_input(0)?;
             let hotv = a.hbm_input(1)?;
             let outk = a.hbm_output(0)?;
             let outv = a.hbm_output(1)?;
-            k.fori_loop_dynamic(0, count, 1, (), |k, i, ()| {
+            let previous = k.constant(-1);
+            k.fori_loop_dynamic(0, count, 1, previous, |k, i, previous| {
                 let at = k.iadd(i, 1);
                 let physical = k.smem_load(&pref, &[at.into()])?;
                 let page = k.idiv(physical, page_rows as i32);
@@ -651,9 +657,14 @@ pub fn kv_gather_int4(
                 let scale_index = k.add(scale_index, base)?;
                 let page = k.multiple_of(page, 1);
                 let dest = k.multiple_of(i, 1);
-                for (src, dst) in [(&hotk, &outk), (&hotv, &outv)] {
-                    k.sync_copy_in(src.at([Ix::ds(page, 1), Ix::All]), &packed)?;
-                    let data = k.load(&packed)?;
+                let changed = k.compare(page, CmpIPredicate::Ne, previous);
+                k.when(changed, |k| {
+                    k.sync_copy_in(hotk.at([Ix::ds(page, 1), Ix::All]), &packed_k)?;
+                    k.sync_copy_in(hotv.at([Ix::ds(page, 1), Ix::All]), &packed_v)?;
+                    Ok(())
+                })?;
+                for (packed, dst) in [(&packed_k, &outk), (&packed_v, &outv)] {
+                    let data = k.load(packed)?;
                     let data = k.broadcast_to(data, &[16, page_words])?;
                     let q = k.gather(data, word, &[1])?;
                     let q = k.shift_right(q, shift)?;
@@ -673,8 +684,9 @@ pub fn kv_gather_int4(
                         dst.at([Ix::ds(dest, 1), Ix::All]),
                     )?;
                 }
-                Ok(())
-            })
+                Ok(page)
+            })?;
+            Ok(())
         })
 }
 
@@ -789,4 +801,20 @@ pub fn sparse_attention(heads: i64, kv: i64, hd: i64, limit: i64, n: Numerics) -
             }
             Ok(())
         })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qsa_kernels_build_for_bounded_scores_and_cached_int4_pages() {
+        let scores = qsa_scores(8, 128, 1024, 128, Numerics::Bf16).unwrap();
+        assert_eq!(scores.outputs()[0].array.dims, [1, 128]);
+        tpu_runtime::lower(&scores, Default::default()).unwrap();
+        let gather = kv_gather_int4(512, 129, 16, 1152, 2048).unwrap();
+        tpu_runtime::lower(&gather, Default::default()).unwrap();
+        assert!(qsa_scores(8, 128, 1024, 129, Numerics::Bf16).is_err());
+    }
 }

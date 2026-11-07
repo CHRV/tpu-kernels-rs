@@ -159,7 +159,9 @@ For optional low-level custom-call investigation, set
 process, and compile the kernel again. With a compatible libtpu, also adding
 `--xla_xprof_enable_custom_call_tracing=true` instruments execution inside the
 kernel. Verify flag support in the installed libtpu first: unknown flags can
-abort the process. Use a separate compilation cache (or disable it), capture
+abort the process. The compilation cache keys include `LIBTPU_INIT_ARGS` as
+seen when the runtime loads libtpu; use a separate cache if compiler settings
+also come from another source. Capture
 only a few steps and check for dropped events; instrumentation may distort
 timings. `xprof >= 2.24` provides `get_kernel_stats` and `get_llo_analysis`.
 On v5e, LLO information is distinct from the fine-grained periodic hardware
@@ -279,6 +281,10 @@ float32. Whole-layer partitioning distributes memory but does not overlap
 execution of one sequence or add 32-request batching. Numerical
 and TPU tests of the new forward path are deferred; there are no Flash
 inference performance measurements yet.
+QSA score kernels use increasing context-size buckets, and int4 gathering
+reuses each hot page for consecutive selected rows. These changes have only
+been checked with the local Mosaic verifier; their speed and numerics still
+need TPU validation.
 The [Kaggle CPU report](reference/qwen38-flash-next-2026-11-06.md) validates
 the real checkpoint's shapes, N-gram reads and projected QSA selection.
 

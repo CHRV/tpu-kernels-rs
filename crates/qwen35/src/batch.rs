@@ -39,6 +39,28 @@ pub struct Request {
     pub stop: Vec<u32>,
 }
 
+fn validate_request(request: &Request, vocab: usize, max_len: usize) -> Result<()> {
+    if request.prompt.is_empty() || request.max_new == 0 {
+        return Err(Error::Request(format!("request {} asks for nothing", request.id)));
+    }
+    let needed = request.prompt.len().checked_add(request.max_new).ok_or_else(|| {
+        Error::Request(format!("request {} context length overflows", request.id))
+    })?;
+    if needed > max_len {
+        return Err(Error::Request(format!(
+            "request {} needs {needed} positions, beyond the context of {max_len}",
+            request.id
+        )));
+    }
+    if request.prompt.iter().any(|&token| token as usize >= vocab) {
+        return Err(Error::Request(format!(
+            "request {} has a token outside the vocabulary",
+            request.id
+        )));
+    }
+    Ok(())
+}
+
 /// A finished request.
 #[derive(Clone, Debug)]
 pub struct Completion {
@@ -76,6 +98,7 @@ pub struct Server<'m> {
     batch: BatchState,
     slots: Vec<Option<Active>>,
     waiting: VecDeque<(Request, Instant)>,
+    completed: Vec<Completion>,
 }
 
 impl<'m> Server<'m> {
@@ -121,6 +144,7 @@ impl<'m> Server<'m> {
             kernels,
             slots: (0..slots).map(|_| None).collect(),
             waiting: VecDeque::new(),
+            completed: Vec::new(),
         })
     }
 
@@ -131,21 +155,11 @@ impl<'m> Server<'m> {
 
     /// Queues `request`.
     pub fn submit(&mut self, request: Request) -> Result<()> {
-        if request.prompt.is_empty() || request.max_new == 0 {
-            return Err(Error::Request(format!("request {} asks for nothing", request.id)));
-        }
+        validate_request(&request, self.model.config().vocab_size, self.model.max_len())?;
         if self.kernels.is_greedy_only() && !request.sampling.is_greedy() {
             return Err(Error::Request(format!(
                 "request {} samples, but this server decodes greedily",
                 request.id
-            )));
-        }
-        if request.prompt.len() + request.max_new > self.model.max_len() {
-            return Err(Error::Request(format!(
-                "request {} needs {} positions, beyond the context of {}",
-                request.id,
-                request.prompt.len() + request.max_new,
-                self.model.max_len()
             )));
         }
         self.waiting.push_back((request, Instant::now()));
@@ -172,7 +186,7 @@ impl<'m> Server<'m> {
     pub fn step(&mut self) -> Result<Vec<Completion>> {
         let mut done = Vec::new();
         self.admit(&mut done)?;
-        if self.active() == 0 {
+        if !done.is_empty() || self.active() == 0 {
             return Ok(done);
         }
         let model = self.model;
@@ -211,11 +225,22 @@ impl<'m> Server<'m> {
     /// Runs steps until every request is done; returns the completions in
     /// the order they finished.
     pub fn run(&mut self) -> Result<Vec<Completion>> {
-        let mut all = Vec::new();
+        let mut all = self.take_completed();
         while !self.is_idle() {
-            all.extend(self.step()?);
+            match self.step() {
+                Ok(done) => all.extend(done),
+                Err(error) => {
+                    self.completed = all;
+                    return Err(error);
+                }
+            }
         }
         Ok(all)
+    }
+
+    /// Retrieves completions retained when [`Self::run`] returned an error.
+    pub fn take_completed(&mut self) -> Vec<Completion> {
+        std::mem::take(&mut self.completed)
     }
 
     /// Reads the prompts of waiting requests into free slots.
@@ -223,7 +248,10 @@ impl<'m> Server<'m> {
         let model = self.model;
         let eos = model.config().eos_token_id;
         while let Some(free) = self.slots.iter().position(Option::is_none) {
-            let Some((request, submitted)) = self.waiting.pop_front() else { break };
+            if !done.is_empty() {
+                break;
+            }
+            let Some((request, submitted)) = self.waiting.front().cloned() else { break };
             let mut state = model.new_state()?;
             let chunks = model.read_chunks(&mut state, &request.prompt, 0, None)?;
             let (last, count) =
@@ -241,10 +269,12 @@ impl<'m> Server<'m> {
                 first_token: submitted.elapsed(),
             };
             if first == eos || active.stop.contains(&first) || active.max_new == 1 {
+                self.waiting.pop_front();
                 done.push(finish(active));
                 continue;
             }
             model.admit(&self.kernels, &mut self.batch, free, state)?;
+            self.waiting.pop_front();
             self.slots[free] = Some(active);
         }
         Ok(())
@@ -263,6 +293,23 @@ fn finish(active: Active) -> Completion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_token_and_context_overflow_before_admission() {
+        let mut request = Request {
+            id: 1,
+            prompt: vec![1],
+            max_new: 1,
+            sampling: Sampling::greedy(),
+            stop: vec![],
+        };
+        assert!(validate_request(&request, 2, 2).is_ok());
+        request.prompt[0] = 2;
+        assert!(validate_request(&request, 2, 2).is_err());
+        request.prompt[0] = 1;
+        request.max_new = usize::MAX;
+        assert!(validate_request(&request, 2, 2).is_err());
+    }
 
     #[test]
     fn activation_rows_cover_slots_without_widening_single_sequence_tiles() {
