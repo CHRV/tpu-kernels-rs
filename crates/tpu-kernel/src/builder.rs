@@ -6,7 +6,7 @@ use mosaic_ir::dialects::arith::{
     MulFOp, MulIOp, SIToFPOp, SubFOp, SubIOp,
 };
 use mosaic_ir::dialects::memref::AllocaOp;
-use mosaic_ir::dialects::scf::{ForOp, IfOp, YieldOp};
+use mosaic_ir::dialects::scf::{ConditionOp, ForOp, IfOp, WhileOp, YieldOp};
 use mosaic_ir::dialects::tpu::{EnqueueDmaOp, MatmulOp, RegionOp, SemAllocOp, WaitDma2Op};
 use mosaic_ir::dialects::vector::BroadcastOp;
 use mosaic_ir::pliron::basic_block::BasicBlock;
@@ -243,6 +243,60 @@ impl<'a> KernelBuilder<'a> {
         Ok(like.rebuild(&mut results.into_iter()))
     }
 
+    /// Like [`Self::cond`], with the result types those of the values `then`
+    /// returns, for results that have no value to serve as `like` before the
+    /// branches run.
+    pub fn cond_inferred<C: Carry>(
+        &mut self,
+        condition: Pred,
+        then: impl FnOnce(&mut Self) -> Result<C, KernelError>,
+        otherwise: impl FnOnce(&mut Self) -> Result<C, KernelError>,
+    ) -> Result<C, KernelError> {
+        // `scf.if` needs its result types when it is created, so both arms
+        // are recorded in blocks of their own first, then moved into it.
+        let then_block = BasicBlock::new(self.ctx, None, vec![]);
+        let else_block = BasicBlock::new(self.ctx, None, vec![]);
+        let template = self.record_arm(then_block, then)?;
+        let result_types: Vec<TypeHandle> =
+            template.values().iter().map(|v| v.get_type(self.ctx)).collect();
+        let other = self.record_arm(else_block, otherwise)?;
+        let other_types: Vec<TypeHandle> =
+            other.values().iter().map(|v| v.get_type(self.ctx)).collect();
+        if other_types != result_types {
+            return Err(KernelError::Shape(
+                "both branches of a conditional must return values of the same types".to_owned(),
+            ));
+        }
+        let count = result_types.len();
+        let if_op =
+            IfOp::with_blocks(self.ctx, condition.value, result_types, then_block, else_block);
+        let if_op = self.push(if_op);
+        let results: Vec<Value> = (0..count).map(|i| if_op.result(self.ctx, i)).collect();
+        Ok(template.rebuild(&mut results.into_iter()))
+    }
+
+    /// Records `body` at the end of `block`, then an `scf.yield` of the
+    /// values it returns.
+    fn record_arm<C: Carry>(
+        &mut self,
+        block: Ptr<BasicBlock>,
+        body: impl FnOnce(&mut Self) -> Result<C, KernelError>,
+    ) -> Result<C, KernelError> {
+        let saved_at = std::mem::replace(&mut self.at, At::End(block));
+        let saved_dmas = self.dmas_in_flight;
+        let result = body(self);
+        if let Ok(values) = &result {
+            let yield_op = YieldOp::with_values(self.ctx, values.values());
+            self.push(yield_op);
+        }
+        self.at = saved_at;
+        let values = result?;
+        if self.dmas_in_flight != saved_dmas {
+            return Err(KernelError::DmaCrossesRegion);
+        }
+        Ok(values)
+    }
+
     /// Runs `body` with scratch buffers that live only during it
     /// (`pl.run_scoped`), allocated from `specs` in order.
     ///
@@ -399,6 +453,68 @@ impl<'a> KernelBuilder<'a> {
         }
         let results: Vec<Value> =
             (0..init_types.len()).map(|i| for_op.result(self.ctx, i)).collect();
+        Ok(init.rebuild(&mut results.into_iter()))
+    }
+
+    /// Runs `body` as long as `condition` holds (`lax.while_loop`,
+    /// `scf.while`), carrying `init` from one iteration to the next; returns
+    /// the carry for which `condition` first fails.
+    ///
+    /// `condition` sees the carry before each iteration and cannot start a
+    /// DMA; as with [`Self::fori_loop`], DMAs started in `body` must be waited
+    /// for in the same iteration.
+    pub fn while_loop<C: Carry>(
+        &mut self,
+        init: C,
+        condition: impl FnOnce(&mut Self, C) -> Result<Pred, KernelError>,
+        body: impl FnOnce(&mut Self, C) -> Result<C, KernelError>,
+    ) -> Result<C, KernelError> {
+        let init_values = init.values();
+        let init_types: Vec<TypeHandle> =
+            init_values.iter().map(|v| v.get_type(self.ctx)).collect();
+        let count = init_values.len();
+        let while_op = WhileOp::new(self.ctx, init_values);
+        let while_op = self.push(while_op);
+        let arguments = |ctx: &Context, block: Ptr<BasicBlock>| -> Vec<Value> {
+            (0..count).map(|i| block.deref(ctx).get_argument(i)).collect()
+        };
+        let (before, after) = (while_op.before(self.ctx), while_op.after(self.ctx));
+        let saved_at = std::mem::replace(&mut self.at, At::End(before));
+        let saved_dmas = self.dmas_in_flight;
+        let current = init.rebuild(&mut arguments(self.ctx, before).into_iter());
+        let test = condition(self, current).and_then(|test| {
+            if self.dmas_in_flight != saved_dmas {
+                return Err(KernelError::DmaCrossesRegion);
+            }
+            let values = arguments(self.ctx, before);
+            let condition_op = ConditionOp::new(self.ctx, test.value, values);
+            self.push(condition_op);
+            self.at = At::End(after);
+            let current = init.rebuild(&mut arguments(self.ctx, after).into_iter());
+            body(self, current)
+        });
+        let next = match test {
+            Ok(next) => next,
+            Err(e) => {
+                self.at = saved_at;
+                return Err(e);
+            }
+        };
+        let next_values = next.values();
+        let next_types: Vec<TypeHandle> =
+            next_values.iter().map(|v| v.get_type(self.ctx)).collect();
+        let yield_op = YieldOp::with_values(self.ctx, next_values);
+        self.push(yield_op);
+        self.at = saved_at;
+        if next_types != init_types {
+            return Err(KernelError::Shape(
+                "while_loop body must return values of the same types as `init`".to_owned(),
+            ));
+        }
+        if self.dmas_in_flight != saved_dmas {
+            return Err(KernelError::DmaCrossesRegion);
+        }
+        let results: Vec<Value> = (0..count).map(|i| while_op.result(self.ctx, i)).collect();
         Ok(init.rebuild(&mut results.into_iter()))
     }
 

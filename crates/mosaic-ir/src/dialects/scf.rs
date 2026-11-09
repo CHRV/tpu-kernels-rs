@@ -56,6 +56,31 @@ impl IfOp {
         Self { op }
     }
 
+    /// Creates `if (condition) -> results` around two blocks recorded
+    /// beforehand, outside any region; each must end with an `scf.yield` of
+    /// values of `result_types`.
+    pub fn with_blocks(
+        ctx: &mut Context,
+        condition: Value,
+        result_types: Vec<TypeHandle>,
+        then_block: Ptr<BasicBlock>,
+        else_block: Ptr<BasicBlock>,
+    ) -> Self {
+        let op = Operation::new(
+            ctx,
+            Self::get_concrete_op_info(),
+            result_types,
+            vec![condition],
+            vec![],
+            2,
+        );
+        for (index, block) in [then_block, else_block].into_iter().enumerate() {
+            let region = op.deref(ctx).get_region(index);
+            block.insert_at_front(region, ctx);
+        }
+        Self { op }
+    }
+
     /// The `index`-th result.
     pub fn result(&self, ctx: &Context, index: usize) -> Value {
         self.op.deref(ctx).get_result(index)
@@ -81,6 +106,73 @@ impl IfOp {
     pub fn terminator(block: Ptr<BasicBlock>, ctx: &Context) -> Ptr<Operation> {
         let tail = block.deref(ctx).get_tail();
         tail.unwrap_or_else(|| unreachable!("scf.if block without scf.yield"))
+    }
+}
+
+/// `scf.while`: a loop that runs as long as a condition computed from its
+/// carried values holds (`lax.while_loop` that is not a counted loop).
+///
+/// The `before` region receives the carried values and ends with
+/// `scf.condition`, which tests them and passes them on; while the condition
+/// holds, the `after` region (the body) receives them and ends with an
+/// `scf.yield` of the next carried values. The op returns the values passed
+/// on when the condition fails.
+#[pliron_op(name = "scf.while", format, verifier = "succ")]
+pub struct WhileOp;
+
+impl WhileOp {
+    /// Creates the loop carrying values of the types of `init`, with empty,
+    /// unterminated `before` and `after` blocks that take them as arguments.
+    pub fn new(ctx: &mut Context, init: Vec<Value>) -> Self {
+        let types: Vec<TypeHandle> = init.iter().map(|v| v.get_type(ctx)).collect();
+        let op = Operation::new(ctx, Self::get_concrete_op_info(), types.clone(), init, vec![], 2);
+        for index in 0..2 {
+            let region = op.deref(ctx).get_region(index);
+            let block = BasicBlock::new(ctx, None, types.clone());
+            block.insert_at_front(region, ctx);
+        }
+        Self { op }
+    }
+
+    /// The block that computes the condition.
+    pub fn before(&self, ctx: &Context) -> Ptr<BasicBlock> {
+        self.block(ctx, 0)
+    }
+
+    /// The body block.
+    pub fn after(&self, ctx: &Context) -> Ptr<BasicBlock> {
+        self.block(ctx, 1)
+    }
+
+    fn block(&self, ctx: &Context, index: usize) -> Ptr<BasicBlock> {
+        let region = self.op.deref(ctx).get_region(index);
+        let head = region.deref(ctx).get_head();
+        head.unwrap_or_else(|| unreachable!("scf.while region without block"))
+    }
+
+    /// The `index`-th carried value after the loop.
+    pub fn result(&self, ctx: &Context, index: usize) -> Value {
+        self.op.deref(ctx).get_result(index)
+    }
+}
+
+/// `scf.condition`: terminator of the `before` region of `scf.while`, which
+/// continues the loop with `values` while `condition` holds.
+#[pliron_op(
+    name = "scf.condition",
+    format,
+    interfaces = [IsTerminatorInterface, NResultsInterface<0>],
+    verifier = "succ"
+)]
+pub struct ConditionOp;
+
+impl ConditionOp {
+    /// Tests `condition` (an `i1`) and passes `values` on.
+    pub fn new(ctx: &mut Context, condition: Value, values: Vec<Value>) -> Self {
+        let mut operands = vec![condition];
+        operands.extend(values);
+        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], operands, vec![], 0);
+        Self { op }
     }
 }
 

@@ -433,7 +433,8 @@ impl From<i32> for ScalarArg {
 }
 
 /// Values carried across iterations of [`crate::KernelBuilder::fori_loop`]:
-/// a [`Tile`], a [`Scalar`], a [`FloatScalar`], a [`UScalar`], `()`, or a tuple of up to three of them.
+/// a [`Tile`], a [`Scalar`], a [`FloatScalar`], a [`UScalar`], a [`Carried`],
+/// `()`, a tuple of up to three of them, or a `Vec` of one of them.
 pub trait Carry: Sized + private_carry::Sealed {
     #[doc(hidden)]
     fn values(&self) -> Vec<Value>;
@@ -447,7 +448,9 @@ mod private_carry {
     impl Sealed for super::Scalar {}
     impl Sealed for super::FloatScalar {}
     impl Sealed for super::UScalar {}
+    impl Sealed for super::Carried {}
     impl Sealed for () {}
+    impl<T: Sealed> Sealed for Vec<T> {}
     impl<A: Sealed, B: Sealed> Sealed for (A, B) {}
     impl<A: Sealed, B: Sealed, C: Sealed> Sealed for (A, B, C) {}
 }
@@ -489,6 +492,50 @@ impl Carry for UScalar {
 
     fn rebuild(&self, values: &mut dyn Iterator<Item = Value>) -> Self {
         UScalar { value: values.next().unwrap_or(self.value) }
+    }
+}
+
+/// A carried value whose kind a front end knows only when it builds the
+/// kernel, so that it can carry a list of them (a `Vec<Carried>`).
+#[derive(Clone, Copy, Debug)]
+pub enum Carried {
+    /// A tile.
+    Tile(Tile),
+    /// An `i32` scalar.
+    Scalar(Scalar),
+    /// An `f32` scalar.
+    Float(FloatScalar),
+    /// A `u32` scalar.
+    Unsigned(UScalar),
+}
+
+impl Carry for Carried {
+    fn values(&self) -> Vec<Value> {
+        match self {
+            Carried::Tile(v) => v.values(),
+            Carried::Scalar(v) => v.values(),
+            Carried::Float(v) => v.values(),
+            Carried::Unsigned(v) => v.values(),
+        }
+    }
+
+    fn rebuild(&self, values: &mut dyn Iterator<Item = Value>) -> Self {
+        match self {
+            Carried::Tile(v) => Carried::Tile(v.rebuild(values)),
+            Carried::Scalar(v) => Carried::Scalar(v.rebuild(values)),
+            Carried::Float(v) => Carried::Float(v.rebuild(values)),
+            Carried::Unsigned(v) => Carried::Unsigned(v.rebuild(values)),
+        }
+    }
+}
+
+impl<T: Carry> Carry for Vec<T> {
+    fn values(&self) -> Vec<Value> {
+        self.iter().flat_map(Carry::values).collect()
+    }
+
+    fn rebuild(&self, values: &mut dyn Iterator<Item = Value>) -> Self {
+        self.iter().map(|v| v.rebuild(values)).collect()
     }
 }
 

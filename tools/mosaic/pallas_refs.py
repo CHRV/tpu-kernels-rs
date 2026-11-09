@@ -931,6 +931,28 @@ def tile_extras():
     return fn, (f32(8, 128), f32(8, 128))
 
 
+def while_loop():
+    """`lax.while_loop` that is not a counted loop: `scf.while` with a vector carry."""
+
+    def while_loop_kernel(x_ref, o_ref):
+        def cond(carry):
+            i, _ = carry
+            return i * i < 50
+
+        def body(carry):
+            i, acc = carry
+            return i + 1, acc + x_ref[...]
+
+        init = (jnp.int32(0), jnp.zeros((8, 128), jnp.float32))
+        _, acc = jax.lax.while_loop(cond, body, init)
+        o_ref[...] = acc
+
+    def fn(x):
+        return pl.pallas_call(while_loop_kernel, out_shape=f32(8, 128))(x)
+
+    return fn, (f32(8, 128),)
+
+
 KERNELS = {
     "add": add,
     "matmul": matmul,
@@ -955,6 +977,7 @@ KERNELS = {
     "tile_extras": tile_extras,
     "bitwise": bitwise,
     "when_else": when_else,
+    "while_loop": while_loop,
     "gather_extract": gather_extract,
     "run_scoped": run_scoped,
     "scalar_prefetch": scalar_prefetch,

@@ -2,6 +2,7 @@ use std::marker::PhantomData;
 use std::ops::*;
 
 use super::ir::{Binary, Expression, Unary};
+use super::scalar::{Scalar, ScalarType};
 use super::{Arithmetic, Bf16, DotElement, Element, Float, Scope};
 
 /// A real handle to one immutable IR value in a specific build scope.
@@ -34,6 +35,21 @@ impl<'k, T: Element, const R: usize, const C: usize> Tile<'k, T, R, C> {
         let constant = self.expression(Expression::Splat { value, like: self.value });
         if left { constant.binary(self, op) } else { self.binary(constant, op) }
     }
+    /// `self op scalar` (`scalar op self` when `left`), the scalar filling a
+    /// tile: a constant when it is known, a broadcast when it is computed.
+    fn with_scalar<S: ScalarType>(self, scalar: Scalar<'k, S>, op: Binary, left: bool) -> Self {
+        if let Some(value) = scalar.constant() {
+            return self.scalar(value, op, left);
+        }
+        let filled: Self = match scalar.id(self.scope) {
+            Ok(id) => self.expression(Expression::Broadcast { scalar: id, like: self.value }),
+            Err(error) => {
+                self.scope.graph.borrow_mut().poison(error);
+                return self;
+            }
+        };
+        if left { filled.binary(self, op) } else { self.binary(filled, op) }
+    }
     fn unary(self, op: Unary) -> Self {
         self.expression(Expression::Unary { op, value: self.value })
     }
@@ -49,6 +65,16 @@ impl<'k, T: Element, const R: usize, const C: usize> Tile<'k, T, R, C> {
     /// The static vector shape.
     pub const fn shape(&self) -> [usize; 2] {
         [R, C]
+    }
+}
+impl<'k, T: Arithmetic, const R: usize, const C: usize> Tile<'k, T, R, C> {
+    /// Elementwise minimum (NaN if either element is, for floats).
+    pub fn min(self, other: Self) -> Self {
+        self.binary(other, Binary::Min)
+    }
+    /// Elementwise maximum (NaN if either element is, for floats).
+    pub fn max(self, other: Self) -> Self {
+        self.binary(other, Binary::Max)
     }
 }
 impl<'k, T: Float, const R: usize, const C: usize> Tile<'k, T, R, C> {
@@ -95,6 +121,29 @@ macro_rules! arithmetic {
                 rhs.scalar(f64::from(self), Binary::$op, true)
             }
         }
+        impl<'k, T: Float, const R: usize, const C: usize> $trait<Scalar<'k, f32>>
+            for Tile<'k, T, R, C>
+        {
+            type Output = Self;
+            fn $method(self, rhs: Scalar<'k, f32>) -> Self {
+                self.with_scalar(rhs, Binary::$op, false)
+            }
+        }
+        impl<'k, T: Float, const R: usize, const C: usize> $assign<Scalar<'k, f32>>
+            for Tile<'k, T, R, C>
+        {
+            fn $assign_method(&mut self, rhs: Scalar<'k, f32>) {
+                *self = self.with_scalar(rhs, Binary::$op, false);
+            }
+        }
+        impl<'k, T: Float, const R: usize, const C: usize> $trait<Tile<'k, T, R, C>>
+            for Scalar<'k, f32>
+        {
+            type Output = Tile<'k, T, R, C>;
+            fn $method(self, rhs: Tile<'k, T, R, C>) -> Self::Output {
+                rhs.with_scalar(self, Binary::$op, true)
+            }
+        }
     };
 }
 arithmetic!(Add, add, AddAssign, add_assign, Add);
@@ -134,6 +183,23 @@ macro_rules! integer_scalar {
             type Output = Tile<'k, i32, R, C>;
             fn $method(self, rhs: Tile<'k, i32, R, C>) -> Self::Output {
                 rhs.scalar(f64::from(self), Binary::$op, true)
+            }
+        }
+        impl<'k, const R: usize, const C: usize> $trait<Scalar<'k, i32>> for Tile<'k, i32, R, C> {
+            type Output = Self;
+            fn $method(self, rhs: Scalar<'k, i32>) -> Self {
+                self.with_scalar(rhs, Binary::$op, false)
+            }
+        }
+        impl<'k, const R: usize, const C: usize> $assign<Scalar<'k, i32>> for Tile<'k, i32, R, C> {
+            fn $assign_method(&mut self, rhs: Scalar<'k, i32>) {
+                *self = self.with_scalar(rhs, Binary::$op, false);
+            }
+        }
+        impl<'k, const R: usize, const C: usize> $trait<Tile<'k, i32, R, C>> for Scalar<'k, i32> {
+            type Output = Tile<'k, i32, R, C>;
+            fn $method(self, rhs: Tile<'k, i32, R, C>) -> Self::Output {
+                rhs.with_scalar(self, Binary::$op, true)
             }
         }
     };

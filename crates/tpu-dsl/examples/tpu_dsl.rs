@@ -64,6 +64,27 @@ mod kernels {
         let (_buffer, _semaphore) = wait(outgoing);
     }
 
+    /// A leaky clamp, then rounds of an update that depends on the round.
+    #[entry]
+    pub fn control<const STEPS: usize>(x: &Vmem<f32, 16, 128>, out: &mut Vmem<f32, 16, 128>) {
+        let x = load(x);
+        let mut y = select(x.lt(0.0), x * 0.25, x);
+        for i in 0..STEPS as i32 {
+            y = match i % 3 {
+                0 => y + x,
+                1 => y * 0.5,
+                _ => {
+                    if i > 4 {
+                        y - 1.0
+                    } else {
+                        y.max(0.0)
+                    }
+                }
+            };
+        }
+        store(out, y);
+    }
+
     #[entry]
     pub fn mxu<const M: usize, const K: usize, const N: usize>(
         a: &Vmem<Bf16, M, K>,
@@ -76,23 +97,25 @@ mod kernels {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args
-        .iter()
-        .any(|a| !["--run", "--hbm", "--mxu", "--loop", "--literal"].contains(&a.as_str()))
-    {
-        return Err("usage: tpu_dsl [--hbm | --mxu | --loop | --literal] [--run]".into());
+    if args.iter().any(|a| {
+        !["--run", "--hbm", "--mxu", "--loop", "--literal", "--control"].contains(&a.as_str())
+    }) {
+        return Err(
+            "usage: tpu_dsl [--hbm | --mxu | --loop | --literal | --control] [--run]".into()
+        );
     }
     if args
         .iter()
-        .filter(|a| ["--hbm", "--mxu", "--loop", "--literal"].contains(&a.as_str()))
+        .filter(|a| ["--hbm", "--mxu", "--loop", "--literal", "--control"].contains(&a.as_str()))
         .count()
         > 1
     {
-        return Err("choose one of --hbm, --mxu, --loop and --literal".into());
+        return Err("choose one of --hbm, --mxu, --loop, --literal and --control".into());
     }
     let mxu = args.iter().any(|a| a == "--mxu");
     let repeated = args.iter().any(|a| a == "--loop");
     let literal = args.iter().any(|a| a == "--literal");
+    let control = args.iter().any(|a| a == "--control");
     let kernel = if mxu {
         kernels::mxu::<128, 128, 128>()?
     } else if args.iter().any(|a| a == "--hbm") {
@@ -101,6 +124,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         kernels::repeated()?
     } else if literal {
         kernels::literals::<f32, 16, 128>()?
+    } else if control {
+        kernels::control::<7>()?
     } else {
         kernels::via_vmem::<f32, 16, 128>()?
     };
@@ -117,6 +142,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map(|x| {
             if repeated {
                 (x + x) + x + x
+            } else if control {
+                control_reference(*x, 7)
             } else if literal {
                 10.0 - ((2.0 * x - 3.0) - 1.25) * 2.0
             } else {
@@ -131,4 +158,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     println!("{}: correct", kernel.name());
     Ok(())
+}
+
+/// The `control` kernel on one element, rounded as the TPU rounds `f32`.
+fn control_reference(x: f32, steps: i32) -> f32 {
+    let mut y = if x < 0.0 { x * 0.25 } else { x };
+    for i in 0..steps {
+        y = match i % 3 {
+            0 => y + x,
+            1 => y * 0.5,
+            _ if i > 4 => y - 1.0,
+            _ => y.max(0.0),
+        };
+    }
+    y
 }

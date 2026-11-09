@@ -283,6 +283,79 @@ impl<T: Element, const R: usize, const C: usize> Tile<T, R, C> {
     }
 }
 
+/// An elementwise condition on a tile of `R x C` elements, from a tile
+/// comparison; combine with `&`, `|` and `!`, use with [`select`].
+#[derive(Clone, Copy)]
+pub struct Mask<const R: usize, const C: usize> {
+    never: Infallible,
+}
+
+/// What a tile combines with elementwise: a tile of the same element and
+/// shape, an `f32` for floating tiles, or an `i32` for `i32` tiles.
+pub trait Operand<T: Element, const R: usize, const C: usize>: sealed::Sealed + Copy {}
+impl<T: Element, const R: usize, const C: usize> sealed::Sealed for Tile<T, R, C> {}
+impl<T: Element, const R: usize, const C: usize> Operand<T, R, C> for Tile<T, R, C> {}
+impl<T: Float, const R: usize, const C: usize> Operand<T, R, C> for f32 {}
+impl<const R: usize, const C: usize> Operand<i32, R, C> for i32 {}
+
+macro_rules! comparison {
+    ($($name:ident: $doc:literal),*) => {
+        impl<T: Arithmetic, const R: usize, const C: usize> Tile<T, R, C> {
+            $(
+                #[doc = $doc]
+                pub fn $name(self, _: impl Operand<T, R, C>) -> Mask<R, C> {
+                    match self.never {}
+                }
+            )*
+            /// Elementwise maximum.
+            pub fn max(self, _: impl Operand<T, R, C>) -> Self {
+                match self.never {}
+            }
+            /// Elementwise minimum.
+            pub fn min(self, _: impl Operand<T, R, C>) -> Self {
+                match self.never {}
+            }
+        }
+    };
+}
+comparison!(
+    lt: "Elementwise `<`; false where an operand is NaN.",
+    le: "Elementwise `<=`; false where an operand is NaN.",
+    gt: "Elementwise `>`; false where an operand is NaN.",
+    ge: "Elementwise `>=`; false where an operand is NaN.",
+    eq: "Elementwise `==`; false where an operand is NaN.",
+    ne: "Elementwise `!=`; true where an operand is NaN."
+);
+
+impl<const R: usize, const C: usize> std::ops::BitAnd for Mask<R, C> {
+    type Output = Self;
+    fn bitand(self, _: Self) -> Self {
+        match self.never {}
+    }
+}
+impl<const R: usize, const C: usize> std::ops::BitOr for Mask<R, C> {
+    type Output = Self;
+    fn bitor(self, _: Self) -> Self {
+        match self.never {}
+    }
+}
+impl<const R: usize, const C: usize> std::ops::Not for Mask<R, C> {
+    type Output = Self;
+    fn not(self) -> Self {
+        match self.never {}
+    }
+}
+
+/// `on_true` where `mask` holds, `on_false` elsewhere (`jnp.where`); one of
+/// the two can be a scalar, splatted to the other's shape.
+pub fn select<T: Element, const R: usize, const C: usize>(
+    mask: Mask<R, C>,
+    _on_true: impl Operand<T, R, C>,
+    _on_false: impl Operand<T, R, C>,
+) -> Tile<T, R, C> {
+    match mask.never {}
+}
+
 /// Load a complete VMEM tile. HBM first requires a DMA into VMEM.
 pub fn load<T: Element, const R: usize, const C: usize>(x: &Vmem<T, R, C>) -> Tile<T, R, C> {
     match x.never {}

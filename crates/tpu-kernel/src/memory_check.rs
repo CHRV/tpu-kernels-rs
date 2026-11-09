@@ -176,7 +176,7 @@ fn execute(
             state.known.remove(&value);
             state.views.remove(&value);
         }
-        if name == "scf.yield" {
+        if name == "scf.yield" || name == "scf.condition" {
             return Ok(args.iter().map(|v| state.known.get(v).copied()).collect());
         }
         if name == "scf.for" {
@@ -209,6 +209,52 @@ fn execute(
                     .checked_add(step)
                     .filter(|n| i32::try_from(*n).is_ok())
                     .ok_or_else(|| fail("loop induction overflow"))?;
+            }
+            for (&result, value) in results.iter().zip(carry) {
+                assign(state, result, value);
+            }
+            continue;
+        }
+        if name == "scf.while" {
+            let blocks: Vec<_> = operation
+                .regions()
+                .map(|r| r.deref(ctx).get_head().ok_or_else(|| fail("missing loop region")))
+                .collect::<Result<_>>()?;
+            let [before, after] = blocks[..] else {
+                return Err(fail("expected a condition and a loop body"));
+            };
+            let mut carry: Vec<Option<i64>> =
+                args.iter().map(|v| state.known.get(v).copied()).collect();
+            loop {
+                if *budget == 0 {
+                    return Err(fail("bounded control-flow check budget exhausted"));
+                }
+                *budget -= 1;
+                for (n, &value) in carry.iter().enumerate() {
+                    assign(state, before.deref(ctx).get_argument(n), value);
+                }
+                let tested = execute(ctx, before, state, budget, depth + 1)?;
+                let Some((&condition, passed)) = tested.split_first() else {
+                    return Err(fail("missing loop condition"));
+                };
+                if passed.len() != results.len() {
+                    return Err(fail("invalid loop carry"));
+                }
+                match condition {
+                    Some(0) => {
+                        carry = passed.to_vec();
+                        break;
+                    }
+                    Some(_) => {}
+                    None => return Err(fail("loop condition lacks a bounds proof")),
+                }
+                for (n, &value) in passed.iter().enumerate() {
+                    assign(state, after.deref(ctx).get_argument(n), value);
+                }
+                carry = execute(ctx, after, state, budget, depth + 1)?;
+                if carry.len() != results.len() {
+                    return Err(fail("invalid loop carry"));
+                }
             }
             for (&result, value) in results.iter().zip(carry) {
                 assign(state, result, value);
@@ -273,8 +319,10 @@ fn execute(
                 }
             }
             "arith.addi" | "arith.subi" | "arith.muli" | "arith.remsi" | "arith.divsi"
-            | "arith.cmpi" => {
+            | "arith.andi" | "arith.ori" | "arith.xori" | "arith.shli" | "arith.shrsi"
+            | "arith.maxsi" | "arith.minsi" | "arith.cmpi" => {
                 if let (Some(&a), Some(&b)) = (known.get(&args[0]), known.get(&args[1])) {
+                    let shift = u32::try_from(b).ok().filter(|b| *b < 32);
                     let n = match name.as_str() {
                         "arith.addi" => a.checked_add(b),
                         "arith.subi" => a.checked_sub(b),
@@ -282,6 +330,13 @@ fn execute(
                         "arith.remsi" if a == i64::from(i32::MIN) && b == -1 => None,
                         "arith.remsi" => a.checked_rem(b),
                         "arith.divsi" => a.checked_div(b),
+                        "arith.andi" => Some(a & b),
+                        "arith.ori" => Some(a | b),
+                        "arith.xori" => Some(a ^ b),
+                        "arith.shli" => shift.and_then(|b| a.checked_shl(b)),
+                        "arith.shrsi" => shift.map(|b| a >> b),
+                        "arith.maxsi" => Some(a.max(b)),
+                        "arith.minsi" => Some(a.min(b)),
                         _ => match integer_attr(op, ctx) {
                             Some(0) => Some(i64::from(a == b)),
                             Some(1) => Some(i64::from(a != b)),
@@ -292,11 +347,20 @@ fn execute(
                             _ => None,
                         },
                     };
-                    // Only signed i32 arithmetic is interpreted; other types stay unknown.
-                    let ty = args[0].get_type(ctx).deref(ctx);
-                    if ty.downcast_ref::<IntegerType>().is_some_and(|t| t.width() == 32)
-                        && let Some(n) = n.filter(|n| i32::try_from(*n).is_ok())
-                    {
+                    // Only signed i32 arithmetic and i1 logic are interpreted;
+                    // other types stay unknown.
+                    let width = args[0]
+                        .get_type(ctx)
+                        .deref(ctx)
+                        .downcast_ref::<IntegerType>()
+                        .map(|t| t.width());
+                    let logic = matches!(name.as_str(), "arith.andi" | "arith.ori" | "arith.xori");
+                    let n = match width {
+                        Some(32) => n.filter(|n| i32::try_from(*n).is_ok()),
+                        Some(1) if logic => n.filter(|n| (0..=1).contains(n)),
+                        _ => None,
+                    };
+                    if let Some(n) = n {
                         known.insert(results[0], n);
                     }
                 }

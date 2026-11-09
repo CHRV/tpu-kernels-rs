@@ -2,6 +2,7 @@
 use std::collections::{HashMap, HashSet};
 use syn::visit::Visit;
 
+mod kiln;
 mod typed;
 
 use proc_macro::TokenStream;
@@ -440,6 +441,33 @@ fn lower(
             ::tpu_dsl::__private::Kernel::builder(#kernel_name).checked_memory() #(#specs)* .build(|#builder, #args_ident| { #(#refs)* #(#body)* Ok(()) })
         } },
     )
+}
+
+/// Turn a Rust function into a Kiln kernel builder (`tpu_dsl::kiln::kernel`).
+///
+/// Operand parameters (`&Input<T, R, C>`, `&mut Output<T, R, C>`,
+/// `&HbmInput`, `&mut HbmOutput`, `Buffer`, `Semaphore`, `&Scope`) become the
+/// kernel's operands; the other parameters stay parameters of the function,
+/// which returns `kiln::Result<kiln::Kernel>`. `for` over a range and `while`
+/// run on the TPU unless marked `#[unroll]`; `if` and `match` on device
+/// scalars become `scf.if`. See `tpu_dsl::kiln`.
+#[proc_macro_attribute]
+pub fn kiln_kernel(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match kiln::kernel(attr.into(), item.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
+
+/// Rewrite a Kiln helper's body like a kernel's (`tpu_dsl::kiln::function`):
+/// device `for` / `while` unless `#[unroll]`, `if` and `match` on device
+/// scalars. The signature is kept; the function returns a `kiln::Result`.
+#[proc_macro_attribute]
+pub fn kiln_function(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match kiln::function(attr.into(), item.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
 }
 
 /// Define a module of statically inlined device helpers and kernel entries.

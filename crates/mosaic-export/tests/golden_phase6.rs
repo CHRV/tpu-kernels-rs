@@ -11,12 +11,13 @@ use mosaic_ir::attributes::{
 };
 use mosaic_ir::dialects::arith::{
     AddFOp, AddIOp, AndIOp, CmpIOp, CmpIPredicate, ConstantOp, DivUIOp, ExtUIOp, MaxUIOp, MulFOp,
-    OrIOp, RemSIOp, RemUIOp, SIToFPOp, SelectOp, ShLIOp, ShRSIOp, ShRUIOp, SubFOp, SubIOp, XOrIOp,
+    MulIOp, OrIOp, RemSIOp, RemUIOp, SIToFPOp, SelectOp, ShLIOp, ShRSIOp, ShRUIOp, SubFOp, SubIOp,
+    XOrIOp,
 };
 use mosaic_ir::dialects::func::{FuncOp, ReturnOp};
 use mosaic_ir::dialects::math::{Exp2Op, LogOp};
 use mosaic_ir::dialects::memref::{AllocaOp, LoadOp as MemRefLoadOp, StoreOp as MemRefStoreOp};
-use mosaic_ir::dialects::scf::{ForOp, IfOp, YieldOp};
+use mosaic_ir::dialects::scf::{ConditionOp, ForOp, IfOp, WhileOp, YieldOp};
 use mosaic_ir::dialects::set_attr;
 use mosaic_ir::dialects::tpu::{
     AssumeMultipleOp, BitcastOp, DynamicGatherOp, DynamicRotateOp, EnqueueDmaOp, IotaOp,
@@ -303,6 +304,47 @@ fn pallas_when_else_module(ctx: &mut Context) -> ModuleOp {
 
     row_index_map(ctx, &module, "transform_0", false);
     row_index_map(ctx, &module, "transform_1", false);
+    module
+}
+
+/// `lax.while_loop` carrying an `i32` and a vector while `i * i < 50`: not a
+/// counted loop, so Pallas emits `scf.while`.
+fn pallas_while_loop_module(ctx: &mut Context) -> ModuleOp {
+    let f32 = f32_ty(ctx);
+    let vmem = vmem_ty(ctx, &[8, 128], f32);
+    let vector = vector_ty(ctx, &[8, 128], f32);
+    let module = ModuleOp::new(ctx, mosaic_ir::pliron::ident!("kernel"));
+    let (func, at) = kernel_fn(ctx, &module, "while_loop_kernel", vec![vmem, vmem], vec![]);
+    let (x, o) = (func.argument(ctx, 0), func.argument(ctx, 1));
+
+    let zero = float_const(ctx, at, 0.0);
+    let acc = broadcast(ctx, at, zero, vector);
+    let i = int_const(ctx, at, 0);
+    let while_op = WhileOp::new(ctx, vec![i, acc]);
+    let while_op = put(ctx, at, while_op);
+
+    let before = while_op.before(ctx);
+    let (i, acc) = (before.deref(ctx).get_argument(0), before.deref(ctx).get_argument(1));
+    let inside = At::End(before);
+    let square = emit(ctx, inside, |c| MulIOp::new(c, i, i));
+    let limit = int_const(ctx, inside, 50);
+    let holds = emit(ctx, inside, |c| CmpIOp::new(c, CmpIPredicate::Slt, square, limit));
+    let condition = ConditionOp::new(ctx, holds, vec![i, acc]);
+    put(ctx, inside, condition);
+
+    let after = while_op.after(ctx);
+    let (i, acc) = (after.deref(ctx).get_argument(0), after.deref(ctx).get_argument(1));
+    let inside = At::End(after);
+    let one = int_const(ctx, inside, 1);
+    let next = emit(ctx, inside, |c| AddIOp::new(c, i, one));
+    let value = load(ctx, inside, x, vector);
+    let sum = emit(ctx, inside, |c| AddFOp::new(c, acc, value));
+    let yield_op = YieldOp::with_values(ctx, vec![next, sum]);
+    put(ctx, inside, yield_op);
+
+    let result = while_op.result(ctx, 1);
+    store(ctx, at, o, result, vector);
+    finish(ctx, at);
     module
 }
 
@@ -692,6 +734,13 @@ fn pallas_when_else_matches_jax_output() {
     let mut ctx = Context::new();
     let module = pallas_when_else_module(&mut ctx);
     assert_matches_reference(&ctx, &module, "when_else.body.generic.mlir");
+}
+
+#[test]
+fn pallas_while_loop_matches_jax_output() {
+    let mut ctx = Context::new();
+    let module = pallas_while_loop_module(&mut ctx);
+    assert_matches_reference(&ctx, &module, "while_loop.body.generic.mlir");
 }
 
 #[test]

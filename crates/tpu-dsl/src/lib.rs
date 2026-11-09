@@ -26,10 +26,17 @@
 //! All backend errors are returned. The conservative memory checker runs by
 //! default; it does not prove hardware or compiler safety.
 //!
-//! For typed/generic `#[module]` functions, borrowed HBM/VMEM operands and
-//! explicit DMA, see [`device`] and `examples/tpu_dsl.rs`. This newer language
-//! is a Rust subset with separate type checking and Mosaic generation. Lean
-//! proofs run separately under `formal/`; the runtime does not invoke Lean.
+//! For typed/generic `#[module]` functions, borrowed HBM/VMEM operands,
+//! explicit DMA, and device control flow (`for` over ranges, `if` / `else`,
+//! `match` on `i32`, elementwise masks and `select`), see [`device`], the
+//! crate README and `examples/tpu_dsl.rs`. This newer language is a Rust
+//! subset with separate type checking and Mosaic generation. [`kiln`] builds
+//! kernels from ordinary Rust functions (`#[kiln::kernel]`), whose loops and
+//! branches on device scalars run on the TPU. Lean proofs run separately
+//! under `formal/`; the runtime does not invoke Lean.
+//!
+//! This crate must not depend on the runtime (`tpu-runtime`, `tpu-pjrt`):
+//! it only builds kernels.
 
 pub mod device;
 pub mod kiln;
@@ -42,8 +49,70 @@ pub use tpu_kernel::{Kernel, KernelError};
 #[doc(hidden)]
 pub mod __private {
     pub use tpu_kernel::ScratchSpec;
+    pub use tpu_kernel::{CmpIPredicate, Comparison, FloatScalar, KernelBuilder, Pred, Tile};
     pub use tpu_kernel::{Kernel, KernelError, OperandSpec};
-    pub use tpu_types::{TensorSpec, spec};
+    pub use tpu_types::{DType, TensorSpec, spec};
+
+    /// A `usize` const parameter as the `i32` scalars of a kernel.
+    pub fn host_int(value: usize) -> Result<i32, KernelError> {
+        i32::try_from(value)
+            .map_err(|_| KernelError::Shape(format!("{value} does not fit a device i32")))
+    }
+
+    /// Dimension `axis` of `tile`, for the const parameters of an inlined
+    /// helper.
+    pub fn tile_dim(k: &KernelBuilder, tile: Tile, axis: usize) -> Result<i32, KernelError> {
+        let dims = k.dims(tile);
+        let dim = dims.get(axis).copied().ok_or_else(|| {
+            KernelError::Shape(format!("a tile of rank {} has no axis {axis}", dims.len()))
+        })?;
+        i32::try_from(dim)
+            .map_err(|_| KernelError::Shape(format!("{dim} does not fit a device i32")))
+    }
+
+    /// `lhs / rhs` of two build-time integers, rounding toward zero.
+    pub fn host_div(lhs: i32, rhs: i32) -> Result<i32, KernelError> {
+        lhs.checked_div(rhs)
+            .ok_or_else(|| KernelError::Operand(format!("{lhs} / {rhs} has no i32 value")))
+    }
+
+    /// `lhs % rhs` of two build-time integers, with the sign of `lhs`.
+    pub fn host_rem(lhs: i32, rhs: i32) -> Result<i32, KernelError> {
+        lhs.checked_rem(rhs)
+            .ok_or_else(|| KernelError::Operand(format!("{lhs} % {rhs} has no i32 value")))
+    }
+
+    /// The exclusive end of an inclusive range ending at `last`.
+    pub fn host_after(last: i32) -> Result<i32, KernelError> {
+        last.checked_add(1)
+            .ok_or_else(|| KernelError::Operand(format!("the range ..={last} overflows i32")))
+    }
+
+    /// A device condition with the value `value`.
+    pub fn pred(k: &mut KernelBuilder, value: bool) -> Pred {
+        k.compare(i32::from(value), CmpIPredicate::Eq, 1)
+    }
+
+    /// Logical not of a device condition.
+    pub fn not(k: &mut KernelBuilder, value: Pred) -> Pred {
+        let all = pred(k, true);
+        k.xor(value, all)
+    }
+
+    /// A tile of the shape and element type of `like`, filled with `value`.
+    pub fn broadcast_float(
+        k: &mut KernelBuilder,
+        value: FloatScalar,
+        like: Tile,
+    ) -> Result<Tile, KernelError> {
+        if like.dtype() == DType::F32 {
+            return k.broadcast_float(value, like);
+        }
+        let dims = k.dims(like);
+        let wide = k.full(&dims, DType::F32, 0.0)?;
+        let wide = k.broadcast_float(value, wide)?;
+        k.cast(wide, like.dtype())
+    }
 
     /// Validate a concrete Rust const-generic shape before building IR.
     pub fn tensor_spec<T: crate::device::Element>(

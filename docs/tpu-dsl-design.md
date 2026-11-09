@@ -5,13 +5,41 @@ This implementation studies cuTile-rs at NVIDIA/cuda-rust revision
 then implements the language mechanisms against this repository's existing
 Mosaic builder. No CUDA compiler or CUDA runtime is used.
 
-## Ordinary Rust core without a procedural macro
+## Kiln: ordinary Rust, recorded
 
-`tpu_dsl::kiln` now provides a separate ordinary-Rust frontend: real
-`Tile<'k,T,R,C>` handles refer to private, scoped graph nodes. Overloaded Rust
-operators append nodes directly. Functions, generics, scalar configuration
-parameters, local structs, assignments and destructuring run as normal Rust;
-there is no parsing of source or a second witness function on this path.
+`tpu_dsl::kiln` provides a separate ordinary-Rust frontend: real
+`Tile<'k,T,R,C>` and `Scalar<'k,T>` handles refer to private, scoped graph
+nodes. Overloaded Rust operators append nodes directly. Functions, generics,
+scalar configuration parameters, local structs, assignments and
+destructuring run as normal Rust; no source is parsed for types and there is
+no second witness function on this path.
+
+`#[kiln::kernel]` is a thin rewrite on top: operand parameters become
+declarations in a `build` scope, and the body's control flow is routed
+through functions whose behavior depends on the types, the way the C++
+Kiln's `For` / `If` take lambdas. A `for` over a range calls
+`kiln::__private::for_loop` with the body as a closure taking the index and
+the carried variables; the macro finds the carried variables syntactically
+(outer locals the body assigns, following shadowing) and writes them back
+with a destructuring assignment, so rustc still checks every use. An `if`
+becomes one closure `FnMut(bool, state)` called once (a `bool` condition) or
+twice inside `scf.if` regions (a `Scalar<bool>`), and comparisons go through
+traits whose blanket impls keep Rust's meaning for Rust values. Unlike the
+C++ API, the carried values are not declared by hand (`For(lo, hi, step,
+{&x, &y}, ...)`), and a loop is on the device unless marked `#[unroll]`. The
+recorded graph is a tree of regions (`For`, `If`, `While`, each with its
+arguments, body and yields), lowered through `fori_loop_dynamic`,
+`cond_inferred` / `when` and `while_loop`; a value is only visible in the
+region that defines it and its descendants, as in MLIR.
+
+`#[kiln::function]` applies the same rewrite to a helper and keeps its
+signature, which must return a `kiln::Result` (recording a region can
+fail). A helper has no build scope of its own: the private functions take an
+`Option<&Scope>`, which the helper fills from its parameters that know one
+(tiles, device scalars, operands, `&Scope`, through the `Scoped` trait), and
+a loop falls back on its bounds and carried values. A branch needs none: a
+device condition carries its scope. A thread-local current scope, as in the
+C++ Kiln, would have to forge the scope's brand lifetime, so it is not used.
 
 `build` invokes a higher-ranked callback with an invariant context brand.
 Handles borrow that context and cannot escape or mix with a nested build's
@@ -82,7 +110,10 @@ Rust compilation.
 | Pure helper calls and returns | Generic Rust signatures checked by rustc, calls statically inlined into the builder |
 | Numeric literals | f32 literals with floating tiles and i32 literals with i32 tiles; explicit tile splats, including literal-left operand order |
 | Mutable tile variables | SSA updates; tile type/shape remains checked by the preserved Rust function |
-| Literal-bounded `for` | `scf.for` with nested tuple carries, preserving assignment order; not host unrolling |
+| `for` over a range | `scf.for` (`fori_loop_dynamic`) carrying the assigned outer mutable locals as a nested tuple; device `i32` index; known or device bounds, known step; nests; never unrolled on the host |
+| `if` / `else if` / `else`, `match` on `i32` | Nested `scf.if` (`cond_inferred`): every arm yields the carried locals and the value; a condition known while building is a host `if` that records one branch |
+| Scalars | `i32` / `f32` / `bool`: known values stay host Rust and fold, device values are `arith` scalars; the two meet as device constants |
+| Elementwise conditions | `.lt()` .. `.ne()` give a `Mask<R,C>`; `&`, `|`, `!`; `select`, `.max()`, `.min()` |
 | Backend | Existing Mosaic export → StableHLO custom call → PJRT/libtpu, with no Python |
 
 Whole VMEM operands still have normal host-facing input/output arrays. Naming
@@ -95,9 +126,7 @@ exporter's serialization has not been changed.
 ## What Kiln adds to the language design
 
 The upstream [Kiln umbrella header](https://github.com/google-pytorch/torch_tpu/blob/e48c9b9e8216c2e5f58fa7496271d50179706489/csrc/internal/mosaic/kiln/kiln.h)
-describes an embedded C++ language modeled on Pallas. This review uses the
-upstream source; the earlier local copy was not found in the searched parent
-directories. Kiln provides typed memory references, value/scalar arithmetic,
+describes an embedded C++ language modeled on Pallas. Kiln provides typed memory references, value/scalar arithmetic,
 slicing, scoped allocation, control flow and explicit transfers.
 
 Our existing `tpu-kernel` builder already follows much of that API; see
@@ -110,8 +139,12 @@ there is no implicit integer-to-float conversion as in Kiln's literal wrapper.
 
 Kiln's [control-flow API](https://github.com/google-pytorch/torch_tpu/blob/e48c9b9e8216c2e5f58fa7496271d50179706489/csrc/internal/mosaic/kiln/core/control_flow.h)
 explicitly declares the values a `For` transports. Here the syntax translator
-finds assigned outer mutable tiles and produces the corresponding SSA carries,
-while rustc checks the original assignments. Kiln's
+finds the outer mutable locals a loop body or a branch assigns (a scan that
+follows shadowing) and produces the corresponding SSA carries, while rustc
+checks the original assignments. An `scf.if` needs its result types when it
+is created, before the macro's generated code knows the type of a tile a
+branch returns, so `KernelBuilder::cond_inferred` records both arms in
+detached blocks first and takes the types from the `then` arm. Kiln's
 [reference API](https://github.com/google-pytorch/torch_tpu/blob/e48c9b9e8216c2e5f58fa7496271d50179706489/csrc/internal/mosaic/kiln/core/ref.h)
 and [pipeline API](https://github.com/google-pytorch/torch_tpu/blob/e48c9b9e8216c2e5f58fa7496271d50179706489/csrc/internal/mosaic/kiln/lib/pipeline.h)
 remain the guides for future DSL slices, scoped scratch and double buffering.
@@ -140,9 +173,10 @@ rounding follow the device operations, with no inserted CPU panic checks.
 The language currently excludes distributed/ICI operations, dynamic indexing,
 blocked/partitioned grids, arbitrary user structs/traits, cross-module helper
 resolution, generic helper elements inferred solely from a return type, and
-memory-operand helper functions. Literal-bounded loops have an unused index,
-outer mutable tile carries, and tile-only bodies; nested loops and branch
-control flow are future additions. Hardware layouts, VMEM capacity and numerical
+memory-operand helper functions. Control flow has no `while`, `break`,
+`continue`, early `return` or `if let`; masks and booleans cannot be carried
+by a region (they are not `scf` carry types here), and a region cannot move a
+buffer, semaphore or DMA declared outside it. Hardware layouts, VMEM capacity and numerical
 behavior still depend on the target generation and libtpu.
 
 All Lean proofs and their checking stay in `formal/`. Rust only emits candidate
@@ -151,7 +185,11 @@ loop syntax has not been added to that Lean translation validator. Acceptance
 of legacy certificates is not a proof of these new lowering rules.
 
 Tests cover generic specializations, casts across helper generic scopes, bf16
-and int8 accumulator types, DMA/wait IR, and tile-carry loops. Compile-fail
+and int8 accumulator types, DMA/wait IR, and tile-carry loops.
+`tests/control_flow.rs` runs the emitted Mosaic of nested loops, `if` chains,
+`match` arms, masks, known conditions, stores and DMAs inside regions on
+uniform arrays with a small interpreter, and the macro's unit tests cover
+writes that count only on every path and the rejected control flow. Compile-fail
 examples cover incompatible returned shapes, incorrect accumulation types,
 uninitialized scratch, missing waits, use of a moved buffer and overlapping
 exclusive HBM borrows. The emitted examples are also checked by the real local

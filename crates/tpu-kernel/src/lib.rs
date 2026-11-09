@@ -124,9 +124,9 @@ pub use spec::{Grid, IndexMap, OperandSpec, Placement, ScratchSpec};
 pub use tile_ops::Comparison;
 pub use tpu_types::DType;
 pub use values::{
-    Carry, Dma, DmaOptions, DmaSemaphore, DmaSemaphoreGrid, DmaSemaphores, FloatScalar, HbmDma,
-    HbmRef, HbmView, Ix, Mask, Pred, Ref, Scalar, ScalarArg, Semaphore, SemaphoreGrid, Semaphores,
-    SmemDma, SmemRef, Tile, UScalar, Vmem, VmemBuffer, VmemDma, VmemSlice,
+    Carried, Carry, Dma, DmaOptions, DmaSemaphore, DmaSemaphoreGrid, DmaSemaphores, FloatScalar,
+    HbmDma, HbmRef, HbmView, Ix, Mask, Pred, Ref, Scalar, ScalarArg, Semaphore, SemaphoreGrid,
+    Semaphores, SmemDma, SmemRef, Tile, UScalar, Vmem, VmemBuffer, VmemDma, VmemSlice,
 };
 
 /// Errors raised while building a kernel.

@@ -1,5 +1,6 @@
 use std::marker::PhantomData;
 
+use super::flow::Scoped;
 use super::ir::{Allocation, Expression, Role, Space, Transfer};
 use super::{Element, Result, Scope, Tile, error};
 
@@ -220,5 +221,41 @@ impl<'k, T: Element, const R: usize, const C: usize> Dma<'k, '_, T, R, C> {
         }
         scope.graph.borrow_mut().wait(self.transfer)?;
         Ok((self.buffer, self.semaphore))
+    }
+}
+
+/// Records an incoming transfer, as [`Scope::copy_in`] does.
+pub fn copy_in<'k, 'a, T: Element, const R: usize, const C: usize>(
+    source: &'a HbmInput<'k, T, R, C>,
+    buffer: Buffer<'k, T, R, C>,
+    semaphore: Semaphore<'k>,
+) -> Result<Dma<'k, 'a, T, R, C>> {
+    let scope = buffer.scope;
+    scope.copy_in(source, buffer, semaphore)
+}
+
+/// Records an outgoing transfer, as [`Scope::copy_out`] does.
+pub fn copy_out<'k, 'a, T: Element, const R: usize, const C: usize>(
+    buffer: Buffer<'k, T, R, C>,
+    destination: &'a mut HbmOutput<'k, T, R, C>,
+    semaphore: Semaphore<'k>,
+) -> Result<Dma<'k, 'a, T, R, C>> {
+    let scope = buffer.scope;
+    scope.copy_out(buffer, destination, semaphore)
+}
+
+macro_rules! scoped {
+    ($($name:ident),+) => {$(
+        impl<'k, T: Element, const R: usize, const C: usize> Scoped<'k> for $name<'k, T, R, C> {
+            fn scope(&self) -> Option<&'k Scope<'k>> {
+                Some(self.scope)
+            }
+        }
+    )+};
+}
+scoped!(Input, Output, Buffer, HbmInput, HbmOutput);
+impl<'k> Scoped<'k> for Semaphore<'k> {
+    fn scope(&self) -> Option<&'k Scope<'k>> {
+        Some(self.scope)
     }
 }

@@ -1,5 +1,7 @@
 //! Checked memory policy exercised through real authoring and DMA operations.
-use tpu_kernel::{Grid, Ix, Kernel, KernelDef, KernelError, OperandSpec, ScratchSpec};
+use tpu_kernel::{
+    CmpIPredicate, Grid, Ix, Kernel, KernelDef, KernelError, OperandSpec, ScratchSpec,
+};
 use tpu_types::spec;
 
 fn kernel() -> KernelDef {
@@ -248,6 +250,40 @@ fn loop_offsets_alignment_and_last_iteration_bounds() {
                 sem = Some(s);
                 Ok(())
             })?;
+            Ok(())
+        });
+        if success {
+            assert!(result.is_ok(), "{:?}", result.err());
+        } else {
+            rejected(result, "outside");
+        }
+    }
+}
+
+#[test]
+fn while_loops_are_checked_iteration_by_iteration() {
+    for (limit, success) in [(16, true), (24, false)] {
+        let result = kernel().build(|k, a| {
+            let src = a.hbm_input(0)?;
+            let mut buf = Some(a.take_vmem(0)?);
+            let mut sem = Some(a.take_semaphore(2)?);
+            let start = k.constant(0);
+            k.while_loop(
+                start,
+                |k, row| Ok(k.compare(row, CmpIPredicate::Slt, limit)),
+                |k, row| {
+                    let at = k.multiple_of(row, 8);
+                    let dma = k.copy_in(
+                        src.at([Ix::ds(at, 8)]),
+                        buf.take().unwrap(),
+                        sem.take().unwrap(),
+                    )?;
+                    let (b, s) = k.wait(dma);
+                    buf = Some(b);
+                    sem = Some(s);
+                    Ok(k.iadd(row, 8))
+                },
+            )?;
             Ok(())
         });
         if success {

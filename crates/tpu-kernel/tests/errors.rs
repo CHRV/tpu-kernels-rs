@@ -1,6 +1,8 @@
 //! Build-time errors of the kernel API.
 
-use tpu_kernel::{Grid, IndexMap, Ix, Kernel, KernelError, OperandSpec, ScratchSpec};
+use tpu_kernel::{
+    CmpIPredicate, Grid, IndexMap, Ix, Kernel, KernelError, OperandSpec, ScratchSpec,
+};
 use tpu_types::{DType, TensorSpec, spec};
 
 fn dma_kernel() -> tpu_kernel::KernelDef {
@@ -159,6 +161,54 @@ fn cond_branches_must_agree_with_like() {
             Ok(())
         });
     assert!(matches!(result, Err(KernelError::Shape(_))));
+}
+
+#[test]
+fn inferred_cond_branches_must_agree() {
+    let t = OperandSpec::vmem(spec::f32([8, 128]));
+    let wide = OperandSpec::vmem(spec::f32([16, 128]));
+    let result =
+        Kernel::builder("bad_cond").input(t.clone()).input(wide).output(t).build(|k, args| {
+            let (x, y) = (k.load(&args.input(0)?)?, k.load(&args.input(1)?)?);
+            let always = k.eq(0, 0);
+            k.cond_inferred(always, |_| Ok(x), |_| Ok(y))?;
+            Ok(())
+        });
+    assert!(matches!(result, Err(KernelError::Shape(_))));
+}
+
+#[test]
+fn inferred_cond_yields_the_types_of_its_branches() {
+    let t = OperandSpec::vmem(spec::f32([8, 128]));
+    let result = Kernel::builder("cond").input(t.clone()).output(t).build(|k, args| {
+        let (x, out) = (k.load(&args.input(0)?)?, args.output(0)?);
+        let first = k.eq(0, 1);
+        let (tile, (count, ())) = k.cond_inferred(
+            first,
+            |k| Ok((k.add(x, x)?, (k.constant(1), ()))),
+            |k| Ok((k.mul(x, x)?, (k.constant(2), ()))),
+        )?;
+        let count = k.broadcast(count, tile)?;
+        let total = k.add(tile, count)?;
+        k.store(&out, total)
+    });
+    assert!(result.is_ok());
+}
+
+#[test]
+fn while_loop_body_keeps_the_carry_types() {
+    let t = OperandSpec::vmem(spec::f32([8, 128]));
+    let result = Kernel::builder("while").input(t.clone()).output(t).build(|k, args| {
+        let (x, out) = (k.load(&args.input(0)?)?, args.output(0)?);
+        let start = k.constant(0);
+        let (_, tile) = k.while_loop(
+            (start, x),
+            |k, (i, _)| Ok(k.compare(i, CmpIPredicate::Slt, 4)),
+            |k, (i, tile)| Ok((k.iadd(i, 1), k.cast(tile, DType::BF16)?)),
+        )?;
+        k.store(&out, tile)
+    });
+    assert!(matches!(result, Err(KernelError::Shape(_))), "{:?}", result.err());
 }
 
 #[test]
@@ -699,7 +749,7 @@ fn chunk_stream_checks_chunks_and_regions() {
     // The stream advances only where it was started.
     let result = chunk_stream_kernel(32, |k, mut stream| {
         let always = k.constant(1);
-        let always = k.compare(always, tpu_kernel::CmpIPredicate::Eq, 1);
+        let always = k.compare(always, CmpIPredicate::Eq, 1);
         k.when(always, |k| k.stream_next(&mut stream, |_, _, _| Ok(())))
     });
     assert!(matches!(result, Err(KernelError::DmaCrossesRegion)), "{:?}", result.err());

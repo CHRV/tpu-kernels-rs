@@ -23,11 +23,12 @@ tpu-kernel ──► mosaic-ir ──► mosaic-export ──► tpu-hlo ──�
 | `tpu-pjrt` | safe PJRT wrapper: plugin, client, buffers, executables | tpu-pjrt-sys, tpu-types |
 | `mosaic-ir` | pliron ops/types/attrs mirroring MLIR (`func`, `arith`, `math`, `scf`, `vector`, `tpu`) | tpu-types |
 | `mosaic-export` | pliron module → `stable_mosaic.`-prefixed generic MLIR | mosaic-ir |
-| `tpu-dsl` | restricted Rust syntax for checked Mosaic kernels | tpu-dsl-macros, tpu-kernel, tpu-types |
+| `tpu-dsl` | Rust syntax for checked Mosaic kernels: typed `#[module]` device functions (device `for`, `if`, `match`, masks, DMAs; `tests/control_flow.rs` runs their Mosaic on uniform arrays) and `kiln`, kernels as Rust functions (`#[kiln::kernel]`: device `for` / `while` unless `#[unroll]`, `if` / `match` on `Scalar<bool>` as `scf.if`; `#[kiln::function]` helpers with the same rewriting; `tests/kiln_control.rs`) | tpu-dsl-macros, tpu-kernel, tpu-types |
 | `tpu-dsl-macros` | procedural macro lowering the TPU DSL | none (leaf) |
 | `tpu-kernel` | Kiln-shaped authoring API (`Kernel`, `Ref`, `Tile`) | mosaic-ir, tpu-types |
 | `tpu-runtime` | `lower` / `lower_call` (no TPU), `Runtime::compile` / `run`, `compile_graph` (programs), `with_cores` / `upload_shards` and `compile_replicated` / `run_replicated` for several cores, and `DeviceArray` / `run_device` for arrays that stay in TPU memory | all of the above |
 | `tpu-transformer-kernels` | shared transformer TPU primitives (qwen35 compatibility exports); Flash options preserve original quantized parameters | tpu-kernel, tpu-types |
+| `tpu-ops` | the ops of Qwen3.5-2B as contracts, tokamax-style: host `f64` reference, named shapes (`Spec`), fault control, TPU backend over the kernels (`examples/ops_check`; `tests/specs.rs` needs no TPU) | tpu-kernel, tpu-runtime, tpu-transformer-kernels, tpu-types |
 | `qwen35` | Qwen3.5-2B and Qwen3.8-27B: checkpoint (`bf16`, int4), tokenizer, kernels, passes (one program each), chunked prompt reading, images, generation, batching, tensor parallelism over several chips | tpu-kernel, tpu-runtime, tpu-types, tpu-checkpoint, tpu-kv-cache |
 | `qwen38-flash-next` | separate Flash-Next native text path, original AutoRound W4A16, layer model parallelism, lazy N-gram lookup and int4/bf16 QSA/RAM KV; model validation pending | tpu-types, tpu-checkpoint, tpu-kv-cache, tpu-kernel, tpu-runtime, tpu-transformer-kernels |
 
@@ -389,7 +390,11 @@ ms and each new token 37 ms.
     `stream_next` calls, which must happen where the stream was started
     (`examples/weight_stream`);
   - control flow: `when`, `fori_loop` carrying any `Carry` (a `Tile`, a
-    `Scalar`, or tuples of them).
+    `Scalar`, or tuples of them), `while_loop(init, condition, body)`
+    (`scf.while`, golden `while_loop`; the memory checker runs it iteration
+    by iteration and needs a known condition). `Carried` (a tile or any
+    scalar) and `Vec<C>` carry a number of values chosen while the kernel is
+    built (the `tpu-dsl` Kiln lowering uses them).
 - Safety rules enforced by types or at build time: `VmemBuffer` and
   `DmaSemaphore` move into a `Dma` and come back only from `wait`; a
   `VmemSlice` borrows its buffer, which then cannot go into a DMA; a DMA not
@@ -411,7 +416,9 @@ ms and each new token 37 ms.
     `u32` tiles work with `add`..`min`, comparisons and shifts;
   - math: `exp2`, `log2`, `reciprocal(approx)`;
   - control flow: `when_else`, `cond` (branches return a `Carry`, typed by
-    `like`), `fori_loop_step`, `run_scoped` (scratch that lives in a scope);
+    `like`), `cond_inferred` (typed by what `then` returns: the arms are
+    recorded in detached blocks, then moved into the `scf.if`),
+    `fori_loop_step`, `run_scoped` (scratch that lives in a scope);
   - memory: `store_masked`, SMEM (`OperandSpec::smem`,
     `ScratchSpec::Smem`, `smem_load` / `smem_store` / `_f32`), scalar
     prefetch (`KernelDef::scalar_prefetch`, read by the body through
@@ -566,6 +573,14 @@ ms and each new token 37 ms.
 - Known limits: unsigned `max`/`min`
   go through the sign bit. libtpu 0.0.50 cannot legalize `maxui`/`minui`, and
   0.0.51 compiles them but computes a signed max/min (`reference/README.md`).
+
+## Agent skills
+
+`skills/` holds skills for writing and measuring kernels with this API (`write-tpu-kernels`,
+`code-reference`, `roofline-analysis`, `critical-review`), adapted from
+`google-pytorch/tpu-agent-suite`; `skills/README.md` says what changed and how to install them. They
+use tokamax's `reference.py` files as oracles (`code-reference/MAP.md` lists them) and carry the v5e
+facts in `skills/write-tpu-kernels/references/`.
 
 ## Code style
 
