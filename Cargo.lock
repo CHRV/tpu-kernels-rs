@@ -1234,6 +1234,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tpu-ops"
+version = "0.1.0"
+dependencies = [
+ "mosaic-export",
+ "thiserror",
+ "tpu-kernel",
+ "tpu-runtime",
+ "tpu-transformer-kernels",
+ "tpu-types",
+]
+
+[[package]]
 name = "tpu-pjrt"
 version = "0.1.0"
 dependencies = [

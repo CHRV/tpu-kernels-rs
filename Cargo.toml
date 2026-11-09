@@ -19,6 +19,7 @@ tpu-dsl = { path = "crates/tpu-dsl" }
 tpu-dsl-macros = { path = "crates/tpu-dsl-macros" }
 tpu-checkpoint = { path = "crates/tpu-checkpoint" }
 tpu-kv-cache = { path = "crates/tpu-kv-cache" }
+tpu-ops = { path = "crates/tpu-ops" }
 tpu-hlo = { path = "crates/tpu-hlo" }
 tpu-kernel = { path = "crates/tpu-kernel" }
 tpu-pjrt = { path = "crates/tpu-pjrt" }
@@ -54,3 +55,8 @@ todo = "warn"
 [profile.dev]
 # Keep debug builds fast to link; agents rebuild often.
 debug = "line-tables-only"
+
+# The host references of tpu-ops are loops over 128x128 states in `f64`: too
+# slow to test unoptimized.
+[profile.dev.package.tpu-ops]
+opt-level = 3

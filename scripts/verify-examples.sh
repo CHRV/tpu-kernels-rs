@@ -56,6 +56,13 @@ for path in "$work"/moe/*.mlir; do
     "$python" -I tools/mosaic/check.py "$path" | sed "s|$work/||" || status=1
   fi
 done
+# The specs of tpu-ops (no TPU): the kernel of each named shape.
+cargo build -q -p tpu-ops --examples
+mkdir -p "$work/tpu-ops"
+target/debug/examples/ops_check emit "$work/tpu-ops"
+for path in "$work"/tpu-ops/*.mlir; do
+  "$python" -I tools/mosaic/check.py "$path" | sed "s|$work/||" || status=1
+done
 # The model's passes: each one program of every kernel of a pass.
 mkdir -p "$work/qwen35-passes"
 target/debug/examples/kernel_check emit-passes crates/qwen35/tests/data "$work/qwen35-passes"
