@@ -1,0 +1,19 @@
+[package]
+name = "tpu-ops"
+description = "The operations of Qwen3.5 as contracts: host references, named shapes, fault controls and a TPU backend."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mosaic-export.workspace = true
+thiserror.workspace = true
+tpu-kernel.workspace = true
+tpu-runtime.workspace = true
+tpu-transformer-kernels.workspace = true
+tpu-types.workspace = true
+
+[lints]
+workspace = true

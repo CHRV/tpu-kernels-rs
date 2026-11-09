@@ -1,0 +1,14 @@
+{
+  "chip": "v5e",
+  "ops": [
+    {"name": "q_proj", "kind": "matmul", "m": 16, "k": 2048, "n": 6144, "dtype": "bf16",
+     "tensors": [
+       {"name": "weight", "bytes": 25165824, "role": "external"},
+       {"name": "x", "bytes": 65536, "role": "external"},
+       {"name": "q", "bytes": 196608, "role": "intermediate"}]},
+    {"name": "rotary", "kind": "vpu", "flops": 600000,
+     "tensors": [
+       {"name": "q", "bytes": 196608, "role": "intermediate"},
+       {"name": "q_rot", "bytes": 196608, "role": "external"}]}
+  ]
+}

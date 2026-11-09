@@ -1,3 +1,4 @@
 /target
 /.venv-jax
 __pycache__/
+/code-reference/
