@@ -193,4 +193,8 @@ writes that count only on every path and the rejected control flow. Compile-fail
 examples cover incompatible returned shapes, incorrect accumulation types,
 uninitialized scratch, missing waits, use of a moved buffer and overlapping
 exclusive HBM borrows. The emitted examples are also checked by the real local
-Mosaic dialect verifier. These new paths have not yet been run on a TPU.
+Mosaic dialect verifier. On a TPU (Colab v5e, libtpu 0.0.50, 2026-11-09) the `kiln` examples
+`kiln --run` and `kiln_tour --run` pass against Rust references: `scf.for`,
+`scf.while`, `scf.if`, `match` chains, DMAs in a device loop and
+`#[kiln::function]` helpers. The `#[module]` paths of this document's earlier
+sections have not been run on a TPU.
