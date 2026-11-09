@@ -34,6 +34,14 @@ if rg -q 'sorryAx' "$check_dir/lean.log"; then
     echo 'Unproved Lean declaration detected.' >&2
     exit 1
 fi
+"$LEAN_BIN" -DwarningAsError=true DmaLoop.lean >>"$check_dir/lean.log" 2>&1 || {
+    cat "$check_dir/lean.log"; exit 1;
+}
+if rg -q 'sorryAx' "$check_dir/lean.log"; then
+    cat "$check_dir/lean.log"
+    echo 'Unproved Lean declaration detected.' >&2
+    exit 1
+fi
 echo 'Lean: proofs checked; axiom audit in lean.log.'
 
 check_model() {
@@ -55,8 +63,33 @@ check_model() {
     rg 'Version|Model checking completed|Invariant .* is violated|states generated,|depth of|Finished in' "$check_dir/$config.log"
 }
 
+# DmaLoop.tla: expected is "ok", an invariant name, or "deadlock".
+check_loop() {
+    local variant=$1 expected=$2 status=0
+    "$JAVA_BIN" -Djava.rmi.server.hostname=127.0.0.1 -XX:+UseParallelGC -Xmx1g \
+        -cp "$TLA_JAR" tlc2.TLC -workers 2 -fp 0 -seed 1 \
+        -metadir "$check_dir/loop-$variant-states" -config "DmaLoop-$variant.cfg" DmaLoop.tla \
+        >"$check_dir/loop-$variant.log" 2>&1 || status=$?
+    case $expected in
+        ok) [[ $status -eq 0 ]] && rg -qF 'Model checking completed. No error has been found.' \
+                "$check_dir/loop-$variant.log" || { cat "$check_dir/loop-$variant.log"; return 1; } ;;
+        deadlock) [[ $status -eq 11 ]] && rg -qF 'Deadlock reached.' "$check_dir/loop-$variant.log" \
+                || { cat "$check_dir/loop-$variant.log"; return 1; } ;;
+        *) [[ $status -eq 12 ]] && rg -qF "Invariant $expected is violated." "$check_dir/loop-$variant.log" \
+                || { cat "$check_dir/loop-$variant.log"; echo "Expected $expected violation" >&2; return 1; } ;;
+    esac
+    echo "DmaLoop $variant: $expected as expected"
+    rg 'states generated,' "$check_dir/loop-$variant.log" || true
+}
+
 check_model DmaLifecycle
 check_model NoLocks NoConflictingDma
 check_model EarlyWait LeaseHoldsUntilCompletion
 check_model BusyReassign OwnersStable
+check_loop peeled ok
+check_loop guarded ok
+check_loop always NoDmaLeft
+check_loop unguarded NoDmaLeft
+check_loop late NoBad
+check_loop doublewait deadlock
 echo 'All proofs, invariants and expected counterexamples checked.'

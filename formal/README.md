@@ -229,3 +229,61 @@ small functional theorem to real DSL-generated Mosaic artifacts. Run
 `RUSTC_WRAPPER= bash formal/check-compiler.sh` for the general proof, accepted
 certificates and deliberate wrong-compilation rejection tests. Its source
 extraction and backend semantics remain explicit trusted boundaries.
+
+## Loop-carried DMA tokens (`DmaLoop.lean`, `DmaLoop.tla`)
+
+A proposed rule, not yet in `tpu-kernel`: a started DMA is a value that owns its
+VMEM buffer until `wait` returns it, and it may be carried through `fori_loop`,
+`while_loop` and `when` like a tile. The type of every carried variable must be
+the same at the end of a body as at its start, and both arms of a conditional
+must end with the same types. It would let a kernel start the DMA of the next
+slot or block before it works on the current one (software pipelining), which
+the present rule (a DMA must be waited for in the region that started it)
+forbids.
+
+**Lean** (`DmaLoop.lean`, Lean 4.35.0, `Std` only, no `sorry`; the axioms are
+`propext` and `Quot.sound`). A small language with `start`, `wait`, `use`,
+`release`, `move`, sequence, a loop run any number of times (zero included) and
+a conditional with either arm. Execution is a relation, so a theorem covers
+every trip count and every branch. Proved for every well-typed statement:
+
+- `preservation`: from a store that agrees with the context, every execution
+  ends in a store that agrees with the final context, and no physical buffer is
+  held by two variables;
+- `no_stuck`: no execution gets stuck, that is, a `wait` never has nothing to
+  wait for (on hardware, a hang) and a `use` always finds its buffer idle;
+- `no_use_while_in_flight`: a buffer a variable holds is in no DMA;
+- `no_dma_left`: if the final context holds no DMA, no execution leaves one
+  unwaited;
+- `pipeline_safe`: the double-buffered pipeline (first DMA, loop of prefetching
+  iterations, last wait) neither sticks nor leaks, whatever the trip count.
+
+It also proves what the rule rejects: a `wait` with no DMA started, a loop that
+starts a DMA it does not wait for (`leaking_loop`), and a prefetch under a
+condition (`guarded_prefetch_rejected`). The last one is the price: a loop whose
+last iteration skips the prefetch is safe at run time (see TLA+ below) but does
+not type, so it must be peeled, as `pipeline` is.
+
+**TLA+** (`DmaLoop.tla`, six `DmaLoop-*.cfg`). The unrolled steps of the
+pipeline for 0 to 5 blocks, against an engine that completes transfers at any
+time, with two buffers. Invariants: no second DMA into a busy buffer, no use of
+a buffer before its wait or of the wrong block, every DMA waited at the end,
+every block used once, and no deadlock.
+
+| Configuration | Expected result | Found |
+|---|---|---|
+| `peeled` | passes | 152 states generated, no error |
+| `guarded` (prefetch only if there is a next block) | passes: safe, but rejected by the Lean rule | 152 states, no error |
+| `always` (prefetch on the last iteration too) | `NoDmaLeft` violated | 56 states |
+| `unguarded` (first DMA started with zero blocks) | `NoDmaLeft` violated | 10 states |
+| `late` (use before wait) | `NoBad` violated | 23 states |
+| `doublewait` (one wait too many) | deadlock | 57 states |
+
+**What this does not show.** The Rust code: the model is of the rule, and an
+implementation can still disagree with it. Rust is affine, not linear, so a
+`Dma` can be dropped; the in-flight counter of `KernelBuilder` must still
+catch that, and the model does not represent it. Hardware: the engine is the
+abstract one, completion is assumed, and `wait` is assumed to return only after
+completion. Addresses inside a buffer (`TPUMemory.lean`) and several buffers
+sharing one semaphore are not covered. The TLA+ instance is finite (0 to 5
+blocks, two buffers).
