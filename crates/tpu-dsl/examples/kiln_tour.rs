@@ -239,7 +239,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         let out = out.first().ok_or("no output")?.to_f32()?;
         for (x, y) in x.iter().zip(&out) {
             let want = expected(*x);
-            if (y - want).abs() > 1e-5 * want.abs().max(1.0) {
+            // The TPU's `tanh` is off by about 4e-5 (reference/README.md), twice
+            // in `layers`.
+            if (y - want).abs() > 1e-4 * want.abs().max(1.0) {
                 return Err(format!("{name}: f({x}) = {y}, expected {want}").into());
             }
         }

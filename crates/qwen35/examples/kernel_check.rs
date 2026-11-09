@@ -878,7 +878,7 @@ fn pick_case(
             match sample {
                 None => f64::from(row[i]),
                 Some((key, temperature)) => {
-                    let u = kernels::uniform_host((r * vocab + i) as u32, key);
+                    let u = kernels::uniform_host(i as u32, key);
                     f64::from(row[i]) / f64::from(temperature) - (-f64::from(u).ln()).ln()
                 }
             }

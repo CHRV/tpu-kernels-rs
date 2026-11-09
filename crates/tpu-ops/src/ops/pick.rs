@@ -1,6 +1,6 @@
 //! Choosing the next token from the logits: the argmax of each row, or a
 //! Gumbel-max sample of `softmax(logits / temperature)` with noise from a
-//! hash of `(key, row, index)` that [`uniform_host`](kernels::uniform_host)
+//! hash of `(key, index)`, the key of each row that [`uniform_host`](kernels::uniform_host)
 //! reproduces.
 use tpu_transformer_kernels::{self as kernels, Numerics, ROWS};
 use tpu_types::HostArray;
@@ -47,7 +47,7 @@ impl Pick {
                 match self.sample {
                     None => f64::from(row[i]),
                     Some((key, temperature)) => {
-                        let u = kernels::uniform_host((r * vocab + i) as u32, key);
+                        let u = kernels::uniform_host(i as u32, key);
                         f64::from(row[i]) / f64::from(temperature) - (-f64::from(u).ln()).ln()
                     }
                 }
