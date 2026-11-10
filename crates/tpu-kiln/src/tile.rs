@@ -1,15 +1,21 @@
 //! Tiles typed by kind and rank.
 
 use std::marker::PhantomData;
-use std::ops::{Add, BitAnd, BitOr, Div, Mul, Neg, Not, Shl, Shr, Sub};
+use std::ops::{
+    Add, AddAssign, BitAnd, BitOr, BitXor, Div, DivAssign, Mul, MulAssign, Neg, Not, Shl, Shr, Sub,
+    SubAssign,
+};
 
-use tpu_kernel::{Comparison, KernelBuilder, KernelError, Mask as RawMask, Tile as RawTile};
+use tpu_kernel::{
+    Comparison, DotOptions, KernelBuilder, KernelError, Mask as RawMask, Tile as RawTile,
+};
 
 use crate::cx::Kx;
 use crate::kind::{
-    Arith, CastTo, Data, Dotted, Float, Int, IntDType, Kind, Mask, Signed, Summable, Target, UInt,
-    UIntDType,
+    Arith, CastTo, Data, Dotted, Float, FloatDType, Int, IntDType, Kind, Mask, Signed, Summable,
+    Target, UInt, UIntDType,
 };
+use crate::scalar::Scalar;
 
 /// A vector value of kind `K` and `D` dimensions. The dimensions and the dtype are run-time
 /// values of the builder; `D` and `K` are checked by the Rust compiler.
@@ -19,6 +25,8 @@ use crate::kind::{
 pub struct Tile<'c, const D: usize, K: Kind> {
     kx: Kx<'c>,
     pub(crate) raw: Option<K::Raw>,
+    /// The region that defined it: usable while that region is open.
+    scope: u32,
     kind: PhantomData<K>,
 }
 
@@ -45,12 +53,26 @@ pub(crate) fn check_rank<const D: usize>(
 
 impl<'c, const D: usize, K: Kind> Tile<'c, D, K> {
     pub(crate) fn wrap(kx: Kx<'c>, raw: Option<K::Raw>) -> Self {
-        Self { kx, raw, kind: PhantomData }
+        Self { kx, raw, scope: kx.scope(), kind: PhantomData }
+    }
+
+    /// The context the tile was recorded in.
+    pub fn kx(self) -> Kx<'c> {
+        self.kx
+    }
+
+    /// The `tpu-kernel` value as an operand: `None` when poisoned, or when the region that
+    /// defined it is closed (the kernel is then poisoned with the line of the use).
+    #[track_caller]
+    pub(crate) fn live(self) -> Option<K::Raw> {
+        let raw = self.raw?;
+        self.kx.check_open(self.scope).then_some(raw)
     }
 
     /// The `tpu-kernel` value, `None` once an operation was refused.
+    #[track_caller]
     pub fn into_raw(self) -> Option<K::Raw> {
-        self.raw
+        self.live()
     }
 
     /// Whether an earlier operation was refused.
@@ -76,9 +98,26 @@ impl<'c, const D: usize, K: Kind> Tile<'c, D, K> {
         f: impl FnOnce(&mut KernelBuilder<'_>, K::Raw) -> Result<O::Raw, KernelError>,
     ) -> Tile<'c, E, O> {
         // A `match`, not `and_then`: `#[track_caller]` does not cross a closure.
-        let raw = match self.raw {
+        let raw = match self.live() {
             Some(a) => self.kx.emit(|b| f(b, a)),
             None => None,
+        };
+        Tile::wrap(self.kx, raw)
+    }
+
+    /// Records `f` on this tile and a tile of another kind, giving a tile of this kind.
+    #[track_caller]
+    fn zip_with<J: Kind<Raw = RawTile>>(
+        self,
+        other: Tile<'c, D, J>,
+        f: impl FnOnce(&mut KernelBuilder<'_>, RawTile, RawTile) -> Result<RawTile, KernelError>,
+    ) -> Tile<'c, D, K>
+    where
+        K: Kind<Raw = RawTile>,
+    {
+        let raw = match (self.live(), other.live()) {
+            (Some(a), Some(c)) => self.kx.emit(|b| f(b, a, c)),
+            _ => None,
         };
         Tile::wrap(self.kx, raw)
     }
@@ -90,7 +129,7 @@ impl<'c, const D: usize, K: Kind> Tile<'c, D, K> {
         rhs: Self,
         f: impl FnOnce(&mut KernelBuilder<'_>, K::Raw, K::Raw) -> Result<O::Raw, KernelError>,
     ) -> Tile<'c, D, O> {
-        let raw = match (self.raw, rhs.raw) {
+        let raw = match (self.live(), rhs.live()) {
             (Some(a), Some(c)) => self.kx.emit(|b| f(b, a, c)),
             _ => None,
         };
@@ -100,9 +139,10 @@ impl<'c, const D: usize, K: Kind> Tile<'c, D, K> {
 
 impl<'c, const D: usize, K: Data> Tile<'c, D, K> {
     /// The dimensions the builder gave this tile (zeros when poisoned).
+    #[track_caller]
     pub fn dims(self) -> [i64; D] {
         let mut out = [0; D];
-        if let Some(a) = self.raw {
+        if let Some(a) = self.live() {
             // `emit` cannot fail here: `dims` is infallible, and a poisoned context is
             // reported by the next recorded operation.
             let dims = self.kx.emit(|b| Ok(b.dims(a)));
@@ -131,6 +171,37 @@ impl<'c, const D: usize, K: Data> Tile<'c, D, K> {
         self.map(|b, raw| b.broadcast_to(raw, &dims))
     }
 
+    /// Rotates the elements along `axis` by `shift` positions (`pltpu.roll`).
+    #[track_caller]
+    pub fn roll(self, shift: Scalar<'c, Int>, axis: usize) -> Self {
+        let raw = match (self.live(), shift.arg()) {
+            (Some(raw), Some(shift)) => self.kx.emit(|b| b.roll(raw, shift, axis)),
+            _ => None,
+        };
+        Self::wrap(self.kx, raw)
+    }
+
+    /// Resizes the last dimension to `n`, by slicing it, by repeating a size-1 lane, or by tiling
+    /// it a whole number of times (the idiom for a row statistic kept as `[rows, 128]`).
+    #[track_caller]
+    pub fn lanes(self, n: i64) -> Self {
+        self.map(|b, raw| b.lanes(raw, n))
+    }
+
+    /// `out[.., i, ..] = self[.., indices[.., i, ..], ..]` along `axis` (`jnp.take_along_axis`);
+    /// `self` is a 2-D tile and `indices` an integer tile of its shape.
+    #[track_caller]
+    pub fn take_along_axis(self, indices: Tile<'c, D, Int>, axis: usize) -> Self {
+        self.zip_with(indices, |b, x, i| b.take_along_axis(x, i, axis))
+    }
+
+    /// `out[.., i, ..] = self[.., indices[.., i, ..], ..]` along `dimensions` (`tpu.dynamic_gather`;
+    /// one dimension on libtpu 0.0.50).
+    #[track_caller]
+    pub fn gather(self, indices: Tile<'c, D, Int>, dimensions: &[usize]) -> Self {
+        self.zip_with(indices, |b, x, i| b.gather(x, i, dimensions))
+    }
+
     /// The static window of this tile at `offsets` of shape `sizes`.
     #[track_caller]
     pub fn slice(self, offsets: [i64; D], sizes: [i64; D]) -> Self {
@@ -139,6 +210,29 @@ impl<'c, const D: usize, K: Data> Tile<'c, D, K> {
 }
 
 impl<'c> Kx<'c> {
+    /// The `s32` tile of `dims` whose element at `axis` is its index along it.
+    #[track_caller]
+    pub fn iota<const D: usize>(self, dims: [i64; D], axis: usize) -> Tile<'c, D, Int> {
+        Tile::wrap(self, self.emit(|b| b.iota(&dims, axis)))
+    }
+
+    /// A tile of `dims` with every element `value`, of the dtype `dtype` names.
+    #[track_caller]
+    pub fn full<const D: usize, T: Target>(
+        self,
+        dims: [i64; D],
+        dtype: T,
+        value: f64,
+    ) -> Tile<'c, D, T::Kind> {
+        Tile::wrap(self, self.emit(|b| b.full(&dims, dtype.dtype(), value)))
+    }
+
+    /// A float tile of `dims` filled with negative infinity.
+    #[track_caller]
+    pub fn neg_inf<const D: usize>(self, dims: [i64; D], dtype: FloatDType) -> Tile<'c, D, Float> {
+        Tile::wrap(self, self.emit(|b| b.neg_inf(&dims, dtype.dtype())))
+    }
+
     /// Types a `tpu-kernel` tile: it must be of kind `K` and have `D` dimensions, else
     /// the kernel is poisoned. The way a typed helper receives the tiles of raw code.
     #[track_caller]
@@ -159,7 +253,7 @@ impl<'c> Kx<'c> {
         tiles: &[Tile<'c, D, K>],
         axis: usize,
     ) -> Tile<'c, D, K> {
-        let raws: Option<Vec<RawTile>> = tiles.iter().map(|t| t.raw).collect();
+        let raws: Option<Vec<RawTile>> = tiles.iter().map(|t| t.live()).collect();
         let raw = match raws {
             Some(raws) => self.emit(|b| b.concatenate(&raws, axis)),
             None => None,
@@ -243,7 +337,7 @@ impl<'c, const D: usize> Tile<'c, D, Mask> {
         on_true: Tile<'c, D, K>,
         on_false: Tile<'c, D, K>,
     ) -> Tile<'c, D, K> {
-        let raw = match (self.raw, on_true.raw, on_false.raw) {
+        let raw = match (self.live(), on_true.live(), on_false.live()) {
             (Some(m), Some(t), Some(f)) => self.kx.emit(|b| b.select_tiles(m, t, f)),
             _ => None,
         };
@@ -283,7 +377,36 @@ impl<'c, const D: usize> Tile<'c, D, Float> {
     }
 }
 
+impl<'c, K: Data> Tile<'c, 2, K> {
+    /// Swaps the two dimensions.
+    #[track_caller]
+    pub fn transpose(self) -> Self {
+        self.map(|b, raw| b.transpose(raw))
+    }
+}
+
+impl<'c, const D: usize, K: Data> Tile<'c, D, K> {
+    /// The same elements in the dimensions `dims` (`jnp.reshape`); the rank of the result is the
+    /// length of `dims`, and the product of the sizes must not change.
+    #[track_caller]
+    pub fn reshape<const E: usize>(self, dims: [i64; E]) -> Tile<'c, E, K> {
+        self.map(|b, raw| b.reshape(raw, &dims))
+    }
+
+    /// The dimensions in the order `permutation` (`jnp.transpose`).
+    #[track_caller]
+    pub fn permute(self, permutation: [i64; D]) -> Self {
+        self.map(|b, raw| b.permute(raw, &permutation))
+    }
+}
+
 impl<'c, K: Dotted> Tile<'c, 2, K> {
+    /// [`Tile::dot`] with transposed operands and an MXU precision.
+    #[track_caller]
+    pub fn dot_with(self, rhs: Self, options: DotOptions) -> Self {
+        self.zip(rhs, |b, x, y| b.dot_with(x, y, options))
+    }
+
     /// The matrix product, accumulated in `f32` (`s32` for `s8`).
     #[track_caller]
     pub fn dot(self, rhs: Self) -> Self {
@@ -406,6 +529,79 @@ literal_operators!(Float, f32; Add, add, add; Sub, sub, sub; Mul, mul, mul; Div,
 literal_operators!(Int, i32; Add, add, add; Sub, sub, sub; Mul, mul, mul; Div, div, div);
 literal_operators!(UInt, u32; Add, add, add; Sub, sub, sub; Mul, mul, mul; Div, div, div);
 
+// `x += y`: `x = x + y` for the arithmetic operators, with a tile or a literal.
+macro_rules! assign_operators {
+    ($($trait:ident, $method:ident, $op:ident, $fn:ident);+) => {$(
+        impl<'c, const D: usize, K: Arith> $trait for Tile<'c, D, K> {
+            #[track_caller]
+            fn $method(&mut self, rhs: Self) {
+                *self = $op::$fn(*self, rhs);
+            }
+        }
+    )+};
+}
+assign_operators!(
+    AddAssign, add_assign, Add, add;
+    SubAssign, sub_assign, Sub, sub;
+    MulAssign, mul_assign, Mul, mul;
+    DivAssign, div_assign, Div, div
+);
+
+macro_rules! assign_literals {
+    ($kind:ident, $lit:ty) => {
+        impl<'c, const D: usize> AddAssign<$lit> for Tile<'c, D, $kind> {
+            #[track_caller]
+            fn add_assign(&mut self, rhs: $lit) {
+                *self = *self + rhs;
+            }
+        }
+        impl<'c, const D: usize> SubAssign<$lit> for Tile<'c, D, $kind> {
+            #[track_caller]
+            fn sub_assign(&mut self, rhs: $lit) {
+                *self = *self - rhs;
+            }
+        }
+        impl<'c, const D: usize> MulAssign<$lit> for Tile<'c, D, $kind> {
+            #[track_caller]
+            fn mul_assign(&mut self, rhs: $lit) {
+                *self = *self * rhs;
+            }
+        }
+        impl<'c, const D: usize> DivAssign<$lit> for Tile<'c, D, $kind> {
+            #[track_caller]
+            fn div_assign(&mut self, rhs: $lit) {
+                *self = *self / rhs;
+            }
+        }
+    };
+}
+assign_literals!(Float, f32);
+assign_literals!(Int, i32);
+assign_literals!(UInt, u32);
+
+// `tile op scalar`: the scalar is broadcast to the tile's shape first.
+macro_rules! scalar_operators {
+    ($kind:ident; $($trait:ident, $method:ident, $op:ident);+) => {$(
+        impl<'c, const D: usize> $trait<Scalar<'c, $kind>> for Tile<'c, D, $kind> {
+            type Output = Self;
+            #[track_caller]
+            fn $method(self, rhs: Scalar<'c, $kind>) -> Self {
+                $trait::$method(self, rhs.broadcast_like(self))
+            }
+        }
+    )+};
+}
+scalar_operators!(Float; Add, add, add; Sub, sub, sub; Mul, mul, mul; Div, div, div);
+scalar_operators!(Int; Add, add, add; Sub, sub, sub; Mul, mul, mul; Div, div, div);
+
+impl<'c, const D: usize, K: Signed> Tile<'c, D, K> {
+    /// Absolute value.
+    #[track_caller]
+    pub fn abs(self) -> Self {
+        self.map(|b, x| b.abs(x))
+    }
+}
+
 impl<'c, const D: usize, K: Signed> Neg for Tile<'c, D, K> {
     type Output = Self;
     #[track_caller]
@@ -435,6 +631,34 @@ macro_rules! shifts {
 }
 shifts!(Int, UInt);
 
+/// Bitwise operators on the integer kinds (the masks have their own below).
+macro_rules! bit_operators {
+    ($($kind:ident),+) => {$(
+        impl<'c, const D: usize> BitAnd for Tile<'c, D, $kind> {
+            type Output = Self;
+            #[track_caller]
+            fn bitand(self, rhs: Self) -> Self {
+                self.zip(rhs, |b, x, y| b.bit_and(x, y))
+            }
+        }
+        impl<'c, const D: usize> BitOr for Tile<'c, D, $kind> {
+            type Output = Self;
+            #[track_caller]
+            fn bitor(self, rhs: Self) -> Self {
+                self.zip(rhs, |b, x, y| b.bit_or(x, y))
+            }
+        }
+        impl<'c, const D: usize> BitXor for Tile<'c, D, $kind> {
+            type Output = Self;
+            #[track_caller]
+            fn bitxor(self, rhs: Self) -> Self {
+                self.zip(rhs, |b, x, y| b.bit_xor(x, y))
+            }
+        }
+    )+};
+}
+bit_operators!(Int, UInt);
+
 impl<'c, const D: usize> BitAnd for Tile<'c, D, Mask> {
     type Output = Self;
     #[track_caller]
@@ -457,4 +681,27 @@ impl<'c, const D: usize> Not for Tile<'c, D, Mask> {
     fn not(self) -> Self {
         self.map(|b, x: RawMask| Ok(b.mask_not(x)))
     }
+}
+
+/// Applies a typed helper to a `tpu-kernel` tile: the way raw code calls a helper written
+/// with typed tiles (`silu`, `sigmoid`).
+pub fn lift1<const D: usize, K: Data>(
+    builder: &mut KernelBuilder<'_>,
+    x: RawTile,
+    f: impl for<'c> FnOnce(Tile<'c, D, K>) -> Tile<'c, D, K>,
+) -> Result<RawTile, KernelError> {
+    let y = crate::cx::with_builder(builder, |k| f(k.wrap::<D, K>(x)).into_raw())?;
+    y.ok_or_else(|| KernelError::Shape("a tile was refused".to_owned()))
+}
+
+/// [`lift1`] for a helper of two tiles of one type.
+pub fn lift2<const D: usize, K: Data>(
+    builder: &mut KernelBuilder<'_>,
+    x: RawTile,
+    y: RawTile,
+    f: impl for<'c> FnOnce(Tile<'c, D, K>, Tile<'c, D, K>) -> Tile<'c, D, K>,
+) -> Result<RawTile, KernelError> {
+    let z =
+        crate::cx::with_builder(builder, |k| f(k.wrap::<D, K>(x), k.wrap::<D, K>(y)).into_raw())?;
+    z.ok_or_else(|| KernelError::Shape("a tile was refused".to_owned()))
 }

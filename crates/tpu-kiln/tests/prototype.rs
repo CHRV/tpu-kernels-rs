@@ -139,7 +139,7 @@ fn linear_int4_typed(
         let scales = k.input::<2, Float>(args, 2)?;
         let mut y = project_int4(k, x, &packed, &scales, group);
         if residual {
-            y = y + k.input::<2, Float>(args, 3)?.load().cast(FloatDType::F32);
+            y += k.input::<2, Float>(args, 3)?.load().cast(FloatDType::F32);
         }
         k.output::<2, Float>(args, 0)?.store(y.cast(dtype));
         Ok(())
@@ -203,5 +203,25 @@ fn an_operand_of_another_kind_is_refused_when_declared() -> Result {
     .err()
     .ok_or("the kernel should not build")?;
     assert!(matches!(error, KilnError::Declared { index: 0, .. }), "{error}");
+    Ok(())
+}
+
+#[test]
+fn a_tile_used_inside_a_raw_region_is_reported_not_dropped() -> Result {
+    let def = Kernel::builder("reentrant")
+        .input(OperandSpec::vmem(spec::f32([8, 128])))
+        .output(OperandSpec::vmem(spec::f32([8, 128])));
+    let error = build(def, |k, args| {
+        let x = k.input::<2, Float>(args, 0)?.load();
+        k.raw(|_| {
+            let _ = x.exp(); // the builder is busy: this used to record nothing, silently
+            Ok(())
+        });
+        k.output::<2, Float>(args, 0)?.store(x);
+        Ok(())
+    })
+    .err()
+    .ok_or("the kernel should not build")?;
+    assert!(matches!(error, KilnError::Reentrant { .. }), "{error}");
     Ok(())
 }

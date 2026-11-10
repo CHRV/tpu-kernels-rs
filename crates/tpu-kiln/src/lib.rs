@@ -74,18 +74,81 @@
 //! # use tpu_kiln::{Mask, Tile};
 //! fn bad<'c>(x: Tile<'c, 2, Mask>, y: Tile<'c, 2, Mask>) { let _ = x + y; }
 //! ```
+//!
+//! A loop gives back the types it carries, so a body cannot turn a float carry into an
+//! integer one:
+//!
+//! ```compile_fail,E0308
+//! # use tpu_kiln::{Float, Int, Kx, Tile};
+//! fn bad<'c>(kx: Kx<'c>, x: Tile<'c, 2, Float>, n: Tile<'c, 2, Int>) {
+//!     let _ = kx.for_range(0, 4, x, |_, _| n);
+//! }
+//! ```
+//!
+//! The tiles of two kernels never meet, the context being part of their type:
+//!
+//! ```compile_fail
+//! # use tpu_kiln::{Float, Tile};
+//! fn bad<'a, 'b>(x: Tile<'a, 2, Float>, y: Tile<'b, 2, Float>) { let _ = x + y; }
+//! ```
+//!
+//! A buffer belongs to its DMA until the wait, so reading it meanwhile does not compile:
+//!
+//! ```compile_fail,E0502
+//! # use tpu_kiln::{DmaSem, Float, HbmView, VmemBuf};
+//! fn bad<'c>(
+//!     buffer: &mut VmemBuf<'c, 2, Float>,
+//!     semaphore: &mut DmaSem<'c>,
+//!     source: &HbmView<'c, 2, Float>,
+//! ) {
+//!     let dma = buffer.copy_in(source, semaphore);
+//!     let _ = buffer.load();
+//!     dma.wait();
+//! }
+//! ```
+//!
+//! and a mask is not carried (compare again where it is used):
+//!
+//! ```compile_fail,E0277
+//! # use tpu_kiln::{Kx, Mask, Tile};
+//! fn bad<'c>(kx: Kx<'c>, m: Tile<'c, 2, Mask>) { let _ = kx.for_range(0, 4, m, |_, m| m); }
+//! ```
 
 mod cx;
+mod dma;
+mod flow;
 mod kind;
 mod mem;
+mod pipeline;
+mod region;
+mod remote;
+mod scalar;
 mod sig;
+mod stream;
 mod tile;
 
 pub use cx::{KilnError, Kx, build, with_builder};
+pub use dma::{Dma, DmaSem, DmaSemGrid, Hbm, HbmCopy, HbmView, SmemCopy, VmemBuf, VmemCopy};
 pub use kind::{
     Arith, CastTo, Data, Dotted, Float, FloatDType, Int, IntDType, Kind, Mask, Signed, Summable,
     Target, UInt, UIntDType,
 };
-pub use mem::Vmem;
-pub use sig::{In, Out, Signature, Spec};
-pub use tile::Tile;
+pub use mem::{Dim, Vmem};
+pub use pipeline::Piped;
+pub use region::Carry;
+pub use remote::{Peer, RemoteCopy, RemoteSide, Sem, SemGrid, Sems};
+pub use stream::{Chunk, Slots, Source, Stream};
+pub use tpu_kernel::DmaOptions;
+pub use tpu_kiln_macros::flow;
+
+/// What `#[tpu_kiln::flow]` expands to; not part of the API.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::flow::*;
+}
+pub use scalar::{Index, Scalar, ScalarKind, Smem};
+pub use sig::{
+    HbmIn, HbmOut, In, Out, Prefetch, ScratchSem, ScratchSlots, ScratchSmem, ScratchVmem,
+    Signature, SmemIn, SmemOut, Spec,
+};
+pub use tile::{Tile, lift1, lift2};

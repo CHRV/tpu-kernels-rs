@@ -833,6 +833,7 @@ dependencies = [
  "tokenizers",
  "tpu-checkpoint",
  "tpu-kernel",
+ "tpu-kiln",
  "tpu-kv-cache",
  "tpu-runtime",
  "tpu-transformer-kernels",
@@ -1229,9 +1230,19 @@ version = "0.1.0"
 dependencies = [
  "thiserror",
  "tpu-kernel",
+ "tpu-kiln-macros",
  "tpu-runtime",
  "tpu-transformer-kernels",
  "tpu-types",
+]
+
+[[package]]
+name = "tpu-kiln-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1240,6 +1251,7 @@ version = "0.1.0"
 dependencies = [
  "thiserror",
  "tpu-kernel",
+ "tpu-kiln",
  "tpu-runtime",
  "tpu-types",
 ]
