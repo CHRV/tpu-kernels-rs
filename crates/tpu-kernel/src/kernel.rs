@@ -440,7 +440,12 @@ impl KernelDef {
                     let space =
                         if spec.array.is_static() { MemorySpace::Any } else { MemorySpace::Hbm };
                     let memref_ty = memref_type(&ctx, &spec.array, &spec.array.dims, space);
-                    Operand::Hbm(HbmRef { value, memref_ty })
+                    Operand::Hbm(HbmRef {
+                        value,
+                        memref_ty,
+                        dtype: spec.array.dtype,
+                        rank: spec.array.dims.len(),
+                    })
                 }
                 Placement::Smem => Operand::Smem(smem_ref(&ctx, value, &spec.array)),
                 Placement::Whole | Placement::Blocked { .. } => Operand::Vmem(Ref {

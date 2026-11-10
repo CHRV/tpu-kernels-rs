@@ -155,9 +155,21 @@ impl private::Sealed for Ref {
 pub struct HbmRef {
     pub(crate) value: Value,
     pub(crate) memref_ty: TypeHandle,
+    pub(crate) dtype: DType,
+    pub(crate) rank: usize,
 }
 
 impl HbmRef {
+    /// Element type.
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    /// Number of dimensions of the array.
+    pub fn rank(&self) -> usize {
+        self.rank
+    }
+
     /// Part of the array, as the source or target of a DMA
     /// (`x_hbm.at[index]`).
     pub fn at(&self, index: impl Into<Vec<Ix>>) -> HbmView {
@@ -186,6 +198,11 @@ pub struct VmemBuffer {
 }
 
 impl VmemBuffer {
+    /// Element type.
+    pub fn dtype(&self) -> DType {
+        self.access.dtype
+    }
+
     /// Part of the buffer (`buf.at[index]`). The buffer stays borrowed, so it
     /// cannot be handed to a DMA while the slice is alive.
     pub fn at(&self, index: impl Into<Vec<Ix>>) -> VmemSlice<'_> {
