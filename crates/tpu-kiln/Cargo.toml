@@ -1,0 +1,20 @@
+[package]
+name = "tpu-kiln"
+description = "Typed tiles for Kiln kernels: a kind and a static rank per tile, over tpu-kernel."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tpu-kernel.workspace = true
+tpu-types.workspace = true
+
+[dev-dependencies]
+tpu-runtime.workspace = true
+tpu-transformer-kernels.workspace = true
+
+[lints]
+workspace = true

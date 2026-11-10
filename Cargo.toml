@@ -21,6 +21,7 @@ tpu-checkpoint = { path = "crates/tpu-checkpoint" }
 tpu-kv-cache = { path = "crates/tpu-kv-cache" }
 tpu-ops = { path = "crates/tpu-ops" }
 tpu-hlo = { path = "crates/tpu-hlo" }
+tpu-kiln = { path = "crates/tpu-kiln" }
 tpu-kernel = { path = "crates/tpu-kernel" }
 tpu-pjrt = { path = "crates/tpu-pjrt" }
 tpu-pjrt-sys = { path = "crates/tpu-pjrt-sys" }
