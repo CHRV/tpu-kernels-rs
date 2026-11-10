@@ -7,6 +7,9 @@
 //!                                write DIR/NAME.hlo.mlir for every pass of the
 //!                                model described by CONFIG_DIR/config.json (no TPU)
 //! kernel_check run [NAME...]     run on the TPU named by TPU_LIBRARY_PATH
+//! kernel_check bench [--reps N] NAME...
+//!                                time each kernel: N runs (default 200) chained
+//!                                on arrays that stay on the device
 //! ```
 
 use std::path::Path;
@@ -1565,6 +1568,28 @@ fn cases() -> Result<Vec<Case>, Failure> {
     ])
 }
 
+/// Mean time of `reps` back-to-back runs of the kernel of `case` on inputs
+/// that stay on the device, the last run waited for. A PJRT execution costs
+/// about 110 us of this; compare the same case before and after a change.
+fn bench_case(runtime: &Runtime, case: &Case, reps: usize) -> Result<f64, Failure> {
+    let compiled = runtime.compile(&case.kernel)?;
+    let inputs: Vec<_> =
+        case.inputs.iter().map(|input| runtime.upload(input)).collect::<Result<_, _>>()?;
+    let refs: Vec<_> = inputs.iter().collect();
+    for _ in 0..5 {
+        compiled.run_device(&refs)?;
+    }
+    let start = std::time::Instant::now();
+    let mut last = None;
+    for _ in 0..reps {
+        last = Some(compiled.run_device(&refs)?);
+    }
+    if let Some(outputs) = last {
+        outputs.first().ok_or("no output")?.to_host()?;
+    }
+    Ok(start.elapsed().as_secs_f64() * 1e6 / reps as f64)
+}
+
 fn run_case(runtime: &Runtime, case: &Case) -> Result<bool, Failure> {
     let compiled = runtime.compile(&case.kernel)?;
     let outputs = compiled.run(&case.inputs)?;
@@ -1658,8 +1683,25 @@ fn main() -> Result<ExitCode, Failure> {
             }
             Ok(if passed { ExitCode::SUCCESS } else { ExitCode::FAILURE })
         }
+        Some("bench") => {
+            let runtime = Runtime::from_env()?;
+            let mut names = Vec::new();
+            let mut reps = 200;
+            let mut rest = args[1..].iter();
+            while let Some(arg) = rest.next() {
+                if arg == "--reps" {
+                    reps = rest.next().ok_or("--reps needs a count")?.parse()?;
+                } else {
+                    names.push(arg.as_str());
+                }
+            }
+            for case in cases.iter().filter(|c| names.contains(&c.name)) {
+                println!("{}: {:.1} us per run ({reps} runs)", case.name, bench_case(&runtime, case, reps)?);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         _ => {
-            Err("usage: kernel_check emit DIR | emit-passes CONFIG_DIR DIR | run [NAME...]".into())
+            Err("usage: kernel_check emit DIR | emit-passes CONFIG_DIR DIR | run [NAME...] | bench [--reps N] NAME...".into())
         }
     }
 }
