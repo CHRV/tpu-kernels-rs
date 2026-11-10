@@ -2,8 +2,8 @@
 
 use std::marker::PhantomData;
 use std::ops::{
-    Add, AddAssign, BitAnd, BitOr, BitXor, Div, DivAssign, Mul, MulAssign, Neg, Not, Shl, Shr, Sub,
-    SubAssign,
+    Add, AddAssign, BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Div, DivAssign,
+    Mul, MulAssign, Neg, Not, Rem, RemAssign, Shl, ShlAssign, Shr, ShrAssign, Sub, SubAssign,
 };
 
 use tpu_kernel::{
@@ -658,6 +658,56 @@ macro_rules! bit_operators {
     )+};
 }
 bit_operators!(Int, UInt);
+
+// The integer kinds also take a literal on the right (splat to the tile's shape and dtype first,
+// as for the arithmetic operators) and the assignment forms. `%` is the remainder of Rust and C
+// (the sign of the dividend).
+macro_rules! integer_operators {
+    ($kind:ident, $lit:ty) => {
+        impl<'c, const D: usize> Rem for Tile<'c, D, $kind> {
+            type Output = Self;
+            #[track_caller]
+            fn rem(self, rhs: Self) -> Self {
+                self.zip(rhs, |b, x, y| b.rem(x, y))
+            }
+        }
+        integer_operators!(@literal $kind, $lit;
+            Rem, rem, rem; Shl, shl, shift_left; Shr, shr, shift_right;
+            BitAnd, bitand, bit_and; BitOr, bitor, bit_or; BitXor, bitxor, bit_xor);
+        integer_operators!(@assign $kind, $lit;
+            RemAssign, rem_assign, Rem, rem; ShlAssign, shl_assign, Shl, shl;
+            ShrAssign, shr_assign, Shr, shr; BitAndAssign, bitand_assign, BitAnd, bitand;
+            BitOrAssign, bitor_assign, BitOr, bitor; BitXorAssign, bitxor_assign, BitXor, bitxor);
+    };
+    (@literal $kind:ident, $lit:ty; $($trait:ident, $method:ident, $raw:ident);+) => {$(
+        impl<'c, const D: usize> $trait<$lit> for Tile<'c, D, $kind> {
+            type Output = Self;
+            #[track_caller]
+            fn $method(self, rhs: $lit) -> Self {
+                self.map(|b, x| {
+                    let literal = b.splat(f64::from(rhs), x)?;
+                    b.$raw(x, literal)
+                })
+            }
+        }
+    )+};
+    (@assign $kind:ident, $lit:ty; $($trait:ident, $method:ident, $op:ident, $fn:ident);+) => {$(
+        impl<'c, const D: usize> $trait for Tile<'c, D, $kind> {
+            #[track_caller]
+            fn $method(&mut self, rhs: Self) {
+                *self = $op::$fn(*self, rhs);
+            }
+        }
+        impl<'c, const D: usize> $trait<$lit> for Tile<'c, D, $kind> {
+            #[track_caller]
+            fn $method(&mut self, rhs: $lit) {
+                *self = $op::$fn(*self, rhs);
+            }
+        }
+    )+};
+}
+integer_operators!(Int, i32);
+integer_operators!(UInt, u32);
 
 impl<'c, const D: usize> BitAnd for Tile<'c, D, Mask> {
     type Output = Self;

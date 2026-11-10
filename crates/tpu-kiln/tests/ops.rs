@@ -68,6 +68,31 @@ fn conversions_and_integer_assignments_record_their_operations() -> Result {
 }
 
 #[test]
+fn remainder_shifts_and_bit_operators_take_tiles_and_literals() -> Result {
+    let def = Kernel::builder("bits")
+        .input(OperandSpec::vmem(spec::s32([16, 128])))
+        .output(OperandSpec::vmem(spec::s32([16, 128])));
+    let kernel = build(def, |kx, args| {
+        let x = kx.input::<2, Int>(args, 0)?.load();
+        let mut y = x % 7;
+        y %= x + 1;
+        y <<= 1;
+        y |= 3;
+        y ^= 1;
+        y &= x;
+        y >>= 1;
+        kx.output::<2, Int>(args, 0)?.store(y);
+        Ok(())
+    })?;
+    let ir = mosaic(&kernel)?;
+    for op in ["remsi", "shli", "ori", "xori", "andi", "shrsi"] {
+        assert!(ir.contains(&format!("arith.{op}")), "missing {op}");
+    }
+    assert_eq!(ir.matches("arith.remsi").count(), 2);
+    Ok(())
+}
+
+#[test]
 fn the_mxu_and_the_transpose_keep_their_types() -> Result {
     let def = Kernel::builder("mxu")
         .input(OperandSpec::vmem(spec::bf16([128, 128])))
