@@ -1,5 +1,5 @@
 //! `#[tpu_kiln::flow]`: Rust loops and branches that record device regions, run on uniform
-//! arrays by a small interpreter of the emitted Mosaic (no TPU), as `tpu-dsl`'s Kiln tests did.
+//! arrays by a small interpreter of the emitted Mosaic (no TPU), as the tests of the former `tpu_dsl::kiln` did.
 
 mod uniform;
 

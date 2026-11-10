@@ -5,74 +5,32 @@ This implementation studies cuTile-rs at NVIDIA/cuda-rust revision
 then implements the language mechanisms against this repository's existing
 Mosaic builder. No CUDA compiler or CUDA runtime is used.
 
-## Kiln: ordinary Rust, recorded
+## Kiln: ordinary Rust, recorded (now `tpu-kiln`)
 
-`tpu_dsl::kiln` provides a separate ordinary-Rust frontend: real
-`Tile<'k,T,R,C>` and `Scalar<'k,T>` handles refer to private, scoped graph
-nodes. Overloaded Rust operators append nodes directly. Functions, generics,
-scalar configuration parameters, local structs, assignments and
-destructuring run as normal Rust; no source is parsed for types and there is
-no second witness function on this path.
+This crate once held a second frontend, `tpu_dsl::kiln` with `#[kiln::kernel]`: ordinary Rust
+functions recorded into a private graph, with a device loop by default and `#[unroll]` for a Rust
+loop. It was replaced by the `tpu-kiln` crate, which keeps what that design showed to work and
+changes the rest:
 
-`#[kiln::kernel]` is a thin rewrite on top: operand parameters become
-declarations in a `build` scope, and the body's control flow is routed
-through functions whose behavior depends on the types, the way the C++
-Kiln's `For` / `If` take lambdas. A `for` over a range calls
-`kiln::__private::for_loop` with the body as a closure taking the index and
-the carried variables; the macro finds the carried variables syntactically
-(outer locals the body assigns, following shadowing) and writes them back
-with a destructuring assignment, so rustc still checks every use. An `if`
-becomes one closure `FnMut(bool, state)` called once (a `bool` condition) or
-twice inside `scf.if` regions (a `Scalar<bool>`), and comparisons go through
-traits whose blanket impls keep Rust's meaning for Rust values. Unlike the
-C++ API, the carried values are not declared by hand (`For(lo, hi, step,
-{&x, &y}, ...)`), and a loop is on the device unless marked `#[unroll]`. The
-recorded graph is a tree of regions (`For`, `If`, `While`, each with its
-arguments, body and yields), lowered through `fori_loop_dynamic`,
-`cond_inferred` / `when` and `while_loop`; a value is only visible in the
-region that defines it and its descendants, as in MLIR.
+* kept: ordinary Rust functions, generics and assignments record operations directly; the
+  control flow is routed through functions that depend on the types of the condition (a `bool`
+  picks a branch while building, a device mask gives an `scf.if`), the carried variables of a
+  loop are found syntactically and written back by a destructuring assignment, an invariant
+  context brand keeps handles from escaping or mixing, DMAs move their buffer and semaphore into
+  a descriptor until `wait`;
+* changed: tiles carry a kind and a static rank (`Tile<'c, D, K>`), so rustc checks what the old
+  frontend checked at run time; values are not recorded into a graph but into the `tpu-kernel`
+  builder, through a stack of the open regions, and every operand read checks the scope that
+  defined it; a loop is a Rust loop unless marked `#[device]`; the operands are declared by a
+  `Signature`; the rules are modelled in Lean (`formal/KilnTypes.lean`,
+  `formal/KilnRegions.lean`);
+* replaced: the tracking of initialization of whole buffers by the memory checker of
+  `tpu-kernel` (`checked_initialization`), which follows windows and paths in the final IR.
 
-`#[kiln::function]` applies the same rewrite to a helper and keeps its
-signature, which must return a `kiln::Result` (recording a region can
-fail). A helper has no build scope of its own: the private functions take an
-`Option<&Scope>`, which the helper fills from its parameters that know one
-(tiles, device scalars, operands, `&Scope`, through the `Scoped` trait), and
-a loop falls back on its bounds and carried values. A branch needs none: a
-device condition carries its scope. A thread-local current scope, as in the
-C++ Kiln, would have to forge the scope's brand lifetime, so it is not used.
-
-`build` invokes a higher-ranked callback with an invariant context brand.
-Handles borrow that context and cannot escape or mix with a nested build's
-handles. The context owns a private `RefCell` graph, with no raw ambient
-thread-local builder. Constructors and graph IDs are private, and operations
-also check context identity. The recording graph is lowered once using the
-existing `tpu-kernel` API and its conservative final memory check.
-
-Input capabilities grant immutable loads. Output capabilities grant exclusive
-whole writes; every output must be initialized. Owned scratch checks
-initialization before reading or copying out. Buffers and semaphores move into
-DMA descriptors; an actual shared/exclusive HBM reference keeps the source or
-destination borrowed until wait. A separate graph pending set survives
-descriptor drop/forget, so losing a DMA cannot manufacture completion. No
-physical transfer starts until the resulting program is compiled and launched.
-
-Assignments rebind immutable value descriptors; memory writes use `store`.
-Arithmetic and i32 bitwise/remainder/shift compound assignments are standard
-Rust traits. `.cast::<U>()` emits an explicit numerical conversion. Exact
-bf16→f32 and i8/u8→i32/f32 conversions implement `From`/`Into`; ordinary Rust
-`as` cannot be overloaded for custom vector objects. Scalar `full` constructors
-require matching element-family literals. Device arithmetic follows the
-backend's overflow, division, shift and rounding contracts, not CPU Rust panic
-or saturation behavior.
-
-This first direct frontend is straight-line on the device: ordinary host
-loops unroll/specialize the graph. Device-side regions, dynamic shapes, slices
-and remote ICI operations are not exposed by it yet. The existing macro
-frontend remains available and can emit its restricted device-side `for`.
-Neither frontend is an untrusted-code sandbox. The returned backend `Kernel`,
-raw IR manipulation, runtime buffer mapping and libtpu remain outside the
-typed recording contract. These implementation checks are not an end-to-end
-proof of the compiler or physical memory isolation.
+Every kernel of this repository is written with `tpu-kiln`, and its examples `kiln` and
+`kiln_tour` emit the Mosaic of the old ones byte for byte. The rest of this document describes
+the typed `#[module]` frontend and the design it shares with cuTile-rs; "Kiln" in the sections
+below means the C++ Kiln's API, which `tpu-kernel` and `tpu-kiln` follow.
 
 ## What comes from the cuTile-rs design
 
@@ -193,8 +151,8 @@ writes that count only on every path and the rejected control flow. Compile-fail
 examples cover incompatible returned shapes, incorrect accumulation types,
 uninitialized scratch, missing waits, use of a moved buffer and overlapping
 exclusive HBM borrows. The emitted examples are also checked by the real local
-Mosaic dialect verifier. On a TPU (Colab v5e, libtpu 0.0.50, 2026-11-09) the `kiln` examples
-`kiln --run` and `kiln_tour --run` pass against Rust references: `scf.for`,
-`scf.while`, `scf.if`, `match` chains, DMAs in a device loop and
-`#[kiln::function]` helpers. The `#[module]` paths of this document's earlier
-sections have not been run on a TPU.
+Mosaic dialect verifier. On a TPU (Colab v5e, libtpu 0.0.50, 2026-11-09) the examples of the former `tpu_dsl::kiln`
+(`kiln --run`, `kiln_tour --run`) passed against Rust references: `scf.for`, `scf.while`,
+`scf.if`, `match` chains and DMAs in a device loop. Their `tpu-kiln` ports emit the same Mosaic,
+byte for byte, but their `--run` has not been repeated on a TPU. The `#[module]` paths of this
+document's earlier sections have not been run on a TPU either.

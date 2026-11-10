@@ -2,7 +2,7 @@
 
 Read this when porting a Pallas kernel (tokamax, jax) or when an upstream example is the only
 worked form of what you need. Names on the right are `tpu-kernel` (`crates/tpu-kernel`) unless
-marked `kiln::` (`crates/tpu-dsl`, `#[kiln::kernel]`). Grep the crate for the signature; the API
+marked `kiln` (`crates/tpu-kiln`, typed tiles; `Signature` and `#[tpu_kiln::flow]`). Grep the crate for the signature; the API
 moves less than Pallas's but it is not frozen.
 
 `[source: AGENTS.md "Authoring API", crates/tpu-kernel/src/{kernel,spec,builder,tile_ops}.rs]`
@@ -31,7 +31,7 @@ moves less than Pallas's but it is not frozen.
 
 | Pallas | here |
 | --- | --- |
-| `x_ref[...]` / `o_ref[...] = v` | `k.load(&r)` / `k.store(&r, v)` (`kiln::`: `Input::load`, `Output::store`) |
+| `x_ref[...]` / `o_ref[...] = v` | `k.load(&r)` / `k.store(&r, v)` (`kiln`: `Vmem::load`, `Vmem::store`) |
 | `x_ref.at[pl.ds(i, n), j, :]` | `x.at([Ix::ds(i, n), Ix::at(j), Ix::All])` → `VmemSlice` (`Ix::at` drops the dimension) |
 | `pl.multiple_of(i, 8)` | `multiple_of` (needed for dynamic offsets on the last two dimensions) |
 | `pl.program_id(a)` | `program_id(a)` |

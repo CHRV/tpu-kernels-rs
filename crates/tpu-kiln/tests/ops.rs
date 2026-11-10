@@ -1,7 +1,6 @@
-//! What the tests of `tpu_dsl::kiln` checked, on `tpu-kiln`: ordinary Rust helpers, conversions,
-//! integer operators, the MXU and a transpose. (The initialization tracking of scratch buffers
-//! and outputs that `tpu_dsl::kiln` did itself is not ported: `checked_memory` of `tpu-kernel`
-//! checks DMA windows, not reads of scratch.)
+//! What the tests of the former `tpu_dsl::kiln` checked, on `tpu-kiln`: ordinary Rust helpers,
+//! conversions, integer operators, the MXU and a transpose. (Its tracking of the initialization
+//! of scratch buffers and outputs is `tests/initialization.rs`.)
 
 use tpu_kernel::{Kernel, OperandSpec};
 use tpu_kiln::{Float, FloatDType, Int, IntDType, Tile, UInt, build};

@@ -289,7 +289,7 @@ impl Signature {
     /// (`KernelDef::checked_initialization`): a read of a scratch buffer or an output that
     /// nothing wrote on every path, and an output left partly unwritten when the kernel ends,
     /// are refused when the kernel is built. It follows the final IR, so it does not depend on
-    /// how the kernel was written; the errors do not carry the line of the kernel. `tpu_dsl::kiln`
+    /// how the kernel was written; the errors do not carry the line of the kernel. The former `tpu_dsl::kiln`
     /// checked whole buffers only, which would be unsound with windows.
     pub fn checked_initialization(&mut self) {
         self.configure(KernelDef::checked_initialization);

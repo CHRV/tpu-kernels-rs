@@ -30,16 +30,15 @@
 //! explicit DMA, and device control flow (`for` over ranges, `if` / `else`,
 //! `match` on `i32`, elementwise masks and `select`), see [`device`], the
 //! crate README and `examples/tpu_dsl.rs`. This newer language is a Rust
-//! subset with separate type checking and Mosaic generation. [`kiln`] builds
-//! kernels from ordinary Rust functions (`#[kiln::kernel]`), whose loops and
-//! branches on device scalars run on the TPU. Lean proofs run separately
-//! under `formal/`; the runtime does not invoke Lean.
+//! subset with separate type checking and Mosaic generation. Kernels written as
+//! ordinary Rust functions, whose loops and branches on device scalars run on the TPU, are
+//! `tpu-kiln`'s (`#[tpu_kiln::flow]`). Lean proofs run separately under `formal/`; the runtime
+//! does not invoke Lean.
 //!
 //! This crate must not depend on the runtime (`tpu-runtime`, `tpu-pjrt`):
 //! it only builds kernels.
 
 pub mod device;
-pub mod kiln;
 pub mod validation;
 
 pub use tpu_dsl_macros::{kernel, module};

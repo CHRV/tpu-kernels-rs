@@ -1,163 +1,58 @@
 # TPU DSL
 
-## Kiln: kernels as Rust functions
+## Kiln: kernels as Rust functions (moved)
 
-`tpu_dsl::kiln` is the preferred interface: ordinary Rust functions,
-generics, structs, traits, scalar parameters and assignments. Its
-`Tile<'k,T,R,C>` and `Scalar<'k,T>` values are real scoped IR handles,
-distinct from the typed macro frontend's uninhabited types under `device`.
+The first Kiln frontend of this crate, `tpu_dsl::kiln` with `#[kiln::kernel]`, is gone: its
+successor is the `tpu-kiln` crate (typed tiles `Tile<'c, D, K>` with a kind and a static rank,
+`Signature` for the operands, `#[tpu_kiln::flow]` for device loops and branches, DMAs and streams
+that borrow their buffers, regions checked when the kernel is built, rules modelled in
+`formal/KilnTypes.lean` and `formal/KilnRegions.lean`). The same kernel, in the new frontend:
 
-```rust
-use tpu_dsl::kiln::{self, Scalar, Tile};
+```rust,ignore
+use tpu_kiln::{Float, FloatDType, Kx, Signature, Spec, Tile, flow};
 
-fn affine<'k>(x: Tile<'k, f32, 16, 128>, gain: f32) -> Tile<'k, f32, 16, 128> {
-    x * gain + 1.0
-}
-
-#[kiln::kernel]
-fn rounds(x: &Input<f32, 16, 128>, out: &mut Output<f32, 16, 128>, gain: f32) {
-    let x = x.load();
+#[flow]
+fn rounds<'c>(kx: Kx<'c>, x: Tile<'c, 2, Float>, gain: f32) -> Tile<'c, 2, Float> {
     let mut y = x;
-    let mut odd = Scalar::from(0);
-    for i in 0..6 {               // scf.for; `i` is a Scalar<i32>
-        if i % 2 == 0 {           // a Scalar<bool>: scf.if
-            y = affine(y, gain);
+    let mut odd = kx.int(0);
+    #[device]
+    for i in 0..6 {                  // scf.for; `i` is a Scalar
+        if i % 2 == 0 {              // a mask scalar: scf.if
+            y = y * gain + 1.0;
         } else {
-            odd += 1;             // `y` and `odd` are carried
+            odd += 1;                // `y` and `odd` are carried
         }
     }
-    while odd < 7 {               // scf.while
+    #[device]
+    while odd < 7 {                  // scf.while
         y += x;
         odd += 2;
     }
-    #[unroll]                     // a Rust loop: two copies of the body
-    for _ in 0..2 {
+    for _ in 0..2 {                  // a Rust loop: two copies of the body
         y *= 0.5;
     }
-    let y = if gain > 1.0 { y } else { -y }; // a bool: decided now
-    out.store(y)?;
+    if gain > 1.0 { y } else { -y }  // a bool: decided now
 }
 
-let kernel = rounds(2.0)?;
-# Ok::<(), kiln::KernelError>(())
+let mut signature = Signature::new("rounds");
+let x = signature.input(Spec::new(FloatDType::F32, [16, 128]));
+let out = signature.output(Spec::new(FloatDType::F32, [16, 128]));
+let kernel = signature.build(|kx, args| {
+    let y = rounds(kx, kx.open_in(args, x)?.load(), 2.0);
+    kx.open_out(args, out)?.store(y);
+    Ok(())
+})?;
 ```
 
-`#[kiln::kernel]` turns the function into one returning
-`kiln::Result<kiln::Kernel>`. Operand parameters (`&Input<T, R, C>`, `&mut
-Output<T, R, C>`, `&HbmInput`, `&mut HbmOutput`, `Buffer`, `Semaphore`, and
-`&Scope` for scratch and constants) become the kernel's operands in order;
-the other parameters (`gain` above) stay parameters of the function. The body
-runs once on the CPU: tile and scalar operations record device operations.
-
-- `for` over `a..b`, `a..=b` or `(a..b).step_by(s)` is an `scf.for` and
-  `while` an `scf.while`, recorded once, unless `#[unroll]` is written above
-  them: then they are Rust loops, run while the kernel is built. A `for` over
-  anything else (a slice of layers) and every `loop` need `#[unroll]`. A
-  device loop carries the outer variables its body assigns; they must be
-  tiles or `Scalar<i32>` / `Scalar<f32>` (start a counter as
-  `Scalar::from(0)`), and the body cannot `break` or `return`.
-- `if` follows the type of its condition: a `bool` picks the branch while
-  building, a `Scalar<bool>` records both arms in an `scf.if` that yields
-  the variables they assign and the branch's value. Scalars made from Rust
-  values are folded, so conditions on them are decided while building.
-- `match` on literals, ranges, `|`, `_`, names and guards is the chain of
-  `if`s it means (a device integer gives `scf.if`s); it ends with a `_` or a
-  name. A `match` on an enum is a Rust `match`.
-- `<`, `==`, `&&`, `||` give a `bool` on Rust values and a `Scalar<bool>` when
-  a side is a device scalar. `as` keeps its Rust meaning; device scalars
-  convert with `to_f32` / `to_i32`.
-
-A helper is an ordinary Rust function on tiles and scalars, recorded where it
-is called (Mosaic has no calls). Marked `#[kiln::function]`, its body is
-rewritten like a kernel's, so its loops and branches can run on the TPU; it
-then returns a `kiln::Result` and callers write `f(..)?`:
-
-```rust,ignore
-#[kiln::function]
-fn power<'k>(x: Tile<'k, f32, 8, 128>, n: Scalar<'k, i32>) -> kiln::Result<Tile<'k, f32, 8, 128>> {
-    let mut y = x;
-    for _ in 1..n {               // scf.for when `n` is computed on the TPU
-        y *= x;
-    }
-    Ok(if n == 0 { x * 0.0 + 1.0 } else { y })
-}
-// In a kernel: `for i in 0..4 { acc += power(x, i)?; }`
-```
-
-Its device loops take the build scope from its tile, scalar, operand or
-`&Scope` parameters, else from their bounds or carried values; a loop with
-none of them (only known scalars) is an error when the kernel is built.
-Separate kernels are chained into one program with `Graph` (`tpu-runtime`).
-
-Regions are checked when the kernel is built: a DMA started in a loop or
-branch must be waited for in it; a write counts after a device `if` when both
-arms make it, after a loop when its known bounds make it run at least once;
-a value computed in a region and smuggled out (pushed into a `Vec`) is an
-error. Both arms of a device `if` run while building, so effects on Rust
-values (printing, pushing) happen for both.
-
-Underneath, `kiln::build(name, |s| ...)` runs a closure with a fresh `Scope`
-(`s.input()`, `s.output()`, `s.vmem()`...); declarations and operators record
-typed nodes, and the graph is lowered through the `tpu-kernel` builder with
-`checked_memory` enabled. Handles are scoped with an invariant lifetime brand
-and every cross-handle operation also checks context identity. Internal
-recording uses a private `RefCell`, not an ambient raw thread-local builder.
-This API does not invoke Lean.
-
-`let`, `let mut`, shadowing, `=`, tuple/destructuring assignments, ordinary
-functions/returns, const/type generics, traits and where clauses use Rust's
-own semantics. Floating and i32 tiles support `+ - * /` and their compound
-assignments. i32 also supports `% & | ^ << >>`, their assignments and `!`.
-Assignments rebind value descriptors; `.store(value)` writes a whole memory
-allocation. A local variable's type/shape cannot change on assignment; use
-an explicit conversion and a new/shadowed binding when changing its type.
-
-```rust,ignore
-let narrow = input.load().cast::<i8>();
-let mut x: Tile<'_,i32,16,128> = narrow.into();
-x += 10;
-x %= 7;
-x &= 31;
-x <<= 1;
-let float = x.cast::<f32>();
-output.store(float)?;
-```
-
-`.cast::<U>()` emits the backend's numerical conversion and preserves the
-shape. The standard `From`/`Into` traits cover bf16→f32, i8/u8→i32 and
-i8/u8→f32, in addition to Rust's identity conversion. Narrowing/possibly lossy
-conversions stay explicit. Rust cannot overload `as` for custom tile objects.
-`s.zeros::<T,R,C>()` and `s.full::<T,R,C>(scalar)` construct complete tiles;
-the scalar must match the element family (f32 for floats, matching integer
-types for integer storage).
-
-`input`/`output` declare whole VMEM operands. Only the input exposes `load`;
-the exclusive output exposes `store`. `hbm_input`/`hbm_output` use explicit
-local DMAs. `vmem` creates uninitialized owned scratch, whose `load()` returns
-an error until a whole store or completed incoming DMA initializes it.
-Buffers and semaphores are not cloneable. `copy_in`/`copy_out` consume them
-and retain the HBM borrow; the descriptor's `.wait()` records a device wait
-and returns both. Pending transfers are tracked independently of descriptor
-destruction, so dropping/forgetting a DMA still rejects the build. All declared
-outputs must be initialized. No physical device work starts during recording.
-
-Grids, slices, remote ICI operations and dynamic shapes are not exposed yet.
-The backend's numerical behavior, including integer overflow/division and
-shift-count preconditions, applies; Rust CPU overflow/panic checks are not
-added to the device program (scalars known while building are folded with
-the TPU's wrapping rules). Runtime, libtpu and physical isolation are
-outside these construction checks.
-
-`cargo run -p tpu-dsl --example kiln` emits a straight-line kernel. Add
-`-- --dma`, `-- --integers`, `-- --convert` or `-- --mxu` for memory transfers,
-conversion/assignment, exact widening or MXU examples. Add `--run` to execute
-against `TPU_LIBRARY_PATH`. `--example kiln_tour NAME` prints one of the
-control-flow kernels (`layers`, `loops`, `branches`, `while`, `match`,
-`chunks`, `helpers`), and `kiln_tour --run` runs them all against Rust;
-`tests/kiln_control.rs` runs their Mosaic on uniform arrays. These numerical
-hardware paths have not yet been run on a TPU. `scripts/verify-dsl.sh`
-checks the kiln, kiln_tour, typed-macro and legacy emitted examples without
-a TPU.
+What changed for a reader of the old text: loops are Rust loops unless marked `#[device]` (the
+old default was the other way round, with `#[unroll]`); scalars made from Rust values are
+`kx.int(..)`; helpers are `#[flow]` functions returning their value, not a `Result`; the
+operands are declared by a `Signature` and opened with `open_*`, not by the parameters of the
+function. Initialization and bounds are checked by the memory checker of `tpu-kernel`, on with
+`Signature::checked_memory` / `Signature::checked_initialization` (windows and paths, which the
+old whole-buffer tracking could not tell apart). The examples `kiln` and `kiln_tour` are in
+`crates/tpu-kiln/examples/`; `scripts/verify-dsl.sh` checks them, the typed-macro and the legacy
+emitted examples without a TPU. They emit the Mosaic of the old examples byte for byte.
 
 ## Optional macro frontend
 

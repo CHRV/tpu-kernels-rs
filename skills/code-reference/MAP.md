@@ -19,11 +19,11 @@ when it turns out wrong (§ Gaps).
 
 | Question | here (Kiln) | tokamax | jax |
 | --- | --- | --- | --- |
-| A first kernel, any shape | `crates/tpu-runtime/examples/matmul.rs`, `crates/tpu-dsl/examples/kiln.rs` | none | `jax/experimental/pallas/ops/tpu/example_kernel.py`, `docs/pallas/quickstart.md` |
+| A first kernel, any shape | `crates/tpu-runtime/examples/matmul.rs`, `crates/tpu-kiln/examples/kiln.rs` | none | `jax/experimental/pallas/ops/tpu/example_kernel.py`, `docs/pallas/quickstart.md` |
 | Grid, block specs, index maps | `crates/tpu-kernel/src/{kernel,spec,index_map}.rs`; `matmul`, `dma` examples; goldens `reference/mosaic/*` | none | `docs/pallas/grid_blockspec.md` |
 | DMA, semaphores, scratch | `crates/tpu-kernel/src/{builder,scratch,slicing}.rs`; `dma_options`, `local_dma`, `hbm_copy` examples | none | `tests/pallas/tpu_pallas_test.py` (grep only) |
 | Manual double buffering, streaming | `stream_in`/`chunk_stream` (`examples/weight_stream`), `emit_pipeline` (`crates/tpu-kernel/src/pipeline.rs`, `pipelined_*` examples) | none | `tests/pallas/tpu_pallas_pipeline_test.py`, `docs/pallas/pipelining.md` |
-| Loops and branches in a kernel | `fori_loop`, `while_loop`, `cond_inferred` (`crates/tpu-kernel/src/builder.rs`); `#[kiln::kernel]` (`crates/tpu-dsl/examples/kiln_tour.rs`, `tests/kiln_control.rs`) | none | `lax.fori_loop`/`pl.when` in any `ops/tpu` kernel |
+| Loops and branches in a kernel | `fori_loop`, `while_loop`, `cond_inferred` (`crates/tpu-kernel/src/builder.rs`); `#[tpu_kiln::flow]` (`crates/tpu-kiln/examples/kiln_tour.rs`, `crates/tpu-kiln/tests/flow.rs`) | none | `lax.fori_loop`/`pl.when` in any `ops/tpu` kernel |
 | Scalar prefetch, data-dependent blocks | `scalar_prefetch`, `gather_smem` examples; `moe.rs` `ragged_dot` (the plan in scalar prefetch picks each step's tile) | `ragged_dot/`, `ragged_gather/` | `ops/tpu/megablox/`, `tests/pallas/tpu_gmm_test.py` |
 | Dynamic shapes | `dynamic_scale`, `dynamic_swap`, `dynamic_dma` examples (`Ix::ds_dynamic`) | none | `tests/pallas/pallas_shape_poly_test.py` |
 | In-place update, aliasing | `cache_update` example, `KernelDef::alias` | none | `input_output_aliases` in any `ops/tpu` kernel |

@@ -167,10 +167,10 @@ extractor's current subset. Existing arithmetic/helper certificates remain
 checked; they must not be presented as proofs of the new generic or DMA
 lowering. A preservation proof for loops and a compiler-refinement proof for
 DMA remain separate formal work.
-The ordinary Rust `tpu_dsl::kiln` graph recorder is also outside this Lean
-translation validator. Its scope/ownership checks, explicit conversions and
-final backend memory validation are implementation guarantees, not new Lean
-theorems. No Lean process is invoked by the Rust builder or runtime.
+The ordinary Rust `tpu-kiln` frontend is outside this Lean translation validator
+(its own rules are modelled in `KilnTypes.lean` and `KilnRegions.lean`). Its
+scope/ownership checks, explicit conversions and final backend memory validation
+are implementation guarantees, not new Lean theorems. No Lean process is invoked by the Rust builder or runtime.
 
 ## Reproduce and mutation tests
 

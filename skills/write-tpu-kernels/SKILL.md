@@ -1,6 +1,6 @@
 ---
 name: write-tpu-kernels
-description: Designs, proves, builds, probes and optimizes a Mosaic TPU kernel written in Rust with this repo's Kiln API (`tpu-kernel`, `tpu-dsl`'s `#[kiln::kernel]`), for a block of model compute across the model's phases (prompt chunk, first and last decode step), or returns an evidenced verdict that no new kernel is warranted. Design-heavy (70/30 design-to-code), delivered in two stages (A reaches the floor of today's decomposition, B moves toward the fused floor), priced by the roofline-analysis skill. Builds an accuracy test (float64 oracle, native-dtype reference, fault-injection control) and a microbenchmark first; learns every API from a cited working example (this repo, tokamax, jax) through the code-reference skill; gates every performance claim on a removal arm the way it gates correctness on a fault the oracle catches. Use when creating, tuning, porting from Pallas/tokamax or profiling a kernel for attention, MoE, GEMM, norms, recurrences or a fused region, or when asked to "write a kernel for", "port this Pallas kernel", "speed up this kernel", "fuse these ops". Not for host-only Rust, CPU/GPU ops, or the JAX/Pallas side of a kernel that stays in Python.
+description: Designs, proves, builds, probes and optimizes a Mosaic TPU kernel written in Rust with this repo's Kiln API (`tpu-kernel`, `tpu-kiln`'s `#[tpu_kiln::flow]`), for a block of model compute across the model's phases (prompt chunk, first and last decode step), or returns an evidenced verdict that no new kernel is warranted. Design-heavy (70/30 design-to-code), delivered in two stages (A reaches the floor of today's decomposition, B moves toward the fused floor), priced by the roofline-analysis skill. Builds an accuracy test (float64 oracle, native-dtype reference, fault-injection control) and a microbenchmark first; learns every API from a cited working example (this repo, tokamax, jax) through the code-reference skill; gates every performance claim on a removal arm the way it gates correctness on a fault the oracle catches. Use when creating, tuning, porting from Pallas/tokamax or profiling a kernel for attention, MoE, GEMM, norms, recurrences or a fused region, or when asked to "write a kernel for", "port this Pallas kernel", "speed up this kernel", "fuse these ops". Not for host-only Rust, CPU/GPU ops, or the JAX/Pallas side of a kernel that stays in Python.
 references:
 - references/
 ---
@@ -449,7 +449,7 @@ Then record its md5.
    Keep the wrapper (grid, block sizes, `Kernel::builder`, operands) and the body in separate
    functions so a second variant can reuse the wrapper, as upstream does. Earlier variants stay
    buildable beside the new one: an edit in place leaves no baseline. For straight-line kernels with
-   loops and branches, `#[kiln::kernel]` / `#[kiln::function]` (`crates/tpu-dsl`) is shorter; for
+   loops and branches, `tpu-kiln` (`crates/tpu-kiln`: typed tiles, `#[tpu_kiln::flow]` for `for` / `while` / `if` / `match`) is shorter; for
    grids, scalar prefetch, aliasing and collectives, use `tpu-kernel`'s builder.
 2. **Build and lower without a TPU**: `cargo run -p <crate> --example <name> -- --emit`, then
    `scripts/verify-examples.sh` (JAX CPU's `tpu` dialect verifier, `tools/mosaic/check.py`). A

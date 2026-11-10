@@ -12,7 +12,7 @@ same generation; **general** = the mechanism is not specific to the silicon it w
 | file | hardware | covers |
 | --- | --- | --- |
 | `hardware-facts.md` | v5e, libtpu 0.0.50 | chip constants, compiler hard limits, tiling, precision, dispatch cost, instruments that lie |
-| `pallas-to-kiln.md` | any | translation of Pallas / tokamax idioms to `tpu-kernel` and `kiln::` |
+| `pallas-to-kiln.md` | any | translation of Pallas / tokamax idioms to `tpu-kernel` and `tpu-kiln` |
 
 ## Strategies
 

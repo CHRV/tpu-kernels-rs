@@ -22,6 +22,7 @@ tpu-kernel → mosaic-ir → mosaic-export → tpu-hlo → tpu-pjrt → libtpu.s
 | `tpu-types` | Tensor specifications, dtypes and host arrays |
 | `mosaic-ir` | pliron operations, types and attributes for Mosaic |
 | `mosaic-export` | Versioned, generic Mosaic MLIR text |
+| `tpu-kiln` / `tpu-kiln-macros` | Typed tiles, regions, DMAs and streams over `tpu-kernel`; the frontend of every kernel here |
 | `tpu-dsl` / `tpu-dsl-macros` | Restricted Rust syntax lowering to checked Mosaic kernels |
 | `tpu-kernel` | Typed kernel authoring, tiles, slicing, DMAs and collectives |
 | `tpu-hlo` | StableHLO custom calls and graphs of kernels and collectives |
@@ -37,41 +38,43 @@ tpu-kernel → mosaic-ir → mosaic-export → tpu-hlo → tpu-pjrt → libtpu.s
 The execution stack does not depend on pliron. Kernels and programs can be
 lowered and inspected without a TPU or an installed `libtpu.so`.
 
-## Rust kernel DSL
+## Rust kernel frontends
 
-The Kiln-style builder uses ordinary Rust functions and real typed IR handles.
-No procedural attribute or source rewriting is required:
+`tpu-kiln` writes kernels as ordinary Rust functions over typed tiles (`Tile<D, K>`: a static
+rank and a kind, with the dtype and dimensions checked when the kernel is built, with the line of
+the kernel that made the mistake). No source rewriting is needed for straight-line code:
 
 ```rust
-use tpu_dsl::kiln::{self, Tile};
+use tpu_kiln::{Float, FloatDType, Signature, Spec, Tile};
 
-fn affine<'k>(x: Tile<'k,f32,16,128>) -> Tile<'k,f32,16,128> {
+fn affine<'c>(x: Tile<'c, 2, Float>) -> Tile<'c, 2, Float> {
     let mut y = x;
     y *= 2.0;
     y += 1.0;
     y
 }
-let kernel = kiln::build("affine", |s| {
-    let input = s.input::<f32,16,128>()?;
-    let mut output = s.output()?;
-    output.store(affine(input.load()))?;
+
+let mut signature = Signature::new("affine");
+let input = signature.input(Spec::new(FloatDType::F32, [16, 128]));
+let output = signature.output(Spec::new(FloatDType::F32, [16, 128]));
+let kernel = signature.build(|kx, args| {
+    let x = kx.open_in(args, input)?.load();
+    kx.open_out(args, output)?.store(affine(x));
     Ok(())
 })?;
-# Ok::<(), tpu_dsl::KernelError>(())
+# Ok::<(), tpu_kiln::KilnError>(())
 ```
 
-Run `cargo run -p tpu-dsl --example kiln` to emit an example's
-Mosaic without a TPU. See [the DSL guide](crates/tpu-dsl/README.md) for the
-supported syntax and execution example. The experimental
+`#[tpu_kiln::flow]` writes device loops and branches as Rust `for` / `while` / `if` / `match`
+(`#[device]` for the loops that run on the TPU); DMAs move their buffer and semaphore until
+`wait`; regions are checked when the kernel is built. Run `cargo run -p tpu-kiln --example kiln`
+to emit an example's Mosaic without a TPU. The memory checker of `tpu-kernel` is available as
+`Signature::checked_memory` (bounds, DMA leases) and `Signature::checked_initialization`
+(reads of unwritten memory, unwritten outputs). The rules are modelled in
+[`formal/`](formal/README.md); see [the DSL guide](crates/tpu-dsl/README.md) for how the former
+`tpu_dsl::kiln` maps onto it. The experimental
 [compiler translation validator](formal/compiler-validation.md) checks a
 narrow binary-arithmetic subset against actual emitted Mosaic using Lean.
-
-Ordinary assignments, destructuring and compound arithmetic/bitwise assignments
-use Rust directly. `.cast::<T>()` converts device elements; `.into()` supports
-the exact widening pairs. `as` is not overloadable for tile objects. Scopes
-brand handles, buffers/semaphores move into DMAs, and missing waits or
-uninitialized memory are rejected before compilation. See
-[the macro-free app](crates/tpu-dsl/examples/kiln.rs).
 
 The optional macro frontends remain supported. The older whole-array form uses
 `Tile<ROWS, COLS>` parameters/returns and `#[entry]` launchable constructors.
