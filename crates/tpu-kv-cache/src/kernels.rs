@@ -1,6 +1,6 @@
 //! Scatter only host-cache misses into bounded, donated hot KV arrays.
-use tpu_kernel::{DType, Ix, Kernel, KernelError, OperandSpec, ScratchSpec};
-use tpu_types::{TensorSpec, spec};
+use tpu_kernel::{DType, Kernel, KernelError};
+use tpu_kiln::{Dim, FloatDType, IntDType, Signature, Spec, Target};
 
 /// Inputs: destination row offsets in scalar prefetch, packed miss keys and
 /// values, hot keys and values. Outputs alias the hot arrays. All page offsets
@@ -24,37 +24,49 @@ pub fn kv_scatter(
     {
         return Err(KernelError::Shape("invalid KV scatter dimensions or dtype".into()));
     }
-    let array = |pages| OperandSpec::hbm(TensorSpec::new(dtype, vec![pages * page_rows, width]));
-    Kernel::builder("kv_scatter")
-        .scalar_prefetch(spec::s32([misses]))
-        .input(array(misses))
-        .input(array(misses))
-        .input(array(capacity))
-        .input(array(capacity))
-        .output(array(capacity))
-        .output(array(capacity))
-        .alias(2, 0)
-        .alias(3, 1)
-        .scratch(ScratchSpec::DmaSemaphore)
-        .build(move |b, args| {
-            let offsets = args.prefetch(0)?;
-            let keys = args.hbm_input(0)?;
-            let values = args.hbm_input(1)?;
-            let hot_k = args.hbm_output(0)?;
-            let hot_v = args.hbm_output(1)?;
-            let sem = args.take_semaphore(0)?;
-            b.fori_loop(0, misses as i32, (), |b, i, ()| {
-                let source = b.imul(i, page_rows as i32);
-                let source = b.multiple_of(source, if dtype == DType::S32 { 1 } else { 16 });
-                let dest = b.smem_load(&offsets, &[i.into()])?;
-                let dest = b.multiple_of(dest, if dtype == DType::S32 { 1 } else { 16 });
-                let from = [Ix::ds(source, page_rows), Ix::All];
-                let to = [Ix::ds(dest, page_rows), Ix::All];
-                let dma = b.copy_hbm(keys.at(from), hot_k.at(to), sem)?;
-                let sem = b.wait_hbm(dma);
-                let dma = b.copy_hbm(values.at(from), hot_v.at(to), sem)?;
-                let _ = b.wait_hbm(dma);
-                Ok(())
-            })
-        })
+    match (FloatDType::new(dtype), IntDType::new(dtype)) {
+        (Some(dtype), _) => scatter(dtype, page_rows, width, capacity, misses),
+        (_, Some(dtype)) => scatter(dtype, page_rows, width, capacity, misses),
+        _ => Err(KernelError::UnsupportedDType { op: "kv_scatter", dtype }),
+    }
+}
+
+/// [`kv_scatter`] for a dtype of one kind.
+fn scatter<T: Target>(
+    dtype: T,
+    page_rows: i64,
+    width: i64,
+    capacity: i64,
+    misses: i64,
+) -> Result<Kernel, KernelError> {
+    let align = if dtype.dtype() == DType::S32 { 1 } else { 16 };
+    let array = |pages| Spec::new(dtype, [pages * page_rows, width]);
+    let mut signature = Signature::new("kv_scatter");
+    let offsets = signature.scalar_prefetch(Spec::new(IntDType::S32, [misses]));
+    let keys = signature.input_hbm(array(misses));
+    let values = signature.input_hbm(array(misses));
+    let hot_keys = signature.input_hbm(array(capacity));
+    let hot_values = signature.input_hbm(array(capacity));
+    let out_keys = signature.output_hbm(array(capacity));
+    let out_values = signature.output_hbm(array(capacity));
+    signature.alias_hbm(hot_keys, out_keys);
+    signature.alias_hbm(hot_values, out_values);
+    let semaphore = signature.scratch_dma_semaphore();
+    Ok(signature.build(move |kx, args| {
+        let offsets = kx.open_prefetch(args, offsets)?;
+        let keys = kx.open_hbm_in(args, keys)?;
+        let values = kx.open_hbm_in(args, values)?;
+        let hot_k = kx.open_hbm_out(args, out_keys)?;
+        let hot_v = kx.open_hbm_out(args, out_values)?;
+        let mut sem = kx.open_scratch_semaphore(args, semaphore)?;
+        kx.for_range(0, misses as i32, (), |i, ()| {
+            let source = (i * page_rows as i32).multiple_of(align);
+            let dest = offsets.load([i.into()]).multiple_of(align);
+            let from = [Dim::ds(source, page_rows), Dim::All];
+            let to = [Dim::ds(dest, page_rows), Dim::All];
+            keys.view::<2, _>(from).copy_to(&hot_k.view::<2, _>(to), &mut sem).wait();
+            values.view::<2, _>(from).copy_to(&hot_v.view::<2, _>(to), &mut sem).wait();
+        });
+        Ok(())
+    })?)
 }

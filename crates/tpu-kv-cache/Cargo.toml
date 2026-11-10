@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 thiserror.workspace = true
 tpu-kernel.workspace = true
+tpu-kiln.workspace = true
 tpu-runtime.workspace = true
 tpu-types.workspace = true
 [lints]
