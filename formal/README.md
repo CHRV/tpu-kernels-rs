@@ -308,6 +308,7 @@ binary arithmetic, comparisons, `select`, `dot`, reductions, broadcast,
 | `cast_agrees` (T2) | the kind-driven cast table equals a line-by-line transcription of `tile_ops.rs::cast`, on the 9 non-`pred` dtypes |
 | `cast_total` (T1) | a cast between non-mask kinds always lowers, except `bf16` ↔ `f16` (`UnsupportedDType` in Pallas and in `tpu-kernel`) |
 | `cast_mask`, `cast_static_build` | a mask casts to `s32` / `u32` (`mask_to_tile`); other integer widths are `maskWidth`; mask to float is a type error |
+| `sound_s`, `fold_sound` | scalars (a value known while building, or computed by the device): a scalar the checker accepts evaluates to a value of its kind, and folding the known ones (wrapping 32-bit arithmetic; a division by zero is left to the device) changes nothing the device computes; `bcastS` (`broadcast` / `broadcast_float`) and `rollS` extend T3 and T4 |
 | rank table (T6) | `example`s: `squeeze` D→D−1, `expand` D→D+1, `reshape` D→E, `dot` rank 2, reductions keep D, comparisons give Mask |
 
 The same file lists the programs the type checker must reject (`exp` on Int,
@@ -323,3 +324,53 @@ Mosaic of the prototype stay the check of the code. Values (only types and
 shapes are modelled), memory handles (`Vmem<D, K>` etc. follow `var`), `roll` and
 `concat` (the pattern of `slice`), and the hardware limits of the v5e (a single
 class, `targetUnsupported`).
+
+## Regions of the typed frontend (`KilnRegions.lean`)
+
+`KilnRegions.lean` (imports `KilnTypes`; Lean 4.35.0, `Std` only, no `sorry`, axioms
+`propext` and `Quot.sound`) adds `when` / `cond` / `for_range` / `while_loop` to the model
+of the straight-line part. A program (`Prog`) is a sequence of tile operations (`KilnTypes.Expr`),
+device scalars, stores, `if` with two arms and loops with carries; values are numbered in the
+order they are defined. `build` is the builder: it records each region body ONCE, as `tpu-kernel`
+does, opens a scope for it and closes the scope on every path; every value carries the scope
+that defined it. `chk` is the static judgment of the Rust types (an `if` needs a mask scalar and
+arms of one type, a loop carries no mask and gives back the types it was given).
+
+| Theorem | Says |
+|---|---|
+| `bracket` (R1) | `build` leaves the open scopes as it found them, whether it succeeds or fails; `regionNoRestore`, which closes only on success, is the counterexample |
+| `region_sound` (R2, R4) | when `chk` accepts a program and the builder's values have the assumed types, `build` returns values of the types `chk` computed (so the carries of a loop and the arms of an `if` keep kind and rank on every path) or fails with a class a correct kernel can reach: dtype or dimensions that differ, a store out of bounds, a value out of scope; never a kind, rank, arity, mask carried or unbound value |
+| `no_escape` (R3) | what a successful build recorded is read by an independent stack machine (`runEv`: a use is valid if some open scope defined the value, a close never closes the kernel's scope) without getting stuck, and ends with the kernel's scope only. The builder's tags and the machine's frames are two accounts of the same thing; `build_inv` is the simulation |
+| `writes_in_bounds` (R7) | a store indexed by the induction variable of a loop with static bounds `lo..hi` is inside its buffer for every iteration (`start + stride * (hi - 1) + size ≤ rows`); a store indexed by a loop with run-time bounds is refused (`dynBound`) |
+
+The same file lists the programs the builder must refuse, run by `decide`: the value of a loop
+body stored after the loop and the value of the `then` arm used in the `else` arm (`escaped`), a
+loop that carries a float and yields an integer or a `bf16` (`kindMis` / `dtypeMis`), arms of
+different kinds, a mask carried, sixteen-row windows at a stride of sixteen over `0..5` into 64
+rows (`oob`; `0..4` fits exactly), a store in a loop with run-time bounds. `chk` rejects the ones
+a type rules out and accepts the ones only the builder can tell (dtype, bounds, scope). In Rust,
+`tpu-kiln/tests/regions.rs` has the first three families (`escapeLoop`, `escapeArm`, `carryDType`,
+with the line of the mistake), the `compile_fail` doctests of `tpu-kiln` the kind and mask carries.
+`tests/scopes.rs` has the cases a review found that the model does not see: a DMA view, a scoped
+buffer or a DMA token carried out of its region.
+
+**Limits of the claims.**
+* `no_escape` reads the trace the builder itself recorded: it shows that the scope tags and the
+  frames of the machine agree, for every use that goes through `lookup`. It cannot see a use that
+  skips the check (handles with index uses, scoped scratch, DMA tokens are not values of the
+  model; the Rust checks them in `Tile::live`, `Scalar::checked`, `VmemBuf::held`,
+  `HbmView::raw`, `Dma::wait`).
+* `writes_in_bounds` (R7) states the rule a store window must meet in a loop with static bounds.
+  The Rust frontend does not check it: it relies on `KernelDef::checked_memory` of `tpu-kernel`
+  for DMA windows, which `tpu_kiln::build` does not turn on by itself, and on the device for the
+  rest.
+* `while` has two regions in Rust and one in the model; the loop index is not a value; known
+  conditions and scalars, the priority of errors, and panics are not modelled.
+
+**What this does not show.** The Rust closures and lifetimes of `Kx::when` / `Kx::for_range`;
+the unsafe re-entrant host that keeps the scope stack (the Rust tests and a review cover it;
+Miri is not installed here);
+DMAs and semaphores (`DmaLoop.lean`, `DmaLoop.tla`); values (only dtypes and shapes); the
+placement of constants; the Mosaic text. Loops with run-time bounds are modelled only as far
+as scope and carries: the bounds of their stores belong to the memory checker of the kernel
+builder.

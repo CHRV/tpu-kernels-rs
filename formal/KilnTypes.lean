@@ -261,6 +261,113 @@ def targetLimit : BinOp → DType → Bool
   | .max, d | .min, d => d == .u8 || d == .u16 || d == .u32
   | _, _ => false
 
+/-! ## Scalars
+
+A scalar is known while the kernel is built (`known`) or computed by the device (`dev`, whose
+value the term carries only to give the model something to evaluate: the builder never reads
+it). The builder folds operations on known scalars in Rust, wrapping like `tpu-kernel`. -/
+
+/-- A scalar's value: its kind (a scalar has one dtype per kind) and its 32 bits. -/
+structure SVal where
+  k : Kind
+  bits : BitVec 32
+  deriving DecidableEq
+
+inductive SBin where
+  | add | sub | mul | div | rem
+  deriving DecidableEq, Repr
+
+def SBin.apply : SBin → BitVec 32 → BitVec 32 → BitVec 32
+  | .add, a, b => a + b
+  | .sub, a, b => a - b
+  | .mul, a, b => a * b
+  | .div, a, b => a.sdiv b
+  | .rem, a, b => a.srem b
+
+/-- Whether Rust folds `a op b`: a division by zero (or `i32::MIN / -1`) is left to the device. -/
+def SBin.foldable : SBin → BitVec 32 → BitVec 32 → Bool
+  | .div, a, b | .rem, a, b => b != 0 && !(a == BitVec.intMin 32 && b == -1)
+  | _, _, _ => true
+
+inductive SExpr where
+  | known (v : BitVec 32)
+  | dev (k : Kind) (v : BitVec 32)
+  | bin (op : SBin) (a b : SExpr)
+  | mo (n : Nat) (a : SExpr)
+  deriving DecidableEq
+
+def inferS : SExpr → Option Kind
+  | .known _ => some .int
+  | .dev k _ => some k
+  | .bin _ a b => if inferS a = some .int ∧ inferS b = some .int then some .int else none
+  | .mo _ a => if inferS a = some .int then some .int else none
+
+def evalS : SExpr → Except Err SVal
+  | .known v => .ok ⟨.int, v⟩
+  | .dev k v => .ok ⟨k, v⟩
+  | .bin op a b =>
+    (evalS a).bind fun va => (evalS b).bind fun vb =>
+      if va.k ≠ .int ∨ vb.k ≠ .int then .error .kindErr else .ok ⟨.int, op.apply va.bits vb.bits⟩
+  | .mo _ a => (evalS a).bind fun va => if va.k ≠ .int then .error .kindErr else .ok va
+
+/-- What the builder does with scalars: fold what is known. -/
+def fold : SExpr → SExpr
+  | .bin op a b =>
+    match fold a, fold b with
+    | .known x, .known y => if op.foldable x y then .known (op.apply x y) else .bin op (.known x) (.known y)
+    | a', b' => .bin op a' b'
+  | .mo n a => match fold a with
+    | .known x => .known x
+    | a' => .mo n a'
+  | e => e
+
+/-- A scalar the checker accepts evaluates, to a value of its kind. -/
+theorem sound_s : ∀ (e : SExpr) (k : Kind), inferS e = some k →
+    ∃ v, evalS e = .ok v ∧ v.k = k := by
+  intro e
+  induction e with
+  | known v => intro k h; simp [inferS] at h; subst h; exact ⟨_, rfl, rfl⟩
+  | dev k0 v => intro k h; simp [inferS] at h; subst h; exact ⟨_, rfl, rfl⟩
+  | bin op a b iha ihb =>
+    intro k h
+    simp only [inferS] at h; split at h
+    · rename_i hc; obtain ⟨ha, hb⟩ := hc; injection h with h; subst h
+      obtain ⟨va, hva, hka⟩ := iha _ ha; obtain ⟨vb, hvb, hkb⟩ := ihb _ hb
+      refine ⟨⟨.int, op.apply va.bits vb.bits⟩, ?_, rfl⟩
+      simp [evalS, hva, hvb, hka, hkb, Except.bind]
+    · cases h
+  | mo n a iha =>
+    intro k h
+    simp only [inferS] at h; split at h
+    · rename_i hc; injection h with h; subst h
+      obtain ⟨va, hva, hka⟩ := iha _ hc
+      exact ⟨va, by simp [evalS, hva, hka, Except.bind], hka⟩
+    · cases h
+
+/-- Folding known scalars changes nothing the device computes. -/
+theorem fold_sound : ∀ e : SExpr, evalS (fold e) = evalS e := by
+  intro e
+  induction e with
+  | known v => rfl
+  | dev k v => rfl
+  | bin op a b iha ihb =>
+    simp only [fold]
+    split
+    · rename_i x y hx hy
+      have ha : evalS a = .ok ⟨.int, x⟩ := by rw [← iha, hx]; rfl
+      have hb : evalS b = .ok ⟨.int, y⟩ := by rw [← ihb, hy]; rfl
+      split <;> simp [evalS, ha, hb, Except.bind]
+    · rename_i a' b' _
+      simp only [evalS, iha, ihb]
+  | mo n a iha =>
+    simp only [fold]
+    split
+    · rename_i x hx
+      have ha : evalS a = .ok ⟨.int, x⟩ := by rw [← iha, hx]; rfl
+      simp [evalS, ha, Except.bind]
+    · rename_i a' _
+      simp only [evalS, iha]
+
 inductive Expr where
   | var (i : Nat)
   | full (dt : DType) (dims : List Nat)
@@ -280,6 +387,8 @@ inductive Expr where
   | take (axis : Nat) (idx a : Expr)
   | cast (dt : DType) (a : Expr)
   | bitc (dt : DType) (a : Expr)
+  | bcastS (s : SExpr) (a : Expr)
+  | rollS (s : SExpr) (axis : Nat) (a : Expr)
 
 /-! ## The builder (run-time checks of `tpu-kernel`) -/
 
@@ -391,6 +500,18 @@ def semBitc (dt : DType) (a : Val) : Except Err Val :=
   else if bits a.dt ≠ bits dt then .error .bitWidth
   else .ok ⟨dt, a.dims⟩
 
+/-- A scalar filling a tile (`broadcast` for `s32`, `broadcast_float` for `f32`). -/
+def semBcastS (sv : SVal) (a : Val) : Except Err Val :=
+  if kindOf a.dt ≠ sv.k then .error .kindErr
+  else if (sv.k = .int ∧ a.dt ≠ .s32) ∨ (sv.k = .float ∧ a.dt ≠ .f32) ∨ sv.k = .uint ∨ sv.k = .mask
+  then .error .targetUnsupported
+  else .ok a
+
+def semRollS (sv : SVal) (axis : Nat) (a : Val) : Except Err Val :=
+  if sv.k ≠ .int ∨ kindOf a.dt = .mask then .error .kindErr
+  else if a.dims.length ≤ axis then .error .axisRange
+  else .ok a
+
 def eval (env : List Val) : Expr → Except Err Val
   | .var i => match env[i]? with | some v => .ok v | none => .error .unbound
   | .full dt dims => semFull dt dims
@@ -411,6 +532,8 @@ def eval (env : List Val) : Expr → Except Err Val
   | .take axis idx a => (eval env idx).bind fun vi => (eval env a).bind (semTake axis vi)
   | .cast dt a => (eval env a).bind (semCast dt)
   | .bitc dt a => (eval env a).bind (semBitc dt)
+  | .bcastS s a => (evalS s).bind fun sv => (eval env a).bind (semBcastS sv)
+  | .rollS s axis a => (evalS s).bind fun sv => (eval env a).bind (semRollS sv axis)
 
 /-! ## The static judgment (what the Rust type checker accepts) -/
 
@@ -465,6 +588,12 @@ def inferCast (dt : DType) (ta : STy) : Option STy :=
 def inferBitc (dt : DType) (ta : STy) : Option STy :=
   if ta.kind ≠ .mask ∧ kindOf dt ≠ .mask then some ⟨ta.rank, kindOf dt⟩ else none
 
+def inferBcastS (k : Kind) (ta : STy) : Option STy :=
+  if (k = .int ∨ k = .float) ∧ ta.kind = k then some ta else none
+
+def inferRollS (k : Kind) (ta : STy) : Option STy :=
+  if k = .int ∧ ta.kind ≠ .mask then some ta else none
+
 def infer (Γ : List STy) : Expr → Option STy
   | .var i => Γ[i]?
   | .full dt dims => if kindOf dt ≠ .mask ∧ rankOk dims.length then some ⟨dims.length, kindOf dt⟩ else none
@@ -485,6 +614,8 @@ def infer (Γ : List STy) : Expr → Option STy
   | .take _ idx a => (infer Γ idx).bind fun ti => (infer Γ a).bind (inferTake ti)
   | .cast dt a => (infer Γ a).bind (inferCast dt)
   | .bitc dt a => (infer Γ a).bind (inferBitc dt)
+  | .bcastS s a => (inferS s).bind fun k => (infer Γ a).bind (inferBcastS k)
+  | .rollS s _ a => (inferS s).bind fun k => (infer Γ a).bind (inferRollS k)
 
 /-! ## Soundness, operation by operation -/
 
@@ -723,6 +854,32 @@ theorem semBitc_good {dt ta τ a} (h : inferBitc dt ta = some τ) (ha : Matches 
     · simp [Good, Matches, a2]
   · cases h
 
+theorem semBcastS_good {sv ta τ a} (h : inferBcastS sv.k ta = some τ) (ha : Matches a ta) :
+    Good (semBcastS sv a) τ := by
+  unfold inferBcastS at h; split at h
+  · rename_i hc; injection h with h; subst h
+    obtain ⟨c1, c2⟩ := hc; obtain ⟨a1, a2⟩ := ha
+    have k1 : kindOf a.dt = sv.k := by rw [a1, c2]
+    unfold semBcastS
+    rw [if_neg (by simp [k1])]
+    split
+    · simp [Good, Err.build]
+    · simp [Good, Matches, a1, a2]
+  · cases h
+
+theorem semRollS_good {sv axis ta τ a} (h : inferRollS sv.k ta = some τ) (ha : Matches a ta) :
+    Good (semRollS sv axis a) τ := by
+  unfold inferRollS at h; split at h
+  · rename_i hc; injection h with h; subst h
+    obtain ⟨c1, c2⟩ := hc; obtain ⟨a1, a2⟩ := ha
+    have k1 : ¬(sv.k ≠ .int ∨ kindOf a.dt = .mask) := by rw [a1]; simp [c1, c2]
+    unfold semRollS
+    rw [if_neg k1]
+    split
+    · simp [Good, Err.build]
+    · simp [Good, Matches, a1, a2]
+  · cases h
+
 /-! ## The theorems -/
 
 /-- The environment gives each variable a value of its declared type. -/
@@ -824,6 +981,22 @@ theorem sound {Γ env} (henv : EnvOk Γ env) :
     intro τ h
     obtain ⟨ta, hta, h⟩ := Option.bind_eq_some_iff.1 h
     exact good_bind (iha ta hta) fun v hv => semBitc_good h hv
+  | bcastS s a iha =>
+    intro τ h
+    obtain ⟨k, hk, h⟩ := Option.bind_eq_some_iff.1 h
+    obtain ⟨ta, hta, h⟩ := Option.bind_eq_some_iff.1 h
+    obtain ⟨sv, hsv, hk'⟩ := sound_s s k hk
+    subst hk'
+    simp only [eval, hsv, Except.bind]
+    exact good_bind (iha ta hta) fun v hv => semBcastS_good h hv
+  | rollS s axis a iha =>
+    intro τ h
+    obtain ⟨k, hk, h⟩ := Option.bind_eq_some_iff.1 h
+    obtain ⟨ta, hta, h⟩ := Option.bind_eq_some_iff.1 h
+    obtain ⟨sv, hsv, hk'⟩ := sound_s s k hk
+    subst hk'
+    simp only [eval, hsv, Except.bind]
+    exact good_bind (iha ta hta) fun v hv => semRollS_good h hv
 
 /-- T3 `static_sound`: a statically well-typed term never makes the builder fail with a
 kind error or a rank error (nor with an unbound variable): every failure is a
@@ -879,9 +1052,21 @@ example : eval [⟨.f32, [8, 128]⟩] (.rs [7, 128] (.var 0)) = .error .productM
 -- A cast of a mask to a 16-bit integer: the table accepts it, `mask_to_tile` refuses the width.
 example : eval [⟨.pred, [8, 128]⟩] (.cast .s16 (.var 0)) = .error .maskWidth := rfl
 
+-- Scalars: a known scalar folds, a device one is left; the kinds must match the tile's.
+example : infer [fl2] (.bcastS (.dev .float 0) (.var 0)) = some fl2 := by decide
+example : infer [in2] (.bcastS (.dev .float 0) (.var 0)) = none := by decide     -- Float scalar, Int tile
+example : infer [in2] (.bcastS (.dev .uint 0) (.var 0)) = none := by decide      -- no UInt broadcast
+example : infer [in2] (.rollS (.known 3) 0 (.var 0)) = some in2 := by decide
+example : infer [in2] (.rollS (.dev .float 0) 0 (.var 0)) = none := by decide
+example : eval [⟨.bf16, [8, 128]⟩] (.bcastS (.dev .float 0) (.var 0)) = .error .targetUnsupported := rfl
+example : fold (.bin .mul (.known 3) (.known 5)) = .known 15 := by decide
+example : fold (.bin .div (.known 3) (.known 0)) = .bin .div (.known 3) (.known 0) := by decide
+
 #print axioms static_sound
 #print axioms preservation
 #print axioms cast_agrees
 #print axioms cast_total
+#print axioms sound_s
+#print axioms fold_sound
 
 end KilnTypes

@@ -37,7 +37,10 @@ fi
 "$LEAN_BIN" -DwarningAsError=true DmaLoop.lean >>"$check_dir/lean.log" 2>&1 || {
     cat "$check_dir/lean.log"; exit 1;
 }
-"$LEAN_BIN" -DwarningAsError=true KilnTypes.lean >>"$check_dir/lean.log" 2>&1 || {
+"$LEAN_BIN" -DwarningAsError=true -o "$check_dir/KilnTypes.olean" KilnTypes.lean >>"$check_dir/lean.log" 2>&1 || {
+    cat "$check_dir/lean.log"; exit 1;
+}
+LEAN_PATH="$check_dir${LEAN_PATH:+:$LEAN_PATH}" "$LEAN_BIN" -DwarningAsError=true KilnRegions.lean >>"$check_dir/lean.log" 2>&1 || {
     cat "$check_dir/lean.log"; exit 1;
 }
 if rg -q 'sorryAx' "$check_dir/lean.log"; then
