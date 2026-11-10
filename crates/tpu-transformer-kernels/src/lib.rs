@@ -161,6 +161,14 @@ pub enum Numerics {
 }
 
 impl Numerics {
+    /// The float dtype of activations and caches, as a typed-tile cast target.
+    pub fn float_dtype(self) -> tpu_kiln::FloatDType {
+        match self {
+            Numerics::Bf16 => tpu_kiln::FloatDType::BF16,
+            Numerics::F32 => tpu_kiln::FloatDType::F32,
+        }
+    }
+
     /// The element type of activations and caches.
     pub fn dtype(self) -> DType {
         match self {

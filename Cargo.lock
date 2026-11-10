@@ -1224,6 +1224,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tpu-kiln"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "tpu-kernel",
+ "tpu-runtime",
+ "tpu-transformer-kernels",
+ "tpu-types",
+]
+
+[[package]]
 name = "tpu-kv-cache"
 version = "0.1.0"
 dependencies = [
@@ -1276,6 +1287,7 @@ name = "tpu-transformer-kernels"
 version = "0.1.0"
 dependencies = [
  "tpu-kernel",
+ "tpu-kiln",
  "tpu-types",
 ]
 

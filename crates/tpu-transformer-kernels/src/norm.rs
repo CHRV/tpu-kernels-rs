@@ -1,7 +1,7 @@
 //! RMS normalization.
 
-use tpu_kernel::{DType, Kernel, KernelBuilder, KernelError, OperandSpec, Tile};
-use tpu_types::spec;
+use tpu_kernel::{Kernel, KernelBuilder, KernelError, Tile};
+use tpu_kiln::{Float, FloatDType, Signature, Spec, Tile as Typed, with_builder};
 
 use super::Numerics;
 
@@ -11,38 +11,41 @@ use super::Numerics;
 /// Inputs: `x` and `scale` (`f32[1, width]`; for Qwen3.5 the checkpoint
 /// weight plus one, which the loader adds). Output: `[rows, width]`.
 pub fn rmsnorm(rows: i64, width: i64, eps: f32, numerics: Numerics) -> Result<Kernel, KernelError> {
-    Kernel::builder("rmsnorm")
-        .input(OperandSpec::vmem(numerics.spec([rows, width])))
-        .input(OperandSpec::vmem(spec::f32([1, width])))
-        .output(OperandSpec::vmem(numerics.spec([rows, width])))
-        .build(move |b, args| {
-            let x = b.load(&args.input(0)?)?;
-            let x = b.cast(x, DType::F32)?;
-            let scale = b.load(&args.input(1)?)?;
-            let y = normalize(b, x, scale, eps)?;
-            let y = b.cast(y, numerics.dtype())?;
-            b.store(&args.output(0)?, y)
-        })
+    let dtype = numerics.float_dtype();
+    let mut kernel = Signature::new("rmsnorm");
+    let x = kernel.input(Spec::new(dtype, [rows, width]));
+    let scale = kernel.input(Spec::new(FloatDType::F32, [1, width]));
+    let out = kernel.output(Spec::new(dtype, [rows, width]));
+    Ok(kernel.build(move |k, args| {
+        let x = k.open_in(args, x)?.load().cast(FloatDType::F32);
+        let scale = k.open_in(args, scale)?.load();
+        k.open_out(args, out)?.store(normalize_tiles(x, scale, eps).cast(dtype));
+        Ok(())
+    })?)
 }
 
-/// `x / sqrt(mean(x^2) + eps) * scale` on an `f32` tile, `scale` being
-/// `f32[1, width]`.
+/// `x / sqrt(mean(x^2) + eps) * scale` on an `f32` tile, `scale` being `f32[1, width]`.
+fn normalize_tiles<'c>(
+    x: Typed<'c, 2, Float>,
+    scale: Typed<'c, 2, Float>,
+    eps: f32,
+) -> Typed<'c, 2, Float> {
+    let dims = x.dims();
+    let mean = (x * x).sum(1) / dims[1] as f32;
+    let inv_rms = (mean + eps).rsqrt().broadcast_to(dims);
+    let scale = scale.broadcast_to(dims);
+    x * inv_rms * scale
+}
+
+/// [`normalize_tiles`] for code that holds `tpu-kernel` tiles.
 pub(super) fn normalize(
     b: &mut KernelBuilder<'_>,
     x: Tile,
     scale: Tile,
     eps: f32,
 ) -> Result<Tile, KernelError> {
-    let dims = b.dims(x);
-    let squares = b.mul(x, x)?;
-    let sum = b.reduce_sum(squares, 1)?;
-    let width = b.splat(dims[1] as f64, sum)?;
-    let mean = b.div(sum, width)?;
-    let eps = b.splat(f64::from(eps), mean)?;
-    let variance = b.add(mean, eps)?;
-    let inv_rms = b.rsqrt(variance)?;
-    let inv_rms = b.broadcast_to(inv_rms, &dims)?;
-    let scale = b.broadcast_to(scale, &dims)?;
-    let normalized = b.mul(x, inv_rms)?;
-    b.mul(normalized, scale)
+    let y = with_builder(b, |k| {
+        normalize_tiles(k.wrap::<2, Float>(x), k.wrap::<2, Float>(scale), eps).into_raw()
+    })?;
+    y.ok_or_else(|| KernelError::Shape("normalize: a tile was refused".to_owned()))
 }
