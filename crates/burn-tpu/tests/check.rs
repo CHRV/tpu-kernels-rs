@@ -46,3 +46,19 @@ fn unsupported_operations_fail_at_the_read() {
     let error = ready(Tpu::float_into_data(y)).expect_err("sin is not lowered yet");
     assert!(error.to_string().contains("does not support Sin"), "{error}");
 }
+
+#[test]
+fn one_operation_on_several_kinds_shares_a_program() {
+    let device = TpuDevice::Check;
+    let signed = Tpu::int_from_data(TensorData::from([3i32, -4, 5]), &device);
+    let unsigned = Tpu::int_from_data(TensorData::from([3u32, 4, 5]), &device);
+    let real = Tpu::float_from_data(TensorData::from([3.0f32, 4.0, 5.0]), &device);
+    let signed = Tpu::int_add(signed.clone(), signed);
+    let unsigned = Tpu::int_add(unsigned.clone(), unsigned);
+    let real = Tpu::float_add(real.clone(), real);
+    Tpu::sync(&device).expect("one program for the three sums");
+    ready(Tpu::int_into_data(signed)).expect("s32 sum");
+    ready(Tpu::int_into_data(unsigned)).expect("u32 sum");
+    ready(Tpu::float_into_data(real)).expect("f32 sum");
+    verify(&take_checked_programs());
+}

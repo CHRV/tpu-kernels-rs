@@ -42,9 +42,17 @@ pub(crate) fn map<K: Compute, O: Compute>(
     }
     let lanes = Lanes::new(count);
     let laid = inputs.iter().map(|&v| lanes.lay_out(g, v)).collect::<Result<Vec<_>, _>>()?;
-    let full_key = format!("map_{key}_{}_{}_{}x{}", K::DTYPE, O::DTYPE, inputs.len(), lanes.rows);
+    // StableHLO's names tell signed from unsigned (`i32`, `ui32`); MLIR's
+    // (`DType`'s `Display`) do not.
+    let full_key = format!(
+        "map_{key}_{}_{}_{}x{}",
+        K::DTYPE.stablehlo_name(),
+        O::DTYPE.stablehlo_name(),
+        inputs.len(),
+        lanes.rows
+    );
     let call = cached(&full_key, || {
-        let mut kernel = Signature::new(kernel_name(key));
+        let mut kernel = Signature::new(kernel_name(&full_key));
         kernel.grid(Grid::new([lanes.rows / lanes.block]).semantics([Parallel]));
         let block = [lanes.block, LANES];
         let ins: Vec<In<2, K>> = (0..inputs.len())

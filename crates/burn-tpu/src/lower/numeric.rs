@@ -149,6 +149,29 @@ pub(crate) fn lower(cx: &mut Lowering, dtype: DType, op: &Op) -> Result<(), Erro
             }
             mode => Err(Error::Unsupported(format!("pad with {mode:?}"))),
         },
+        Op::PowiScalar(op) => {
+            // Burn sends integer exponents of floats here (`float_powf_scalar`
+            // with a whole exponent): products for small ones, as `powf`.
+            let p = scalar(op.rhs);
+            let key = format!("powi_scalar_{:x}", p.to_bits());
+            match class(dtype) {
+                Class::Float => {
+                    cx.elementwise::<Float, Float>(&key, &[&op.lhs], &op.out, |_, t| {
+                        super::float::powf_scalar(t[0], p)
+                    })
+                }
+                Class::Int | Class::UInt if (0.0..=8.0).contains(&p) => {
+                    arith!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| {
+                        let mut product = t[0].splat(1.0);
+                        for _ in 0..p as u32 {
+                            product *= t[0];
+                        }
+                        product
+                    })
+                }
+                _ => Err(Error::Unsupported(format!("integer power {p} of {dtype:?} tensors"))),
+            }
+        }
         _ => Err(unsupported(op)),
     }
 }

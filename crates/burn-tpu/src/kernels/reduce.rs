@@ -124,7 +124,7 @@ pub(crate) fn reduce<K: Reducible>(
     let columns = round_up(k, LANES).min(MAX_COLUMNS);
     let (m_padded, k_padded) = (round_up(m, rows), round_up(k, columns));
     let padded = g.pad(matrix, &[0, 0], &[m_padded - m, k_padded - k], K::identity(combine))?;
-    let key = format!("reduce_{combine:?}_{}_{m_padded}x{k_padded}", K::DTYPE);
+    let key = format!("reduce_{combine:?}_{}_{m_padded}x{k_padded}", K::DTYPE.stablehlo_name());
     let call = cached(&key, || {
         let mut kernel = Signature::new(kernel_name(&key));
         kernel.grid(

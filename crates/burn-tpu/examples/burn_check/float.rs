@@ -17,6 +17,8 @@ case_list!(
     hypot,
     powf_scalar,
     powf_tensor,
+    powi_scalar,
+    nan_inf,
 );
 
 fn exp<B: Backend>(d: &B::Device) -> Vec<TensorData> {
@@ -115,5 +117,23 @@ fn powf_tensor<B: Backend>(d: &B::Device) -> Vec<TensorData> {
             B::float_from_data(matrix(5, 7, 23), d),
         )),
         float::<B>(B::float_powf(signed::<B>(d), integers)),
+    ]
+}
+
+fn powi_scalar<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(matrix(5, 9, 21), d);
+    [2.0, -2.0, 3.0, 11.0]
+        .into_iter()
+        .map(|p| float::<B>(B::float_powf_scalar(x.clone(), p.into())))
+        .collect()
+}
+
+fn nan_inf<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let values =
+        TensorData::new(vec![1.0f32, f32::NAN, f32::INFINITY, -f32::INFINITY, -0.0, 3.5], [2, 3]);
+    let x = B::float_from_data(values, d);
+    vec![
+        boolean::<B>(B::float_is_nan(x.clone(), BoolStore::Native)),
+        boolean::<B>(B::float_is_inf(x, BoolStore::Native)),
     ]
 }
