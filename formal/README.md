@@ -381,3 +381,50 @@ DMAs and semaphores (`DmaLoop.lean`, `DmaLoop.tla`); values (only dtypes and sha
 placement of constants; the Mosaic text. Loops with run-time bounds are modelled only as far
 as scope and carries: the bounds of their stores belong to the memory checker of the kernel
 builder.
+
+## Typed DMA sugar (`DmaSugar.lean`, `DmaSugar.tla`)
+
+A proposed `tpu-kiln` API, not yet implemented: `b.fetch(&src, &mut sem)` (start and wait), `wait()`
+returning a `Filled` witness through which the data is read (not enforced: the buffer can still be
+read without it), and the tuple wait `(a.copy_in(..), b.copy_in(..)).wait()`. Unlike `DmaLoop`, the
+model is of the present rule (a token is waited for in the region that started it), with the
+checks of `tpu-kiln` (`InFlight`, `DmaScope`, `Unawaited`) and of `tpu-kernel` (the count at the
+end of a region and of the kernel). `bash formal/check-sugar.sh` runs both.
+
+**Lean** (no imports, no `sorry`; axioms `propext`, `Quot.sound`, and `Classical.choice` through the
+core lemmas on `List.erase`). A region is recorded once, between `enter` and `leave`.
+
+| Theorem | Says |
+|---|---|
+| `bfetch_refines`, `step_sim`, `exec_sim` | an accepted sugared program ends in the builder state, with the same trace of operations in the same order, as its expansion into the present API: the sugar adds no behaviour, it can only refuse more |
+| `device_safe`, `sugar_device_safe` | when distinct semaphore handles are distinct semaphores, the trace runs on the strict device: no read or write of a buffer in flight, no second DMA on a semaphore in use, no wait that matches no DMA |
+| `wait_in_start_region`, `leave_closes`, `sugar_leave_closes` | a token is waited for only in its region; when a region ends, no DMA it started is in flight, dropped or forgotten ones included |
+| `no_stale_read` | when `Filled<'b>` holds the loan of its buffer, a witness never reads a later fill than its own |
+
+`decide` runs the pitfalls: a reversed tuple wait gives another trace (as safe); a dropped
+`copy_in` result is `Unawaited`, a forgotten one the count's `leak`; an owned witness kept across a
+second `fetch` reads the new fill with the trace of plain loads (a borrowing one is refused); a
+witness read after its region is refused when `Filled::load` checks its scope, and otherwise reads
+no data when the region runs zero times; two handles of one semaphore (`DmaSemGrid::at` twice) are
+accepted and the strict device refuses the trace.
+
+**TLA+** (`DmaSugar.tla`, 15 `DmaSugar-*.cfg`, 0 to 4 iterations, counting semaphores: a wait takes
+its own size from whatever has landed). TLC 2.19:
+
+| Configuration | Expected | Found |
+|---|---|---|
+| `fetch`, `pair`, `pipelined`, `staggered`, `inside` | pass | 50, 150, 98, 170, 192 states |
+| `reversed-safe` (reversed tuple wait, safety only) | pass | 150 states |
+| `alias-pair-data` (tuple wait, one semaphore, sizes 1 and 2) | pass: the reads come after every wait | 170 states |
+| `reversed` | `WaitsInStartOrder` | 34 states |
+| `dropped` | `NoDmaLeft` | 9 states |
+| `stale` | `NoStaleRead` | 30 states |
+| `outside` (witness read after a device `if`), `afterloop` (after a loop) | `ReadsOwnBlock` | 19, 10 states |
+| `alias-pair` | `SemExclusive` | 12 states |
+| `alias-staggered`, `alias-pipelined` | `NoReadInFlight`: the other copy satisfies the wait | 53, 49 states |
+
+**What this does not show.** The Rust code, the borrow checker (a `borrow` refusal stands for it,
+and an explicit `endW` for the end of a non-lexical lifetime, so `Filled` must have no `Drop`), the
+hardware (the counting semaphore of `tpu.wait_dma2` is an assumption), DMAs out of VMEM to HBM
+(`copy_out` follows the same rules as `copy_in` and is not modelled separately), remote DMAs and
+streams (`Stream` waits are its own; the `pipelined` variant is their schedule).
