@@ -50,7 +50,7 @@ fn dma_windows(checked: bool, steps: i32) -> Result<Kernel, KilnError> {
 }
 
 fn refused(outcome: Result<Kernel, KilnError>, needle: &str) {
-    let error = outcome.err().expect("the kernel should not build");
+    let Some(error) = outcome.err() else { panic!("the kernel should not build") };
     assert!(error.to_string().contains(needle), "{error}");
 }
 
