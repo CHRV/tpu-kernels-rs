@@ -28,6 +28,12 @@ bring it in):
   the trace runs on a device that refuses a read or a write of a buffer while a DMA fills it, a
   second DMA on a semaphore in use, and a wait that matches no DMA in flight; provided the
   semaphore handles name distinct semaphores (`Inj`);
+* semaphores from a grid (`semAt_distinct`, `clash_free`, `known_device_safe`,
+  `sugar_known_device_safe`, `grid_device_safe`): a position known while the kernel is built is
+  handed out once (`DmaSemGrid::at`), so the handles `semAt` made name distinct semaphores, and a
+  kernel whose semaphores all come from `semAt` is safe on the device with no hypothesis; with
+  `semAtComputed` (`DmaSemGrid::at_computed`, unchecked) the hypothesis that remains is that no
+  handle was made on a semaphore another live handle names (`clash = false`);
 * regions (`wait_in_start_region`, `leave_closes`, `sugar_leave_closes`): a token is waited for
   only in the region that started it, and when a region ends no DMA it started is in flight, even
   a dropped or forgotten one (the count of `tpu-kernel` and the scope check of `tpu-kiln`
@@ -162,7 +168,7 @@ structure Frame where
   deriving DecidableEq, Repr
 
 inductive Err where
-  | inFlight | dmaScope | crosses | noValue | borrow | escaped | unawaited | leak
+  | inFlight | dmaScope | crosses | noValue | borrow | escaped | unawaited | leak | semTaken
   deriving DecidableEq, Repr
 
 /-- The statements of the present API. -/
@@ -182,12 +188,23 @@ inductive BStmt where
   /-- a region begins (the body of `for_range`, an arm of `when`), recorded once -/
   | enter
   | leave
+  /-- `let h = grid.at([p])`: the semaphore at position `p`, known while the kernel is built;
+  each position is handed out once (`KilnError::SemaphoreTaken`) -/
+  | semAt (h p : Nat)
+  /-- `let h = grid.at_computed([i])`, `i` being `p` when the kernel runs: unchecked -/
+  | semAtComputed (h p : Nat)
   deriving DecidableEq, Repr
 
 /-- The builder: `held` and `semHeld` are the `Option`s of `VmemBuf` and `DmaSem` (taken by a
 DMA), `tok` the live tokens, `frames` the open regions, innermost first, the kernel's own last;
 `count` is the counter of `tpu-kernel`. `flight` (the buffer each semaphore handle is filling),
-`serial` and `dev` (the device run on the trace) are ghosts. -/
+`serial` and `dev` (the device run on the trace) are ghosts.
+
+Semaphore handles: with `preAll`, every handle exists from the start (scratch semaphores, each
+taken once by the signature), `phys` says which semaphore each is; otherwise a handle exists once
+`semAt` (`known`) or `semAtComputed` (`comp`) made it, and `phys` is set then. `taken` is the
+positions `DmaSemGrid::at` handed out. `clash` (ghost) records that a handle was made on a
+semaphore another live handle already names: what nothing checks for computed positions. -/
 @[ext] structure BSt where
   held : Nat → Bool
   semHeld : Nat → Bool
@@ -203,6 +220,11 @@ DMA), `tok` the live tokens, `frames` the open regions, innermost first, the ker
   dev : Option Dev
   err : Option Err
   late : Option Err
+  preAll : Bool
+  known : List Nat
+  comp : List Nat
+  taken : List Nat
+  clash : Bool
 
 def BSt.init (phys : Nat → Nat) : BSt where
   held := fun _ => true
@@ -219,6 +241,17 @@ def BSt.init (phys : Nat → Nat) : BSt where
   dev := some dev0
   err := none
   late := none
+  preAll := true
+  known := []
+  comp := []
+  taken := []
+  clash := false
+
+/-- A kernel whose semaphores come from a grid: no handle until `semAt` or `semAtComputed`. -/
+def BSt.initG : BSt := { BSt.init (fun _ => 0) with preAll := false }
+
+/-- Whether handle `h` exists. -/
+def BSt.live (σ : BSt) (h : Nat) : Bool := σ.preAll || σ.known.contains h || σ.comp.contains h
 
 /-- The innermost open region. -/
 def BSt.cur (σ : BSt) : Nat :=
@@ -269,6 +302,7 @@ def bstep (σ : BSt) (s : BStmt) : BSt :=
   match s with
   | .copyIn t b h =>
       if σ.tok t ≠ none then fail σ .noValue
+      else if σ.live h = false then fail σ .noValue
       else if σ.held b = true ∧ σ.semHeld h = true then bstart σ t b h
       else fail σ .inFlight
   | .wait t =>
@@ -293,6 +327,15 @@ def bstep (σ : BSt) (s : BStmt) : BSt :=
           if σ.count = f.saved then BSt.emit { σ with frames := g :: rest } [.leave]
           else fail σ .crosses
       | _ => fail σ .noValue
+  | .semAt h p =>
+      if σ.live h then fail σ .noValue
+      else if σ.taken.contains p then fail σ .semTaken
+      else { σ with phys := upd σ.phys h p, known := h :: σ.known, taken := p :: σ.taken,
+                    clash := σ.clash || (σ.known ++ σ.comp).any (fun h' => σ.phys h' == p) }
+  | .semAtComputed h p =>
+      if σ.live h then fail σ .noValue
+      else { σ with phys := upd σ.phys h p, comp := h :: σ.comp,
+                    clash := σ.clash || (σ.known ++ σ.comp).any (fun h' => σ.phys h' == p) }
 
 def bexec (σ : BSt) (p : List BStmt) : BSt := p.foldl bstep σ
 
@@ -355,6 +398,7 @@ def failS (σ : St) (e : Err) : St := { σ with b := fail σ.b e }
 /-- `fetch` as the implementation would write it: no token, one start and one wait. -/
 def bfetch (σ : BSt) (b h : Nat) : BSt :=
   if σ.err.isSome then σ else
+  if σ.live h = false then fail σ .noValue else
   if σ.held b = true ∧ σ.semHeld h = true then
     BSt.emit { σ with gen := upd σ.gen b (σ.gen b + 1), serial := σ.serial + 1,
                       flight := upd σ.flight h none }
@@ -543,20 +587,23 @@ theorem bexec_ok_head {σ : BSt} {s : BStmt} {p : List BStmt} (h : (bexec σ (s 
   · rw [bexec_cons, bexec_poisoned hne] at h; exact absurd h hne
 
 theorem bstep_copyIn_ok {σ : BSt} {t b h : Nat} (hok : (bstep σ (.copyIn t b h)).err = none) :
-    σ.err = none ∧ σ.tok t = none ∧ σ.held b = true ∧ σ.semHeld h = true ∧
+    σ.err = none ∧ σ.tok t = none ∧ σ.live h = true ∧ σ.held b = true ∧ σ.semHeld h = true ∧
       bstep σ (.copyIn t b h) = bstart σ t b h := by
   have he := bstep_ok hok
   cases ht : σ.tok t with
   | some k => simp [bstep, he, ht, fail] at hok
   | none =>
-    by_cases hc : σ.held b = true ∧ σ.semHeld h = true
-    · exact ⟨he, rfl, hc.1, hc.2, by simp [bstep, he, ht, hc]⟩
-    · exfalso
-      have : bstep σ (.copyIn t b h) = fail σ .inFlight := by
-        simp only [bstep, he, ht, Option.isSome_none, Bool.false_eq_true, ite_false, ne_eq,
-          not_true_eq_false]
-        rw [ite_eq_right hc]
-      rw [this] at hok; simp [fail] at hok
+    cases hl : σ.live h with
+    | false => simp [bstep, he, ht, hl, fail] at hok
+    | true =>
+      by_cases hc : σ.held b = true ∧ σ.semHeld h = true
+      · exact ⟨he, rfl, rfl, hc.1, hc.2, by simp [bstep, he, ht, hl, hc]⟩
+      · exfalso
+        have : bstep σ (.copyIn t b h) = fail σ .inFlight := by
+          simp only [bstep, he, ht, hl, Option.isSome_none, Bool.false_eq_true, ite_false, ne_eq,
+            not_true_eq_false, Bool.true_eq_false]
+          rw [ite_eq_right hc]
+        rw [this] at hok; simp [fail] at hok
 
 theorem bstep_wait_ok {σ : BSt} {t : Nat} (hok : (bstep σ (.wait t)).err = none) :
     σ.err = none ∧ ∃ k, σ.tok t = some k ∧ k.scope = σ.cur ∧
@@ -621,11 +668,58 @@ theorem bstep_leave_ok {σ : BSt} (hok : (bstep σ .leave).err = none) :
     · exact ⟨f, g, rest, rfl, hc, by simp [bstep, he, hf, hc]⟩
     · simp [bstep, he, hf, hc, fail] at hok
 
-theorem bstep_phys (σ : BSt) (s : BStmt) : (bstep σ s).phys = σ.phys := by
+theorem bstep_semAt_ok {σ : BSt} {h p : Nat} (hok : (bstep σ (.semAt h p)).err = none) :
+    σ.err = none ∧ σ.live h = false ∧ σ.taken.contains p = false ∧
+      bstep σ (.semAt h p) =
+        { σ with phys := upd σ.phys h p, known := h :: σ.known, taken := p :: σ.taken,
+                 clash := σ.clash || (σ.known ++ σ.comp).any (fun h' => σ.phys h' == p) } := by
+  have he := bstep_ok hok
+  cases hl : σ.live h with
+  | true => simp [bstep, he, hl, fail] at hok
+  | false =>
+    cases ht : σ.taken.contains p with
+    | true =>
+      have hm : p ∈ σ.taken := List.contains_iff_mem.1 ht
+      simp [bstep, he, hl, hm, fail] at hok
+    | false =>
+      have hm : p ∉ σ.taken := fun m => by rw [List.contains_iff_mem.2 m] at ht; cases ht
+      exact ⟨he, rfl, rfl, by simp [bstep, he, hl, hm]⟩
+
+theorem bstep_semAtComputed_ok {σ : BSt} {h p : Nat}
+    (hok : (bstep σ (.semAtComputed h p)).err = none) :
+    σ.err = none ∧ σ.live h = false ∧
+      bstep σ (.semAtComputed h p) =
+        { σ with phys := upd σ.phys h p, comp := h :: σ.comp,
+                 clash := σ.clash || (σ.known ++ σ.comp).any (fun h' => σ.phys h' == p) } := by
+  have he := bstep_ok hok
+  cases hl : σ.live h with
+  | true => simp [bstep, he, hl, fail] at hok
+  | false => exact ⟨he, rfl, by simp [bstep, he, hl]⟩
+
+/-- The statements that make a semaphore handle. -/
+def BStmt.makes : BStmt → Bool
+  | .semAt _ _ => true
+  | .semAtComputed _ _ => true
+  | _ => false
+
+/-- The statement made at a position computed by the kernel. -/
+def BStmt.computed : BStmt → Bool
+  | .semAtComputed _ _ => true
+  | _ => false
+
+/-- The other statements leave the handles alone. -/
+theorem bstep_keeps (σ : BSt) (s : BStmt) (hs : s.makes = false) :
+    (bstep σ s).phys = σ.phys ∧ (bstep σ s).preAll = σ.preAll ∧ (bstep σ s).known = σ.known ∧
+      (bstep σ s).comp = σ.comp ∧ (bstep σ s).taken = σ.taken ∧ (bstep σ s).clash = σ.clash := by
   unfold bstep
   split
-  · rfl
-  · cases s <;> simp only [] <;> (repeat' split) <;> rfl
+  · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · cases s <;> simp [BStmt.makes] at hs <;> simp only [] <;> (repeat' split) <;>
+      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+theorem live_iff (σ : BSt) (h : Nat) :
+    σ.live h = true ↔ σ.preAll = true ∨ h ∈ σ.known ∨ h ∈ σ.comp := by
+  simp [BSt.live, List.contains_iff_mem, or_assoc]
 
 /-! ## Refinement: the sugar records what its expansion records -/
 
@@ -642,9 +736,15 @@ theorem cur_bstart (σ : BSt) (t b h : Nat) : (bstart σ t b h).cur = σ.cur := 
 theorem bfetch_refines (σ : BSt) (b h : Nat) (ht : σ.tok tmp = none) :
     bfetch σ b h = bexec σ [.copyIn tmp b h, .wait tmp] := by
   by_cases he : σ.err = none
-  · by_cases hc : σ.held b = true ∧ σ.semHeld h = true
+  · cases hl : σ.live h with
+    | false =>
+      have h1 : bstep σ (.copyIn tmp b h) = fail σ .noValue := by simp [bstep, he, ht, hl]
+      have hf : bfetch σ b h = fail σ .noValue := by simp [bfetch, he, hl]
+      rw [bexec_cons, h1, bexec_poisoned (by simp [fail]), hf]
+    | true =>
+    by_cases hc : σ.held b = true ∧ σ.semHeld h = true
     · have h1 : bstep σ (.copyIn tmp b h) = bstart σ tmp b h := by
-        simp [bstep, he, ht, hc]
+        simp [bstep, he, ht, hl, hc]
       have h2 : bstep (bstart σ tmp b h) (.wait tmp) =
           bwaitTok (bstart σ tmp b h) tmp ⟨b, h, σ.cur, σ.serial⟩ := by
         have hcur := cur_bstart σ tmp b h
@@ -658,7 +758,7 @@ theorem bfetch_refines (σ : BSt) (b h : Nat) (ht : σ.tok tmp = none) :
           BSt.emit { σ with gen := upd σ.gen b (σ.gen b + 1), serial := σ.serial + 1,
                             flight := upd σ.flight h none }
             [.start b (σ.phys h), .wait b (σ.phys h)] := by
-        simp [bfetch, he, hc]
+        simp [bfetch, he, hl, hc]
       rw [hf]
       apply BSt.ext <;> simp [bwaitTok, bstart, BSt.emit, upd_upd]
       · exact (upd_self _ _ _ hc.1).symm
@@ -667,11 +767,12 @@ theorem bfetch_refines (σ : BSt) (b h : Nat) (ht : σ.tok tmp = none) :
       · exact (eraseHead_pushHead _ _).symm
       · rw [← devRun_append]; rfl
     · have h1 : bstep σ (.copyIn tmp b h) = fail σ .inFlight := by
-        simp only [bstep, he, ht, Option.isSome_none, Bool.false_eq_true, ite_false, ne_eq,
-          not_true_eq_false]
+        simp only [bstep, he, ht, hl, Option.isSome_none, Bool.false_eq_true, ite_false, ne_eq,
+          not_true_eq_false, Bool.true_eq_false]
         rw [ite_eq_right hc]
       have hf : bfetch σ b h = fail σ .inFlight := by
-        simp only [bfetch, he, Option.isSome_none, Bool.false_eq_true, ite_false]
+        simp only [bfetch, he, hl, Option.isSome_none, Bool.false_eq_true, ite_false,
+          Bool.true_eq_false]
         rw [ite_eq_right hc]
       rw [bexec_cons, h1, bexec_poisoned (by simp [fail]), hf]
   · rw [bexec_poisoned he]
@@ -679,9 +780,7 @@ theorem bfetch_refines (σ : BSt) (b h : Nat) (ht : σ.tok tmp = none) :
 
 theorem bfetch_tok (σ : BSt) (b h : Nat) : (bfetch σ b h).tok = σ.tok := by
   unfold bfetch
-  split
-  · rfl
-  · split <;> rfl
+  (repeat' split) <;> rfl
 
 /-! ### Sugared programs -/
 
@@ -832,8 +931,10 @@ theorem bstep_tok_keep (σ : BSt) (s : BStmt) (hn : tmp ∉ s.tokens) (ht : σ.t
       split
       · exact ht
       · split
-        · simp [bstart, BSt.emit, upd_other _ _ _ _ hne, ht]
         · exact ht
+        · split
+          · simp [bstart, BSt.emit, upd_other _ _ _ _ hne, ht]
+          · exact ht
     | wait t =>
       have hne : tmp ≠ t := by simpa [BStmt.tokens] using hn
       simp only []
@@ -858,6 +959,8 @@ theorem bstep_tok_keep (σ : BSt) (s : BStmt) (hn : tmp ∉ s.tokens) (ht : σ.t
     | store b => simp only []; split <;> first | exact ht | simp [BSt.emit, ht]
     | enter => simp [BSt.emit, ht]
     | leave => simp only []; (repeat' split) <;> first | exact ht | simp [BSt.emit, ht]
+    | semAt h p => simp only []; (repeat' split) <;> exact ht
+    | semAtComputed h p => simp only []; (repeat' split) <;> exact ht
 
 theorem bexec_tok_keep (q : List BStmt) : ∀ (σ : BSt), (∀ s ∈ q, tmp ∉ s.tokens) →
     σ.tok tmp = none → (bexec σ q).tok tmp = none := by
@@ -915,9 +1018,14 @@ theorem exec_sim (c : Cfg) (p : List Stmt) : ∀ (σ : St), NoTmp p → σ.b.tok
 
 /-! ## Guarantee 1: the trace is safe on the device -/
 
-/-- Distinct semaphore handles name distinct semaphores. `DmaSemGrid::at` breaks it: each call
-gives a new handle, two of them can be the same semaphore. -/
+/-- Distinct semaphore handles name distinct semaphores. -/
 def Inj (f : Nat → Nat) : Prop := ∀ a b, f a = f b → a = b
+
+/-- The live handles name distinct semaphores. With every handle there from the start it is
+`Inj phys`, a hypothesis; for handles made by `semAt` it is proved (`semAt_distinct`); for
+handles made by `semAtComputed` it stays a hypothesis (`clash = false`). -/
+def Distinct (σ : BSt) : Prop :=
+  ∀ h h', σ.live h = true → σ.live h' = true → σ.phys h = σ.phys h' → h = h'
 
 /-- What the device refuses, read off `devStep`. -/
 theorem devStep_read {d : Dev} {b : Nat} (h : devStep d (.read b) ≠ none) : d.busy b = false := by
@@ -938,7 +1046,8 @@ theorem devStep_wait {d : Dev} {b p : Nat} (h : devStep d (.wait b p) ≠ none) 
 theorem devRun_nil (d : Option Dev) : devRun d [] = d := by cases d <;> rfl
 
 /-- The builder and the device agree: a buffer is busy exactly when a DMA took it, a semaphore
-carries the DMA of the handle that took it, and each live token is such a DMA. -/
+carries the DMA of the handle that took it, each live token is such a DMA, and only live
+handles carry DMAs. -/
 structure DevInv (σ : BSt) (d : Dev) : Prop where
   dev : σ.dev = some d
   busy : ∀ b, d.busy b = !(σ.held b)
@@ -946,6 +1055,7 @@ structure DevInv (σ : BSt) (d : Dev) : Prop where
   onSem : ∀ p b, d.onSem p = some b ↔ ∃ h, σ.phys h = p ∧ σ.flight h = some b
   tok : ∀ t k, σ.tok t = some k → σ.flight k.sem = some k.buf
   tokSem : ∀ t t' k k', σ.tok t = some k → σ.tok t' = some k' → k.sem = k'.sem → t = t'
+  flightLive : ∀ h b, σ.flight h = some b → σ.live h = true
 
 theorem devinv_init (phys : Nat → Nat) : DevInv (BSt.init phys) dev0 where
   dev := rfl
@@ -954,19 +1064,31 @@ theorem devinv_init (phys : Nat → Nat) : DevInv (BSt.init phys) dev0 where
   onSem := fun _ _ => by simp [BSt.init, dev0]
   tok := fun _ _ h => by simp [BSt.init] at h
   tokSem := fun _ _ _ _ h => by simp [BSt.init] at h
+  flightLive := fun _ _ h => by simp [BSt.init] at h
 
-theorem devinv_start {σ : BSt} {d : Dev} {t b h : Nat} (hinj : Inj σ.phys) (hi : DevInv σ d)
-    (hb : σ.held b = true) (hh : σ.semHeld h = true) :
+theorem devinv_initG : DevInv BSt.initG dev0 where
+  dev := rfl
+  busy := fun _ => rfl
+  sem := fun _ => by simp [BSt.initG, BSt.init]
+  onSem := fun _ _ => by simp [BSt.initG, BSt.init, dev0]
+  tok := fun _ _ h => by simp [BSt.initG, BSt.init] at h
+  tokSem := fun _ _ _ _ h => by simp [BSt.initG, BSt.init] at h
+  flightLive := fun _ _ h => by simp [BSt.initG, BSt.init] at h
+
+theorem devinv_start {σ : BSt} {d : Dev} {t b h : Nat} (hd : Distinct σ) (hi : DevInv σ d)
+    (hl : σ.live h = true) (hb : σ.held b = true) (hh : σ.semHeld h = true) :
     DevInv (bstart σ t b h)
       { d with busy := upd d.busy b true, onSem := upd d.onSem (σ.phys h) (some b) } := by
   have hfl : σ.flight h = none := (hi.sem h).1 hh
+  have same : ∀ h' b', σ.flight h' = some b' → σ.phys h' = σ.phys h → h' = h :=
+    fun h' b' hf hp => hd h' h (hi.flightLive h' b' hf) hl hp
   have hbusy : d.busy b = false := by rw [hi.busy b, hb]; rfl
   have hfree : d.onSem (σ.phys h) = none := by
     cases hs : d.onSem (σ.phys h) with
     | none => rfl
     | some b' =>
       obtain ⟨h', hp, hf⟩ := (hi.onSem _ _).1 hs
-      have := hinj _ _ hp; subst this
+      have := same h' b' hf hp; subst this
       rw [hfl] at hf; cases hf
   have old : ∀ t' k', σ.tok t' = some k' → k'.sem ≠ h := by
     intro t' k' h' hs; have := hi.tok t' k' h'; rw [hs, hfl] at this; cases this
@@ -985,8 +1107,10 @@ theorem devinv_start {σ : BSt} {d : Dev} {t b h : Nat} (hinj : Inj σ.phys) (hi
       constructor
       · intro e; cases e; exact ⟨h, rfl, by simp⟩
       · rintro ⟨h', hp, hf⟩
-        have := hinj _ _ hp; subst this
-        simpa using hf
+        by_cases e : h' = h
+        · subst e; simpa using hf
+        · rw [upd_other _ _ _ _ e] at hf
+          exact absurd (same h' b'' hf hp) e
     · rw [upd_other _ _ _ _ ep, hi.onSem p b'']
       constructor
       · rintro ⟨h', hp, hf⟩
@@ -1015,13 +1139,19 @@ theorem devinv_start {σ : BSt} {d : Dev} {t b h : Nat} (hinj : Inj σ.phys) (hi
         exact absurd hs (old t1 k1 h1)
       · rw [upd_other _ _ _ _ e2] at h2
         exact hi.tokSem _ _ _ _ h1 h2 hs
+  · intro h' b' hf
+    change upd σ.flight h (some b) h' = some b' at hf
+    by_cases e : h' = h
+    · subst e; exact hl
+    · rw [upd_other _ _ _ _ e] at hf; exact hi.flightLive h' b' hf
 
-theorem devinv_wait {σ : BSt} {d : Dev} {t : Nat} {k : Tok} (hinj : Inj σ.phys) (hi : DevInv σ d)
+theorem devinv_wait {σ : BSt} {d : Dev} {t : Nat} {k : Tok} (hd : Distinct σ) (hi : DevInv σ d)
     (ht : σ.tok t = some k) :
     DevInv (bwaitTok σ t k)
       { d with busy := upd d.busy k.buf false, onSem := upd d.onSem (σ.phys k.sem) none,
                filled := upd d.filled k.buf true } := by
   have hfl := hi.tok t k ht
+  have hlk := hi.flightLive _ _ hfl
   have hon : d.onSem (σ.phys k.sem) = some k.buf := (hi.onSem _ _).2 ⟨k.sem, rfl, hfl⟩
   constructor
   · simp [bwaitTok, BSt.emit, hi.dev, devRun, devStep, hon]
@@ -1038,8 +1168,10 @@ theorem devinv_wait {σ : BSt} {d : Dev} {t : Nat} {k : Tok} (hinj : Inj σ.phys
       constructor
       · intro e; cases e
       · rintro ⟨h', hp, hf⟩
-        have := hinj _ _ hp; subst this
-        simp at hf
+        by_cases e : h' = k.sem
+        · subst e; simp at hf
+        · rw [upd_other _ _ _ _ e] at hf
+          exact absurd (hd h' k.sem (hi.flightLive h' b'' hf) hlk hp) e
     · rw [upd_other _ _ _ _ ep, hi.onSem p b'']
       constructor
       · rintro ⟨h', hp, hf⟩
@@ -1063,6 +1195,11 @@ theorem devinv_wait {σ : BSt} {d : Dev} {t : Nat} {k : Tok} (hinj : Inj σ.phys
       · subst e2; simp at h2
       · rw [upd_other _ _ _ _ e1] at h1; rw [upd_other _ _ _ _ e2] at h2
         exact hi.tokSem _ _ _ _ h1 h2 hs
+  · intro h' b' hf
+    change upd σ.flight k.sem none h' = some b' at hf
+    by_cases e : h' = k.sem
+    · subst e; simp at hf
+    · rw [upd_other _ _ _ _ e] at hf; exact hi.flightLive h' b' hf
 
 theorem devinv_untok {σ : BSt} {d : Dev} {t : Nat} (hi : DevInv σ d) (l : Option Err) :
     DevInv { σ with tok := upd σ.tok t none, late := l } d where
@@ -1084,30 +1221,51 @@ theorem devinv_untok {σ : BSt} {d : Dev} {t : Nat} (hi : DevInv σ d) (l : Opti
       · subst e2; simp at h2
       · rw [upd_other _ _ _ _ e1] at h1; rw [upd_other _ _ _ _ e2] at h2
         exact hi.tokSem _ _ _ _ h1 h2 hs
+  flightLive := hi.flightLive
 
-theorem devinv_bstep {σ : BSt} {d : Dev} (hinj : Inj σ.phys) (hi : DevInv σ d) (s : BStmt)
+/-- A new handle changes nothing the device sees: no DMA uses it yet. -/
+theorem devinv_relabel {σ σ' : BSt} {d : Dev} (hi : DevInv σ d) (hdev : σ'.dev = σ.dev)
+    (hheld : σ'.held = σ.held) (hsem : σ'.semHeld = σ.semHeld) (hfl : σ'.flight = σ.flight)
+    (htok : σ'.tok = σ.tok) (hlive : ∀ h, σ.live h = true → σ'.live h = true)
+    (hphys : ∀ h b, σ.flight h = some b → σ'.phys h = σ.phys h) : DevInv σ' d where
+  dev := by rw [hdev]; exact hi.dev
+  busy := fun b => by rw [hheld]; exact hi.busy b
+  sem := fun h => by rw [hsem, hfl]; exact hi.sem h
+  onSem := fun p b => by
+    rw [hi.onSem p b, hfl]
+    constructor
+    · rintro ⟨h, hp, hf⟩; exact ⟨h, by rw [hphys h b hf]; exact hp, hf⟩
+    · rintro ⟨h, hp, hf⟩; exact ⟨h, by rw [← hphys h b hf]; exact hp, hf⟩
+  tok := fun t k h => by rw [htok] at h; rw [hfl]; exact hi.tok t k h
+  tokSem := fun t t' k k' h h' hs => by
+    rw [htok] at h h'; exact hi.tokSem t t' k k' h h' hs
+  flightLive := fun h b hf => by rw [hfl] at hf; exact hlive h (hi.flightLive h b hf)
+
+theorem devinv_bstep {σ : BSt} {d : Dev} (hd : Distinct σ) (hi : DevInv σ d) (s : BStmt)
     (hok : (bstep σ s).err = none) : ∃ d', DevInv (bstep σ s) d' := by
   cases s with
   | copyIn t b h =>
-    obtain ⟨_, _, hb, hh, he⟩ := bstep_copyIn_ok hok
-    rw [he]; exact ⟨_, devinv_start hinj hi hb hh⟩
+    obtain ⟨_, _, hl, hb, hh, he⟩ := bstep_copyIn_ok hok
+    rw [he]; exact ⟨_, devinv_start hd hi hl hb hh⟩
   | wait t =>
     obtain ⟨_, k, ht, _, he⟩ := bstep_wait_ok hok
-    rw [he]; exact ⟨_, devinv_wait hinj hi ht⟩
+    rw [he]; exact ⟨_, devinv_wait hd hi ht⟩
   | load b =>
     obtain ⟨_, hb, he⟩ := bstep_load_ok hok
     have hbusy : d.busy b = false := by rw [hi.busy b, hb]; rfl
     rw [he]
     exact ⟨{ d with garbage := d.garbage || !(d.filled b) },
       { dev := by simp [BSt.emit, hi.dev, devRun, devStep, hbusy],
-        busy := hi.busy, sem := hi.sem, onSem := hi.onSem, tok := hi.tok, tokSem := hi.tokSem }⟩
+        busy := hi.busy, sem := hi.sem, onSem := hi.onSem, tok := hi.tok, tokSem := hi.tokSem,
+        flightLive := hi.flightLive }⟩
   | store b =>
     obtain ⟨_, hb, he⟩ := bstep_store_ok hok
     have hbusy : d.busy b = false := by rw [hi.busy b, hb]; rfl
     rw [he]
     exact ⟨{ d with filled := upd d.filled b true },
       { dev := by simp [BSt.emit, hi.dev, devRun, devStep, hbusy],
-        busy := hi.busy, sem := hi.sem, onSem := hi.onSem, tok := hi.tok, tokSem := hi.tokSem }⟩
+        busy := hi.busy, sem := hi.sem, onSem := hi.onSem, tok := hi.tok, tokSem := hi.tokSem,
+        flightLive := hi.flightLive }⟩
   | drop t =>
     obtain ⟨_, _, he⟩ := bstep_drop_ok hok
     rw [he]; exact ⟨d, devinv_untok hi _⟩
@@ -1118,22 +1276,173 @@ theorem devinv_bstep {σ : BSt} {d : Dev} (hinj : Inj σ.phys) (hi : DevInv σ d
     obtain ⟨_, he⟩ := bstep_enter_ok hok
     rw [he]
     exact ⟨d, { dev := by simp [BSt.emit, hi.dev, devRun, devStep], busy := hi.busy,
-                sem := hi.sem, onSem := hi.onSem, tok := hi.tok, tokSem := hi.tokSem }⟩
+                sem := hi.sem, onSem := hi.onSem, tok := hi.tok, tokSem := hi.tokSem,
+                flightLive := hi.flightLive }⟩
   | leave =>
     obtain ⟨_, f, g, rest, _, _, he⟩ := bstep_leave_ok hok
     rw [he]
     exact ⟨d, { dev := by simp [BSt.emit, hi.dev, devRun, devStep], busy := hi.busy,
-                sem := hi.sem, onSem := hi.onSem, tok := hi.tok, tokSem := hi.tokSem }⟩
+                sem := hi.sem, onSem := hi.onSem, tok := hi.tok, tokSem := hi.tokSem,
+                flightLive := hi.flightLive }⟩
+  | semAt h p =>
+    obtain ⟨_, hl, _, he⟩ := bstep_semAt_ok hok
+    rw [he]
+    refine ⟨d, devinv_relabel hi rfl rfl rfl rfl rfl ?_ ?_⟩
+    · intro x hx
+      rcases (live_iff σ x).1 hx with h0 | h0 | h0
+      · exact (live_iff _ x).2 (Or.inl h0)
+      · exact (live_iff _ x).2 (Or.inr (Or.inl (List.mem_cons_of_mem _ h0)))
+      · exact (live_iff _ x).2 (Or.inr (Or.inr h0))
+    · intro x b hf
+      have hne : x ≠ h := fun e => by
+        rw [e] at hf; have := hi.flightLive _ _ hf; rw [hl] at this; cases this
+      exact upd_other _ _ _ _ hne
+  | semAtComputed h p =>
+    obtain ⟨_, hl, he⟩ := bstep_semAtComputed_ok hok
+    rw [he]
+    refine ⟨d, devinv_relabel hi rfl rfl rfl rfl rfl ?_ ?_⟩
+    · intro x hx
+      rcases (live_iff σ x).1 hx with h0 | h0 | h0
+      · exact (live_iff _ x).2 (Or.inl h0)
+      · exact (live_iff _ x).2 (Or.inr (Or.inl h0))
+      · exact (live_iff _ x).2 (Or.inr (Or.inr (List.mem_cons_of_mem _ h0)))
+    · intro x b hf
+      have hne : x ≠ h := fun e => by
+        rw [e] at hf; have := hi.flightLive _ _ hf; rw [hl] at this; cases this
+      exact upd_other _ _ _ _ hne
 
-theorem devinv_bexec (p : List BStmt) : ∀ (σ : BSt) (d : Dev), Inj σ.phys → DevInv σ d →
-    (bexec σ p).err = none → ∃ d', DevInv (bexec σ p) d' := by
+theorem distinct_of_same {σ σ' : BSt} (hd : Distinct σ) (h1 : σ'.phys = σ.phys)
+    (h2 : σ'.preAll = σ.preAll) (h3 : σ'.known = σ.known) (h4 : σ'.comp = σ.comp) :
+    Distinct σ' := by
+  intro a b ha hb hp
+  have e : ∀ x, σ'.live x = σ.live x := fun x => by simp [BSt.live, h2, h3, h4]
+  rw [e] at ha hb; rw [h1] at hp
+  exact hd a b ha hb hp
+
+/-- A new handle keeps the live handles distinct when it names no semaphore a live handle
+names (`clash` stays false). -/
+theorem distinct_make {σ σ' : BSt} {h p : Nat} (hd : Distinct σ) (hl : σ.live h = false)
+    (hphys : σ'.phys = upd σ.phys h p)
+    (hlive : ∀ x, σ'.live x = true → σ.live x = true ∨ x = h)
+    (hc : (σ.known ++ σ.comp).any (fun h' => σ.phys h' == p) = false) : Distinct σ' := by
+  have hpre : σ.preAll = false := by
+    cases e : σ.preAll
+    · rfl
+    · have := (live_iff σ h).2 (Or.inl e); rw [hl] at this; cases this
+  have other : ∀ x, σ.live x = true → σ.phys x ≠ p := by
+    intro x hx e
+    have hx' : x ∈ σ.known ++ σ.comp := by
+      rcases (live_iff σ x).1 hx with h0 | h0 | h0
+      · rw [hpre] at h0; cases h0
+      · exact List.mem_append_left _ h0
+      · exact List.mem_append_right _ h0
+    have : (σ.known ++ σ.comp).any (fun h' => σ.phys h' == p) = true :=
+      List.any_eq_true.mpr ⟨x, hx', beq_iff_eq.mpr e⟩
+    rw [hc] at this; cases this
+  have hne : ∀ x, σ.live x = true → x ≠ h := fun x hx e => by rw [e, hl] at hx; cases hx
+  intro a b ha hb hp
+  rw [hphys] at hp
+  rcases hlive a ha with ha' | ea <;> rcases hlive b hb with hb' | eb
+  · rw [upd_other _ _ _ _ (hne a ha'), upd_other _ _ _ _ (hne b hb')] at hp
+    exact hd a b ha' hb' hp
+  · rw [upd_other _ _ _ _ (hne a ha'), eb, upd_same] at hp
+    exact absurd hp (other a ha')
+  · rw [ea, upd_same, upd_other _ _ _ _ (hne b hb')] at hp
+    exact absurd hp.symm (other b hb')
+  · rw [ea, eb]
+
+theorem distinct_bstep {σ : BSt} (hd : Distinct σ) (s : BStmt) (hok : (bstep σ s).err = none)
+    (hc : (bstep σ s).clash = false) : Distinct (bstep σ s) := by
+  cases hm : s.makes with
+  | false =>
+    obtain ⟨h1, h2, h3, h4, _, _⟩ := bstep_keeps σ s hm
+    exact distinct_of_same hd h1 h2 h3 h4
+  | true =>
+    cases s with
+    | semAt h p =>
+      obtain ⟨_, hl, _, he⟩ := bstep_semAt_ok hok
+      rw [he] at hc ⊢
+      refine distinct_make hd hl rfl ?_ (Bool.or_eq_false_iff.mp hc).2
+      intro x hx
+      rcases (live_iff _ x).1 hx with h0 | h0 | h0
+      · exact Or.inl ((live_iff σ x).2 (Or.inl h0))
+      · rcases List.mem_cons.1 h0 with e | h0
+        · exact Or.inr e
+        · exact Or.inl ((live_iff σ x).2 (Or.inr (Or.inl h0)))
+      · exact Or.inl ((live_iff σ x).2 (Or.inr (Or.inr h0)))
+    | semAtComputed h p =>
+      obtain ⟨_, hl, he⟩ := bstep_semAtComputed_ok hok
+      rw [he] at hc ⊢
+      refine distinct_make hd hl rfl ?_ (Bool.or_eq_false_iff.mp hc).2
+      intro x hx
+      rcases (live_iff _ x).1 hx with h0 | h0 | h0
+      · exact Or.inl ((live_iff σ x).2 (Or.inl h0))
+      · exact Or.inl ((live_iff σ x).2 (Or.inr (Or.inl h0)))
+      · rcases List.mem_cons.1 h0 with e | h0
+        · exact Or.inr e
+        · exact Or.inl ((live_iff σ x).2 (Or.inr (Or.inr h0)))
+    | _ => simp [BStmt.makes] at hm
+
+/-- Once a clash is recorded it stays. -/
+theorem bstep_clash_mono (σ : BSt) (s : BStmt) (h : σ.clash = true) :
+    (bstep σ s).clash = true := by
+  unfold bstep
+  split
+  · exact h
+  · cases s <;> simp only [] <;> (repeat' split) <;> simp [fail, bstart, bwaitTok, BSt.emit, h]
+
+theorem bexec_clash_mono (p : List BStmt) : ∀ σ : BSt, σ.clash = true → (bexec σ p).clash = true := by
   induction p with
-  | nil => intro σ d _ hi _; exact ⟨d, hi⟩
+  | nil => intro σ h; exact h
+  | cons s p ih => intro σ h; rw [bexec_cons]; exact ih _ (bstep_clash_mono σ s h)
+
+/-- With every handle there from the start, no handle is made, so no clash. -/
+theorem bstep_pre (σ : BSt) (s : BStmt) (hp : σ.preAll = true) :
+    (bstep σ s).preAll = true ∧ (bstep σ s).clash = σ.clash := by
+  have hl : ∀ h, σ.live h = true := fun h => by simp [BSt.live, hp]
+  cases hm : s.makes with
+  | false =>
+    obtain ⟨_, h2, _, _, _, h6⟩ := bstep_keeps σ s hm
+    exact ⟨by rw [h2]; exact hp, h6⟩
+  | true =>
+    cases s with
+    | semAt h p =>
+      unfold bstep
+      split
+      · exact ⟨hp, rfl⟩
+      · simp [hl h, fail, hp]
+    | semAtComputed h p =>
+      unfold bstep
+      split
+      · exact ⟨hp, rfl⟩
+      · simp [hl h, fail, hp]
+    | _ => simp [BStmt.makes] at hm
+
+theorem bexec_pre (p : List BStmt) : ∀ σ : BSt, σ.preAll = true →
+    (bexec σ p).preAll = true ∧ (bexec σ p).clash = σ.clash := by
+  induction p with
+  | nil => intro σ h; exact ⟨h, rfl⟩
   | cons s p ih =>
-    intro σ d hinj hi hok
-    obtain ⟨d1, hi1⟩ := devinv_bstep hinj hi s (bexec_ok_head hok)
-    rw [bexec_cons] at hok ⊢
-    exact ih _ d1 (by rw [bstep_phys]; exact hinj) hi1 hok
+    intro σ h
+    obtain ⟨h1, h2⟩ := bstep_pre σ s h
+    rw [bexec_cons]
+    obtain ⟨h3, h4⟩ := ih _ h1
+    exact ⟨h3, h4.trans h2⟩
+
+theorem devinv_bexec (p : List BStmt) : ∀ (σ : BSt) (d : Dev), Distinct σ → DevInv σ d →
+    (bexec σ p).err = none → (bexec σ p).clash = false → ∃ d', DevInv (bexec σ p) d' := by
+  induction p with
+  | nil => intro σ d _ hi _ _; exact ⟨d, hi⟩
+  | cons s p ih =>
+    intro σ d hd hi hok hc
+    have h1 := bexec_ok_head hok
+    have hc1 : (bstep σ s).clash = false := by
+      cases hcs : (bstep σ s).clash with
+      | false => rfl
+      | true => rw [bexec_cons, bexec_clash_mono _ _ hcs] at hc; cases hc
+    obtain ⟨d1, hi1⟩ := devinv_bstep hd hi s h1
+    rw [bexec_cons] at hok hc ⊢
+    exact ih _ d1 (distinct_bstep hd s h1 hc1) hi1 hok hc
 
 /-- Each statement appends operations to the trace and runs them on the ghost device. -/
 theorem bstep_ops (σ : BSt) (s : BStmt) :
@@ -1160,7 +1469,10 @@ buffer while a DMA fills it (`devStep_read`), no DMA on a semaphore in use (`dev
 wait that matches no DMA in flight (`devStep_wait`). -/
 theorem device_safe (phys : Nat → Nat) (hinj : Inj phys) (p : List BStmt)
     (hok : (runB phys p).err = none) : devRun (some dev0) (runB phys p).trace ≠ none := by
-  obtain ⟨d, hi⟩ := devinv_bexec p _ _ hinj (devinv_init phys) hok
+  have hd : Distinct (BSt.init phys) := fun a b _ _ hp => hinj a b hp
+  have hc : (runB phys p).clash = false := by
+    unfold runB; rw [(bexec_pre p (BSt.init phys) rfl).2]; rfl
+  obtain ⟨d, hi⟩ := devinv_bexec p _ _ hd (devinv_init phys) hok hc
   have h := dev_of_trace p (BSt.init phys) (by simp [BSt.init, devRun_nil])
   unfold runB
   rw [← h, hi.dev]; simp
@@ -1173,6 +1485,184 @@ theorem sugar_device_safe (c : Cfg) (phys : Nat → Nat) (hinj : Inj phys) (p : 
   unfold run at hok ⊢
   rw [hs] at hok ⊢
   exact device_safe phys hinj _ hok
+
+/-! ### Semaphores from a grid -/
+
+/-- A kernel whose semaphores come from `DmaSemGrid::at` / `at_computed`. -/
+def runG (p : List BStmt) : BSt := bexec BSt.initG p
+
+/-- Device safety for grid handles: the only hypothesis left is that no handle was made on a
+semaphore another live handle names (`clash`), which only `semAtComputed` can cause
+(`clash_free`). -/
+theorem grid_device_safe (p : List BStmt) (hok : (runG p).err = none)
+    (hc : (runG p).clash = false) : devRun (some dev0) (runG p).trace ≠ none := by
+  have hd : Distinct BSt.initG := fun a _ ha _ _ => by
+    simp [BSt.live, BSt.initG, BSt.init] at ha
+  obtain ⟨d, hi⟩ := devinv_bexec p _ _ hd devinv_initG hok hc
+  have h := dev_of_trace p BSt.initG (by simp [BSt.initG, BSt.init, devRun_nil])
+  unfold runG
+  rw [← h, hi.dev]; simp
+
+/-- The handles `semAt` made name the positions it handed out, each once. -/
+structure KnownInv (σ : BSt) : Prop where
+  inTaken : ∀ h ∈ σ.known, σ.phys h ∈ σ.taken
+  inj : ∀ h ∈ σ.known, ∀ h' ∈ σ.known, σ.phys h = σ.phys h' → h = h'
+
+theorem knowninv_bstep {σ : BSt} (hk : KnownInv σ) (s : BStmt) : KnownInv (bstep σ s) := by
+  cases hm : s.makes with
+  | false =>
+    obtain ⟨h1, _, h3, _, h5, _⟩ := bstep_keeps σ s hm
+    exact ⟨by rw [h3, h1, h5]; exact hk.inTaken, by rw [h3, h1]; exact hk.inj⟩
+  | true =>
+    cases s with
+    | semAt h p =>
+      unfold bstep
+      split
+      · exact ⟨hk.inTaken, hk.inj⟩
+      · simp only []
+        split
+        · exact ⟨hk.inTaken, hk.inj⟩
+        · split
+          · exact ⟨hk.inTaken, hk.inj⟩
+          · next hl ht =>
+            have hnk : h ∉ σ.known := fun m => hl ((live_iff σ h).2 (Or.inr (Or.inl m)))
+            have hnt : p ∉ σ.taken := fun m => ht (List.contains_iff_mem.2 m)
+            constructor
+            · intro x hx
+              rcases List.mem_cons.1 hx with rfl | hx
+              · show upd σ.phys x p x ∈ p :: σ.taken; simp
+              · have hne : x ≠ h := fun e => hnk (e ▸ hx)
+                show upd σ.phys h p x ∈ p :: σ.taken
+                rw [upd_other _ _ _ _ hne]; exact List.mem_cons_of_mem _ (hk.inTaken x hx)
+            · intro x hx y hy hp
+              change upd σ.phys h p x = upd σ.phys h p y at hp
+              rcases List.mem_cons.1 hx with ex | hx <;> rcases List.mem_cons.1 hy with ey | hy
+              · rw [ex, ey]
+              · have hne : y ≠ h := fun e => hnk (e ▸ hy)
+                rw [ex, upd_same, upd_other _ _ _ _ hne] at hp
+                exact absurd (hp ▸ hk.inTaken y hy) hnt
+              · have hne : x ≠ h := fun e => hnk (e ▸ hx)
+                rw [ey, upd_same, upd_other _ _ _ _ hne] at hp
+                exact absurd (hp.symm ▸ hk.inTaken x hx) hnt
+              · have hx' : x ≠ h := fun e => hnk (e ▸ hx)
+                have hy' : y ≠ h := fun e => hnk (e ▸ hy)
+                rw [upd_other _ _ _ _ hx', upd_other _ _ _ _ hy'] at hp
+                exact hk.inj x hx y hy hp
+    | semAtComputed h p =>
+      unfold bstep
+      split
+      · exact ⟨hk.inTaken, hk.inj⟩
+      · simp only []
+        split
+        · exact ⟨hk.inTaken, hk.inj⟩
+        · next hl =>
+          have hnk : h ∉ σ.known := fun m => hl ((live_iff σ h).2 (Or.inr (Or.inl m)))
+          constructor
+          · intro x hx
+            have hne : x ≠ h := fun e => hnk (e ▸ hx)
+            show upd σ.phys h p x ∈ σ.taken
+            rw [upd_other _ _ _ _ hne]; exact hk.inTaken x hx
+          · intro x hx y hy hp
+            change upd σ.phys h p x = upd σ.phys h p y at hp
+            have hx' : x ≠ h := fun e => hnk (e ▸ hx)
+            have hy' : y ≠ h := fun e => hnk (e ▸ hy)
+            rw [upd_other _ _ _ _ hx', upd_other _ _ _ _ hy'] at hp
+            exact hk.inj x hx y hy hp
+    | _ => simp [BStmt.makes] at hm
+
+theorem knowninv_bexec (p : List BStmt) : ∀ σ : BSt, KnownInv σ → KnownInv (bexec σ p) := by
+  induction p with
+  | nil => intro σ hk; exact hk
+  | cons s p ih => intro σ hk; rw [bexec_cons]; exact ih _ (knowninv_bstep hk s)
+
+theorem knowninv_initG : KnownInv BSt.initG :=
+  ⟨by simp [BSt.initG, BSt.init], by simp [BSt.initG, BSt.init]⟩
+
+/-- **Known positions**: the handles `semAt` made name distinct semaphores, in every run,
+accepted or not. -/
+theorem semAt_distinct (p : List BStmt) :
+    ∀ h ∈ (runG p).known, ∀ h' ∈ (runG p).known, (runG p).phys h = (runG p).phys h' → h = h' :=
+  (knowninv_bexec p BSt.initG knowninv_initG).inj
+
+/-- Without `semAtComputed`, no clash is ever recorded: a known position is handed out once. -/
+theorem clash_free (p : List BStmt) (hp : ∀ s ∈ p, s.computed = false) :
+    ∀ σ : BSt, KnownInv σ → σ.comp = [] → σ.clash = false → (bexec σ p).clash = false := by
+  induction p with
+  | nil => intro σ _ _ hc; exact hc
+  | cons s p ih =>
+    intro σ hk hcomp hc
+    rw [bexec_cons]
+    have hs : s.computed = false := hp s (by simp)
+    have hrest : ∀ s' ∈ p, s'.computed = false := fun s' hs' => hp s' (by simp [hs'])
+    have step : (bstep σ s).comp = [] ∧ (bstep σ s).clash = false := by
+      cases hm : s.makes with
+      | false =>
+        obtain ⟨_, _, _, h4, _, h6⟩ := bstep_keeps σ s hm
+        exact ⟨by rw [h4]; exact hcomp, by rw [h6]; exact hc⟩
+      | true =>
+        cases s with
+        | semAt h q =>
+          unfold bstep
+          split
+          · exact ⟨hcomp, hc⟩
+          · simp only []
+            split
+            · exact ⟨hcomp, hc⟩
+            · split
+              · exact ⟨hcomp, hc⟩
+              · next _ ht =>
+                refine ⟨hcomp, ?_⟩
+                show (σ.clash || (σ.known ++ σ.comp).any (fun h' => σ.phys h' == q)) = false
+                rw [hc, hcomp, List.append_nil]
+                cases ha : σ.known.any (fun h' => σ.phys h' == q) with
+                | false => rfl
+                | true =>
+                  obtain ⟨x, hx, e⟩ := List.any_eq_true.mp ha
+                  have := hk.inTaken x hx
+                  rw [beq_iff_eq.mp e] at this
+                  exact absurd (List.contains_iff_mem.2 this) ht
+        | semAtComputed h q => simp [BStmt.computed] at hs
+        | _ => simp [BStmt.makes] at hm
+    exact ih hrest _ (knowninv_bstep hk s) step.1 step.2
+
+/-- **Known positions, device safety without hypothesis**: a kernel whose semaphores all come
+from `DmaSemGrid::at` runs safely on the device whenever the builder accepts it. -/
+theorem known_device_safe (p : List BStmt) (hp : ∀ s ∈ p, s.computed = false)
+    (hok : (runG p).err = none) : devRun (some dev0) (runG p).trace ≠ none :=
+  grid_device_safe p hok (clash_free p hp _ knowninv_initG rfl rfl)
+
+/-- The sugared builder on grid semaphores. -/
+def St.initG : St := { St.init (fun _ => 0) with b := BSt.initG }
+
+/-- ... and so a sugared kernel whose semaphores all come from `DmaSemGrid::at`. -/
+theorem sugar_known_device_safe (c : Cfg) (p : List Stmt) (hn : NoTmp p)
+    (hp : ∀ s ∈ p.flatMap desugar, s.computed = false) (hok : (exec c St.initG p).b.err = none) :
+    devRun (some dev0) (exec c St.initG p).b.trace ≠ none := by
+  have hs := exec_sim c p St.initG hn rfl hok
+  rw [hs] at hok ⊢
+  exact known_device_safe _ hp hok
+
+/-- `semAt` twice on one position is refused (`KilnError::SemaphoreTaken`). -/
+example : (runG [BStmt.semAt 1 0, BStmt.semAt 2 0]).err = some .semTaken := by decide
+/-- Positions 0 and 1 held together, a DMA in flight on each. -/
+example : (runG [BStmt.semAt 1 0, BStmt.semAt 2 1, BStmt.copyIn 1 1 1, BStmt.copyIn 2 2 2,
+      BStmt.wait 1, BStmt.wait 2]).err = none ∧
+    (runG [BStmt.semAt 1 0, BStmt.semAt 2 1, BStmt.copyIn 1 1 1, BStmt.copyIn 2 2 2,
+      BStmt.wait 1, BStmt.wait 2]).trace = [.start 1 0, .start 2 1, .wait 1 0, .wait 2 1] := by
+  decide
+/-- The handle is kept and reused after its wait. -/
+example : (runG [BStmt.semAt 1 0, BStmt.copyIn 1 1 1, BStmt.wait 1, BStmt.copyIn 2 1 1,
+    BStmt.wait 2]).err = none := by decide
+/-- A handle nothing made is refused. -/
+example : (runG [BStmt.copyIn 1 1 1]).err = some .noValue := by decide
+/-- A computed position equal to a known one: accepted, the clash recorded, the device refuses
+the trace. The hypothesis is needed. -/
+example : (runG [BStmt.semAt 1 0, BStmt.semAtComputed 2 0, BStmt.copyIn 1 1 1,
+      BStmt.copyIn 2 2 2, BStmt.wait 1, BStmt.wait 2]).err = none ∧
+    (runG [BStmt.semAt 1 0, BStmt.semAtComputed 2 0, BStmt.copyIn 1 1 1,
+      BStmt.copyIn 2 2 2, BStmt.wait 1, BStmt.wait 2]).clash = true ∧
+    (runG [BStmt.semAt 1 0, BStmt.semAtComputed 2 0, BStmt.copyIn 1 1 1,
+      BStmt.copyIn 2 2 2, BStmt.wait 1, BStmt.wait 2]).dev.isNone := by decide
 
 /-! ## Guarantee 2: regions -/
 
@@ -1333,7 +1823,7 @@ theorem reginv_bstep {σ : BSt} (hi : RegInv σ) (s : BStmt) (hok : (bstep σ s)
     RegInv (bstep σ s) := by
   cases s with
   | copyIn t b h =>
-    obtain ⟨_, ht, _, _, he⟩ := bstep_copyIn_ok hok
+    obtain ⟨_, ht, _, _, _, he⟩ := bstep_copyIn_ok hok
     rw [he]; exact reginv_start hi ht
   | wait t =>
     obtain ⟨_, k, ht, hs, he⟩ := bstep_wait_ok hok
@@ -1389,6 +1879,16 @@ theorem reginv_bstep {σ : BSt} (hi : RegInv σ) (s : BStmt) (hok : (bstep σ s)
     · intro t k h g' hg' hs; exact hi.tokIn t k h g' (by rw [hfr]; exact List.mem_cons_of_mem _ hg') hs
     · exact hi.serialInj
     · exact hi.serialBelow
+  | semAt h p =>
+    obtain ⟨_, _, _, he⟩ := bstep_semAt_ok hok
+    rw [he]
+    exact { chain := hi.chain, desc := hi.desc, below := hi.below, tokBelow := hi.tokBelow,
+            tokIn := hi.tokIn, serialInj := hi.serialInj, serialBelow := hi.serialBelow }
+  | semAtComputed h p =>
+    obtain ⟨_, _, he⟩ := bstep_semAtComputed_ok hok
+    rw [he]
+    exact { chain := hi.chain, desc := hi.desc, below := hi.below, tokBelow := hi.tokBelow,
+            tokIn := hi.tokIn, serialInj := hi.serialInj, serialBelow := hi.serialBelow }
 
 theorem reginv_bexec (p : List BStmt) : ∀ σ : BSt, RegInv σ → (bexec σ p).err = none →
     RegInv (bexec σ p) := by
@@ -1461,16 +1961,20 @@ theorem sugar_leave_closes (c : Cfg) (phys : Nat → Nat) (p q : List Stmt)
 /-! ## Guarantee 3: a borrowing witness is never stale -/
 
 theorem bfetch_ok {σ : BSt} {b h : Nat} (hok : (bfetch σ b h).err = none) :
-    σ.err = none ∧ σ.held b = true ∧ σ.semHeld h = true ∧
+    σ.err = none ∧ σ.live h = true ∧ σ.held b = true ∧ σ.semHeld h = true ∧
       bfetch σ b h =
         BSt.emit { σ with gen := upd σ.gen b (σ.gen b + 1), serial := σ.serial + 1,
                           flight := upd σ.flight h none }
           [.start b (σ.phys h), .wait b (σ.phys h)] := by
   by_cases he : σ.err = none
-  · by_cases hc : σ.held b = true ∧ σ.semHeld h = true
-    · exact ⟨he, hc.1, hc.2, by simp [bfetch, he, hc]⟩
+  · cases hl : σ.live h with
+    | false => simp [bfetch, he, hl, fail] at hok
+    | true =>
+    by_cases hc : σ.held b = true ∧ σ.semHeld h = true
+    · exact ⟨he, rfl, hc.1, hc.2, by simp [bfetch, he, hl, hc]⟩
     · have : bfetch σ b h = fail σ .inFlight := by
-        simp only [bfetch, he, Option.isSome_none, Bool.false_eq_true, ite_false]
+        simp only [bfetch, he, hl, Option.isSome_none, Bool.false_eq_true, ite_false,
+          Bool.true_eq_false]
         rw [ite_eq_right hc]
       rw [this] at hok; simp [fail] at hok
   · have : bfetch σ b h = σ := by simp [bfetch, Option.ne_none_iff_isSome.mp he]
@@ -1508,7 +2012,7 @@ theorem witinv_base {c : Cfg} {σ : St} (hb : c.borrowing = true) (hi : WitInv �
     WitInv { σ with b := bstep σ.b s } := by
   cases s with
   | copyIn t b h =>
-    obtain ⟨_, ht, hbh, _, he⟩ := bstep_copyIn_ok hok
+    obtain ⟨_, ht, _, hbh, _, he⟩ := bstep_copyIn_ok hok
     have hlb : σ.lent b = false := by simpa [loanConflict, hb] using hl
     rw [he]
     have htok : ∀ t' k', (bstart σ.b t b h).tok t' = some k' →
@@ -1590,10 +2094,16 @@ theorem witinv_base {c : Cfg} {σ : St} (hb : c.borrowing = true) (hi : WitInv �
   | leave =>
     obtain ⟨_, _, _, _, _, _, he⟩ := bstep_leave_ok hok
     rw [he]; exact witinv_subtok hi _ rfl rfl (fun _ _ h => h)
+  | semAt h p =>
+    obtain ⟨_, _, _, he⟩ := bstep_semAt_ok hok
+    rw [he]; exact witinv_subtok hi _ rfl rfl (fun _ _ h => h)
+  | semAtComputed h p =>
+    obtain ⟨_, _, he⟩ := bstep_semAtComputed_ok hok
+    rw [he]; exact witinv_subtok hi _ rfl rfl (fun _ _ h => h)
 
 theorem witinv_fetch {σ : St} {b h : Nat} (hi : WitInv σ) (hlb : σ.lent b = false)
     (hok : (bfetch σ.b b h).err = none) : WitInv { σ with b := bfetch σ.b b h } := by
-  obtain ⟨_, _, _, he⟩ := bfetch_ok hok
+  obtain ⟨_, _, _, _, he⟩ := bfetch_ok hok
   rw [he]
   refine { cur := ?_, uniq := hi.uniq, tokFree := hi.tokFree, tokHeld := hi.tokHeld,
            tokBuf := hi.tokBuf }
@@ -1753,7 +2263,7 @@ theorem witinv_step {c : Cfg} {σ : St} (hb : c.borrowing = true) (hi : WitInv �
       have hok1 : (bfetch σ.b b h).err = none := by
         have hmb := mkWit_b _ _ _ hok
         rw [hmb] at hok; exact hok
-      obtain ⟨_, hbh, _, _⟩ := bfetch_ok hok1
+      obtain ⟨_, _, hbh, _, _⟩ := bfetch_ok hok1
       have hi1 := witinv_fetch hi hlb hok1
       refine witinv_mkWit hi1 hlb ?_ hok
       intro t k ht e
@@ -1862,4 +2372,9 @@ end DmaSugar
 #print axioms DmaSugar.leave_closes
 #print axioms DmaSugar.sugar_leave_closes
 #print axioms DmaSugar.no_stale_read
+#print axioms DmaSugar.semAt_distinct
+#print axioms DmaSugar.clash_free
+#print axioms DmaSugar.grid_device_safe
+#print axioms DmaSugar.known_device_safe
+#print axioms DmaSugar.sugar_known_device_safe
 

@@ -392,7 +392,7 @@ checks of `tpu-kiln` (`InFlight`, `DmaScope`, `Unawaited`) and of `tpu-kernel` (
 end of a region and of the kernel). `bash formal/check-sugar.sh` runs both.
 
 **Lean** (no imports, no `sorry`; axioms `propext`, `Quot.sound`, and `Classical.choice` through the
-core lemmas on `List.erase`). A region is recorded once, between `enter` and `leave`.
+core lemmas on `List.erase`, used by the region and witness theorems only). A region is recorded once, between `enter` and `leave`.
 
 | Theorem | Says |
 |---|---|
@@ -400,13 +400,25 @@ core lemmas on `List.erase`). A region is recorded once, between `enter` and `le
 | `device_safe`, `sugar_device_safe` | when distinct semaphore handles are distinct semaphores, the trace runs on the strict device: no read or write of a buffer in flight, no second DMA on a semaphore in use, no wait that matches no DMA |
 | `wait_in_start_region`, `leave_closes`, `sugar_leave_closes` | a token is waited for only in its region; when a region ends, no DMA it started is in flight, dropped or forgotten ones included |
 | `no_stale_read` | when `Filled<'b>` holds the loan of its buffer, a witness never reads a later fill than its own |
+| `semAt_distinct` | `semAt h p` (`DmaSemGrid::at`, a position known while the kernel is built) hands each position out once (`SemaphoreTaken`), so the handles it made name distinct semaphores, in every run |
+| `clash_free`, `known_device_safe`, `sugar_known_device_safe` | a kernel whose semaphores all come from `semAt` runs safely on the device whenever the builder accepts it: for known positions the injectivity hypothesis is a theorem |
+| `grid_device_safe` | with `semAtComputed` (`DmaSemGrid::at_computed`, unchecked), the hypothesis that remains is that no handle was made on a semaphore another live handle names (the ghost `clash` stays false) |
 
 `decide` runs the pitfalls: a reversed tuple wait gives another trace (as safe); a dropped
 `copy_in` result is `Unawaited`, a forgotten one the count's `leak`; an owned witness kept across a
 second `fetch` reads the new fill with the trace of plain loads (a borrowing one is refused); a
 witness read after its region is refused when `Filled::load` checks its scope, and otherwise reads
-no data when the region runs zero times; two handles of one semaphore (`DmaSemGrid::at` twice) are
-accepted and the strict device refuses the trace.
+no data when the region runs zero times; two handles of one semaphore are accepted and the strict
+device refuses the trace (with handles that exist from the start, as before; and with a computed
+position equal to a known one, `clash` recorded). On a grid: `semAt` twice on position 0 is
+`semTaken`; positions 0 and 1 held together, a DMA on each, are accepted; a handle is kept and
+reused after its wait; a handle nothing made is refused.
+
+For computed positions nothing else checks the hypothesis: `checked_memory` (`memory_check.rs`)
+refuses a DMA whose semaphore overlaps an outstanding one, but only for local DMAs whose indices
+it can evaluate exactly (constants, loops with constant bounds); it rejects any other index ("dynamic
+index lacks a bounds proof") and every remote DMA ("remote DMA requires a peer authorization
+proof"), so it is no backstop for the remote copies that use grids.
 
 **TLA+** (`DmaSugar.tla`, 15 `DmaSugar-*.cfg`, 0 to 4 iterations, counting semaphores: a wait takes
 its own size from whatever has landed). TLC 2.19:
@@ -422,6 +434,9 @@ its own size from whatever has landed). TLC 2.19:
 | `outside` (witness read after a device `if`), `afterloop` (after a loop) | `ReadsOwnBlock` | 19, 10 states |
 | `alias-pair` | `SemExclusive` | 12 states |
 | `alias-staggered`, `alias-pipelined` | `NoReadInFlight`: the other copy satisfies the wait | 53, 49 states |
+
+The passing counts are exact; a failing run stops at the first violation found by two workers, so
+its count varies by a few states between runs.
 
 **What this does not show.** The Rust code, the borrow checker (a `borrow` refusal stands for it,
 and an explicit `endW` for the end of a non-lexical lifetime, so `Filled` must have no `Drop`), the
