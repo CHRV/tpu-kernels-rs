@@ -1,0 +1,26 @@
+[package]
+name = "burn-tpu"
+description = "A Burn backend: operations traced into StableHLO programs, compiled with tpu-kiln kernels into tpu-hlo programs and run through PJRT on a TPU."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+burn-backend.workspace = true
+burn-ir.workspace = true
+burn-router.workspace = true
+burn-std.workspace = true
+thiserror.workspace = true
+tpu-hlo.workspace = true
+tpu-kernel.workspace = true
+tpu-kiln.workspace = true
+tpu-runtime.workspace = true
+tpu-types.workspace = true
+
+[dev-dependencies]
+burn-flex.workspace = true
+
+[lints]
+workspace = true

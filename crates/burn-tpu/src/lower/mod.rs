@@ -1,0 +1,329 @@
+//! Burn's operations as a program: each [`OperationIr`] adds the kernel
+//! calls and moves of elements that compute its outputs to a
+//! [`tpu_hlo::Graph`].
+//!
+//! One file per family of Burn's IR (`base`, `numeric`, `float`, `int`,
+//! `bool`, `activation`, `module`); each has a `lower` that matches the
+//! operations it knows and refuses the others with [`unsupported`]. They
+//! work through [`Lowering`]: [`Lowering::input`] and [`Lowering::output`]
+//! for the tensors, [`Lowering::elementwise`], [`Lowering::reduce`] and
+//! [`Lowering::matmul`] for the kernels, and `cx.g` (the graph) for the
+//! moves of elements (reshape, transpose, slice, pad, broadcast,
+//! concatenate, reverse, iota, convert, constant).
+
+mod activation;
+mod base;
+mod bool;
+mod float;
+mod int;
+mod module;
+mod numeric;
+
+use std::collections::HashMap;
+
+use burn_backend::DType as BurnDType;
+use burn_ir::{OperationIr, TensorId, TensorIr};
+use tpu_hlo::{Graph, Value};
+use tpu_kiln::{Kx, Tile};
+use tpu_types::DType;
+
+use crate::kernels::{self, Combine, Compute, Reducible};
+use crate::{Error, dtype};
+
+/// What a tensor's elements are, for choosing the kernel's kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Class {
+    /// `f32`, `f16`, `bf16`: computed in `f32` ([`tpu_kiln::Float`]).
+    Float,
+    /// Signed integers: computed in `s32` ([`tpu_kiln::Int`]).
+    Int,
+    /// Unsigned integers: computed in `u32` ([`tpu_kiln::UInt`]).
+    UInt,
+    /// Booleans, stored as `i1`; kernels see them as `s32` 0 or 1.
+    Bool,
+}
+
+/// The class of Burn's `dtype`.
+pub(crate) fn class(dtype: BurnDType) -> Class {
+    if dtype.is_float() {
+        Class::Float
+    } else if dtype.is_bool() {
+        Class::Bool
+    } else if dtype.is_uint() {
+        Class::UInt
+    } else {
+        Class::Int
+    }
+}
+
+/// The error of an operation this backend does not lower yet.
+pub(crate) fn unsupported(op: &impl std::fmt::Debug) -> Error {
+    let text = format!("{op:?}");
+    let name = text.split(['(', ' ', '{']).next().unwrap_or("operation").to_owned();
+    Error::Unsupported(name)
+}
+
+/// The dimensions of `tensor`, as the graph writes them.
+pub(crate) fn dims(tensor: &TensorIr) -> Vec<i64> {
+    tensor.shape.iter().map(|&d| d as i64).collect()
+}
+
+/// A program being built from a run of operations.
+#[derive(Debug, Default)]
+pub(crate) struct Lowering {
+    /// The program.
+    pub(crate) g: Graph,
+    /// The value of each tensor the program has: an argument or a result.
+    values: HashMap<TensorId, Value>,
+    /// Tensors that are arguments of the program, in order.
+    pub(crate) arguments: Vec<TensorIr>,
+    /// Tensors the operations computed, in order.
+    pub(crate) defined: Vec<TensorIr>,
+}
+
+impl Lowering {
+    /// The value of the operand `tensor`: computed by an earlier operation of
+    /// the program, or else a new argument, in its storage type (`bf16`,
+    /// `i1`...).
+    pub(crate) fn input(&mut self, tensor: &TensorIr) -> Result<Value, Error> {
+        if let Some(&value) = self.values.get(&tensor.id) {
+            return Ok(value);
+        }
+        let value = self.g.argument(dtype::spec(&tensor.shape, tensor.dtype)?);
+        self.values.insert(tensor.id, value);
+        self.arguments.push(tensor.clone());
+        Ok(value)
+    }
+
+    /// The operand `tensor` converted to `to` (`stablehlo.convert`; a
+    /// predicate becomes 0 or 1).
+    pub(crate) fn input_as(&mut self, tensor: &TensorIr, to: DType) -> Result<Value, Error> {
+        let value = self.input(tensor)?;
+        self.convert(value, to)
+    }
+
+    /// `value` converted to `to`, if it is of another type.
+    pub(crate) fn convert(&mut self, value: Value, to: DType) -> Result<Value, Error> {
+        if self.g.spec(value)?.dtype == to {
+            return Ok(value);
+        }
+        Ok(self.g.convert(value, to)?)
+    }
+
+    /// `value` broadcast to `dims` as NumPy (and Burn) do: its dimensions
+    /// line up with the last ones of `dims`, and those of size 1 repeat.
+    pub(crate) fn broadcast(&mut self, value: Value, dims: &[i64]) -> Result<Value, Error> {
+        let from = self.g.spec(value)?.dims.clone();
+        if from == dims {
+            return Ok(value);
+        }
+        if from.len() > dims.len() {
+            return Err(Error::Lowering(format!("cannot broadcast {from:?} to {dims:?}")));
+        }
+        let map: Vec<usize> = (dims.len() - from.len()..dims.len()).collect();
+        Ok(self.g.broadcast_in_dim(value, &map, dims)?)
+    }
+
+    /// Records `value` as the tensor `out`. It is converted to `out`'s
+    /// storage type and reshaped to its dimensions (as many elements).
+    pub(crate) fn output(&mut self, out: &TensorIr, value: Value) -> Result<(), Error> {
+        let spec = dtype::spec(&out.shape, out.dtype)?;
+        let value = self.convert(value, spec.dtype)?;
+        let value = if self.g.spec(value)?.dims == spec.dims {
+            value
+        } else {
+            self.g.reshape(value, &spec.dims)?
+        };
+        if self.values.insert(out.id, value).is_some() {
+            return Err(Error::Lowering(format!("tensor {} is computed twice", out.id)));
+        }
+        self.defined.push(out.clone());
+        Ok(())
+    }
+
+    /// `out` = `body` applied elementwise to `inputs`, which are converted to
+    /// the dtype of `K` (`f32`, `s32` or `u32`) and broadcast to `out`'s
+    /// dimensions; the result, of the dtype of `O`, is converted to `out`'s.
+    ///
+    /// ```ignore
+    /// cx.elementwise::<Float, Float>("add", &[&op.lhs, &op.rhs], &op.out, |_, t| t[0] + t[1])
+    /// ```
+    ///
+    /// `key` names what `body` computes, constants included: two bodies
+    /// with one key are taken for one kernel.
+    pub(crate) fn elementwise<K: Compute, O: Compute>(
+        &mut self,
+        key: &str,
+        inputs: &[&TensorIr],
+        out: &TensorIr,
+        body: impl for<'c> Fn(Kx<'c>, &[Tile<'c, 2, K>]) -> Tile<'c, 2, O>,
+    ) -> Result<(), Error> {
+        let dims = dims(out);
+        let mut values = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let value = self.input_as(input, K::DTYPE)?;
+            values.push(self.broadcast(value, &dims)?);
+        }
+        let result = kernels::map::<K, O>(&mut self.g, key, &values, body)?;
+        self.output(out, result)
+    }
+
+    /// `out` = `input` combined along `axes` by `combine`, computed in the
+    /// dtype of `K`; `out` has the dimensions of `input` with `axes` made 1
+    /// (or as many elements).
+    pub(crate) fn reduce<K: Reducible>(
+        &mut self,
+        input: &TensorIr,
+        out: &TensorIr,
+        axes: &[usize],
+        combine: Combine,
+    ) -> Result<(), Error> {
+        let value = self.input_as(input, K::DTYPE)?;
+        let result = kernels::reduce::<K>(&mut self.g, value, axes, combine)?;
+        self.output(out, result)
+    }
+
+    /// `out` = `lhs @ rhs` in `f32`, Burn's matrix product: the last two
+    /// dimensions are the matrices, the others are batches, broadcast.
+    pub(crate) fn matmul(
+        &mut self,
+        lhs: &TensorIr,
+        rhs: &TensorIr,
+        out: &TensorIr,
+    ) -> Result<(), Error> {
+        let out_dims = dims(out);
+        let rank = out_dims.len();
+        if rank < 2 || lhs.shape.rank() != rank || rhs.shape.rank() != rank {
+            return Err(Error::Lowering(format!(
+                "matmul of {:?} and {:?} into {:?}",
+                lhs.shape, rhs.shape, out.shape
+            )));
+        }
+        let batch_dims = &out_dims[..rank - 2];
+        let batch: i64 = batch_dims.iter().product();
+        let (m, n) = (out_dims[rank - 2], out_dims[rank - 1]);
+        let k = lhs.shape[rank - 1] as i64;
+        let mut lhs_dims = batch_dims.to_vec();
+        lhs_dims.extend([m, k]);
+        let mut rhs_dims = batch_dims.to_vec();
+        rhs_dims.extend([k, n]);
+        let l = self.input_as(lhs, DType::F32)?;
+        let l = self.broadcast(l, &lhs_dims)?;
+        let l = self.g.reshape(l, &[batch, m, k])?;
+        let r = self.input_as(rhs, DType::F32)?;
+        let r = self.broadcast(r, &rhs_dims)?;
+        let r = self.g.reshape(r, &[batch, k, n])?;
+        let product = kernels::matmul(&mut self.g, l, r)?;
+        self.output(out, product)
+    }
+
+    /// The value the program computed for `tensor`.
+    pub(crate) fn values_of(&self, tensor: &TensorIr) -> Result<Value, Error> {
+        self.values
+            .get(&tensor.id)
+            .copied()
+            .ok_or_else(|| Error::Lowering(format!("tensor {} has no value", tensor.id)))
+    }
+
+    /// `out` = the value of `input`, unchanged but for its shape and dtype
+    /// (a reshape, a cast).
+    pub(crate) fn same(&mut self, input: &TensorIr, out: &TensorIr) -> Result<(), Error> {
+        let value = self.input(input)?;
+        self.output(out, value)
+    }
+}
+
+/// Adds `op` to the program. `Init` and `Drop` are the tracer's business
+/// (`crate::trace`) and add nothing.
+pub(crate) fn lower(cx: &mut Lowering, op: &OperationIr) -> Result<(), Error> {
+    match op {
+        OperationIr::BaseFloat(op) | OperationIr::BaseInt(op) | OperationIr::BaseBool(op) => {
+            base::lower(cx, op)
+        }
+        OperationIr::NumericFloat(dtype, op) | OperationIr::NumericInt(dtype, op) => {
+            numeric::lower(cx, *dtype, op)
+        }
+        OperationIr::Float(dtype, op) => float::lower(cx, *dtype, op),
+        OperationIr::Int(op) => int::lower(cx, op),
+        OperationIr::Bool(op) => bool::lower(cx, op),
+        OperationIr::Activation(op) => activation::lower(cx, op),
+        OperationIr::Module(op) => module::lower(cx, op),
+        OperationIr::Init(_) | OperationIr::Drop(_) => Ok(()),
+        OperationIr::Custom(op) => Err(Error::Unsupported(format!("custom operation {}", op.id))),
+        OperationIr::Distributed(op) => Err(unsupported(op)),
+    }
+}
+
+/// A scalar of Burn's IR as the `f64` Kiln's `splat` and the graph's
+/// constants take (exact for integers up to 2^53).
+pub(crate) fn scalar(value: burn_ir::ScalarIr) -> f64 {
+    match value {
+        burn_ir::ScalarIr::Float(x) => x,
+        burn_ir::ScalarIr::Int(x) => x as f64,
+        burn_ir::ScalarIr::UInt(x) => x as f64,
+        burn_ir::ScalarIr::Bool(x) => f64::from(u8::from(x)),
+    }
+}
+
+/// [`Lowering::elementwise`] in the kind of `dtype` (Burn's), the result
+/// of the same kind: the body is written once and compiled for `Float`,
+/// `Int` and `UInt`; booleans are refused.
+///
+/// ```ignore
+/// arith!(cx, dtype, "add", &[&op.lhs, &op.rhs], &op.out, |_, t| t[0] + t[1])
+/// ```
+macro_rules! arith {
+    ($cx:expr, $dtype:expr, $key:expr, $inputs:expr, $out:expr, |$kx:pat_param, $t:ident| $body:expr) => {
+        match $crate::lower::class($dtype) {
+            $crate::lower::Class::Float => $cx.elementwise::<tpu_kiln::Float, tpu_kiln::Float>(
+                $key,
+                $inputs,
+                $out,
+                |$kx, $t| $body,
+            ),
+            $crate::lower::Class::Int => {
+                $cx.elementwise::<tpu_kiln::Int, tpu_kiln::Int>($key, $inputs, $out, |$kx, $t| {
+                    $body
+                })
+            }
+            $crate::lower::Class::UInt => {
+                $cx.elementwise::<tpu_kiln::UInt, tpu_kiln::UInt>($key, $inputs, $out, |$kx, $t| {
+                    $body
+                })
+            }
+            $crate::lower::Class::Bool => {
+                Err($crate::Error::Unsupported(format!("`{}` of booleans", $key)))
+            }
+        }
+    };
+}
+pub(crate) use arith;
+
+/// [`Lowering::elementwise`] for a comparison: the inputs in the kind of
+/// `dtype` (Burn's; booleans as `Int`), the body giving a mask, stored as a
+/// boolean tensor.
+///
+/// ```ignore
+/// compare!(cx, dtype, "lower", &[&op.lhs, &op.rhs], &op.out, |_, t| t[0].lt(t[1]))
+/// ```
+macro_rules! compare {
+    ($cx:expr, $dtype:expr, $key:expr, $inputs:expr, $out:expr, |$kx:pat_param, $t:ident| $body:expr) => {
+        match $crate::lower::class($dtype) {
+            $crate::lower::Class::Float => {
+                $cx.elementwise::<tpu_kiln::Float, tpu_kiln::Int>($key, $inputs, $out, |$kx, $t| {
+                    ($body).cast(tpu_kiln::IntDType::S32)
+                })
+            }
+            $crate::lower::Class::Int | $crate::lower::Class::Bool => $cx
+                .elementwise::<tpu_kiln::Int, tpu_kiln::Int>($key, $inputs, $out, |$kx, $t| {
+                    ($body).cast(tpu_kiln::IntDType::S32)
+                }),
+            $crate::lower::Class::UInt => {
+                $cx.elementwise::<tpu_kiln::UInt, tpu_kiln::Int>($key, $inputs, $out, |$kx, $t| {
+                    ($body).cast(tpu_kiln::IntDType::S32)
+                })
+            }
+        }
+    };
+}
+pub(crate) use compare;

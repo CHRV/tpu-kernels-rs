@@ -11,6 +11,7 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates. Keep this list in sync with `crates/` and AGENTS.md.
+burn-tpu = { path = "crates/burn-tpu" }
 mosaic-export = { path = "crates/mosaic-export" }
 mosaic-ir = { path = "crates/mosaic-ir" }
 qwen35 = { path = "crates/qwen35" }
@@ -32,6 +33,12 @@ tpu-transformer-kernels = { path = "crates/tpu-transformer-kernels" }
 
 # External crates.
 base64 = "0.22"
+# Burn changes its backend API between releases: keep these on one exact version.
+burn-backend = { version = "=0.22.1", default-features = false, features = ["std"] }
+burn-flex = { version = "=0.22.1" }
+burn-ir = { version = "=0.22.1" }
+burn-router = { version = "=0.22.1" }
+burn-std = { version = "=0.22.1" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 libloading = "0.8"
 memmap2 = "0.9"
