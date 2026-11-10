@@ -240,3 +240,85 @@ fn two_copies_out_to_one_hbm_view_conflict_only_in_checked_mode() -> Result {
     assert!(error.to_string().contains("conflicts"), "{error}");
     Ok(())
 }
+
+/// Two buffers and a grid of two DMA semaphores: one semaphore per buffer.
+fn grid_def(name: &str) -> KernelDef {
+    Kernel::builder(name)
+        .input(OperandSpec::hbm(spec::f32([8, 128])))
+        .output(OperandSpec::hbm(spec::f32([8, 128])))
+        .scratch(ScratchSpec::Vmem(spec::f32([8, 128])))
+        .scratch(ScratchSpec::Vmem(spec::f32([8, 128])))
+        .scratch(ScratchSpec::DmaSemaphoreGrid(vec![2]))
+}
+
+#[test]
+fn two_positions_of_a_grid_are_in_flight_together_and_record_the_raw_dmas() -> Result {
+    let raw = grid_def("grid").build(|b, args| {
+        let input = args.hbm_input(0)?;
+        let (first, second) = (args.take_vmem(0)?, args.take_vmem(1)?);
+        let grid = args.take_dma_semaphore_grid(2)?;
+        let (s0, s1) = (
+            b.dma_semaphore_grid_at(&grid, &[0.into()])?,
+            b.dma_semaphore_grid_at(&grid, &[1.into()])?,
+        );
+        let (a, c) = (b.copy_in(input, first, s0)?, b.copy_in(input, second, s1)?);
+        let _ = b.wait(a);
+        let _ = b.wait(c);
+        Ok(())
+    })?;
+    let typed = build(grid_def("grid"), |kx, args| {
+        let input = kx.hbm_input::<2, Float>(args, 0)?;
+        let (mut first, mut second) =
+            (kx.scratch_vmem::<2, Float>(args, 0)?, kx.scratch_vmem::<2, Float>(args, 1)?);
+        let mut grid = kx.dma_semaphore_grid(args, 2)?;
+        let (mut s0, mut s1) = (grid.at([0.into()]), grid.at([1.into()]));
+        let a = first.copy_in(&input.all(), &mut s0);
+        let c = second.copy_in(&input.all(), &mut s1);
+        a.wait();
+        c.wait();
+        Ok(())
+    })?;
+    assert_eq!(mosaic(&raw)?, mosaic(&typed)?);
+    Ok(())
+}
+
+fn grid_error(
+    body: impl FnOnce(tpu_kiln::Kx<'_>, &mut tpu_kernel::Args) -> std::result::Result<(), KilnError>,
+) -> Result<KilnError> {
+    Ok(build(grid_def("refused"), body).err().ok_or("the kernel should not build")?)
+}
+
+#[test]
+fn a_position_of_a_grid_asked_for_twice_is_refused_with_the_line() -> Result {
+    let line = std::cell::Cell::new(0);
+    let error = grid_error(|kx, args| {
+        let mut grid = kx.dma_semaphore_grid(args, 2)?;
+        let _first = grid.at([1.into()]);
+        line.set(line!() + 1);
+        let _again = grid.at([1.into()]); // the same semaphore under another handle
+        Ok(())
+    })?;
+    let KilnError::SemaphoreTaken { index, location } = &error else {
+        return Err(format!("{error}").into());
+    };
+    assert_eq!((index.as_slice(), location.line()), (&[1][..], line.get()), "{error}");
+    Ok(())
+}
+
+#[test]
+fn a_computed_position_needs_the_unchecked_form() -> Result {
+    let error = build(grid_def("refused").grid(tpu_kernel::Grid::new([2])), |kx, args| {
+        let mut grid = kx.dma_semaphore_grid(args, 2)?;
+        let _ = grid.at([kx.program_id(0).into()]);
+        Ok(())
+    })
+    .err()
+    .ok_or("the kernel should not build")?;
+    assert!(matches!(error, KilnError::SemaphoreComputed { .. }), "{error}");
+    build(grid_def("computed").grid(tpu_kernel::Grid::new([2])), |kx, args| {
+        let grid = kx.dma_semaphore_grid(args, 2)?;
+        let _ = grid.at_computed([kx.program_id(0).into()]);
+        Ok(())
+    })?;
+    Ok(())
+}

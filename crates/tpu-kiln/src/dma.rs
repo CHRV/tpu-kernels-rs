@@ -749,11 +749,14 @@ impl<const D: usize, K: Data> Drop for SmemCopy<'_, '_, D, K> {
     }
 }
 
-/// A multi-dimensional array of scratch DMA semaphores.
+/// A multi-dimensional array of scratch DMA semaphores. Each position is handed out once (see
+/// [`DmaSemGrid::at`]), so two live handles are never one semaphore.
 pub struct DmaSemGrid<'c> {
     kx: Kx<'c>,
     raw: DmaSemaphoreGrid,
     scope: u32,
+    /// The positions asked for with [`DmaSemGrid::at`], each of which is one semaphore.
+    taken: Vec<Vec<i32>>,
 }
 
 impl<'c> Kx<'c> {
@@ -764,14 +767,61 @@ impl<'c> Kx<'c> {
         args: &mut Args,
         index: usize,
     ) -> Result<DmaSemGrid<'c>, KilnError> {
-        Ok(DmaSemGrid { kx: self, raw: args.take_dma_semaphore_grid(index)?, scope: self.scope() })
+        Ok(DmaSemGrid {
+            kx: self,
+            raw: args.take_dma_semaphore_grid(index)?,
+            scope: self.scope(),
+            taken: Vec::new(),
+        })
     }
 }
 
 impl<'c> DmaSemGrid<'c> {
-    /// The semaphore at `indices` of the grid.
+    /// The semaphore at `indices` of the grid, whose positions are known while the kernel is
+    /// built. Each position can be taken once: keep the handle and reuse it after the wait of
+    /// its DMA. Asking again is refused with the line, because two handles on one semaphore
+    /// could have two DMAs in flight on it. Positions the kernel computes go through
+    /// [`DmaSemGrid::at_computed`].
     #[track_caller]
-    pub fn at<const N: usize>(&self, indices: [crate::scalar::Index<'c>; N]) -> DmaSem<'c> {
+    pub fn at<const N: usize>(&mut self, indices: [crate::scalar::Index<'c>; N]) -> DmaSem<'c> {
+        let known: Option<Vec<i32>> = indices
+            .iter()
+            .map(|index| match index {
+                crate::scalar::Index::Known(position) => Some(*position),
+                crate::scalar::Index::Scalar(scalar) => scalar.known(),
+            })
+            .collect();
+        let at = Location::caller();
+        match known {
+            Some(position) if self.taken.contains(&position) => {
+                self.kx.fail(KilnError::SemaphoreTaken { index: position, location: at });
+                DmaSem { kx: self.kx, semaphore: None, scope: self.kx.scope() }
+            }
+            Some(position) => {
+                self.taken.push(position);
+                self.lower(indices)
+            }
+            None => {
+                self.kx.fail(KilnError::SemaphoreComputed { location: at });
+                DmaSem { kx: self.kx, semaphore: None, scope: self.kx.scope() }
+            }
+        }
+    }
+
+    /// The semaphore at positions the kernel computes (`program_id % 2`). The kernel answers
+    /// for two handles never being one semaphore: nothing is checked here, and
+    /// `Signature::checked_memory` refuses the aliasing only where it can evaluate the
+    /// positions.
+    #[track_caller]
+    pub fn at_computed<const N: usize>(
+        &self,
+        indices: [crate::scalar::Index<'c>; N],
+    ) -> DmaSem<'c> {
+        self.lower(indices)
+    }
+
+    #[track_caller]
+    fn lower<const N: usize>(&self, indices: [crate::scalar::Index<'c>; N]) -> DmaSem<'c> {
         let open = self.kx.check_open(self.scope);
         let args: Option<Vec<_>> = indices.iter().map(|i| i.arg()).collect();
         let semaphore = match (open, args) {

@@ -52,6 +52,24 @@ pub enum KilnError {
         /// The line that waited for it.
         waited: &'static Location<'static>,
     },
+    /// A semaphore of a grid was asked for twice: two handles would be one semaphore.
+    #[error(
+        "{location}: semaphore {index:?} of the grid was already taken; keep its handle and reuse it after the wait"
+    )]
+    SemaphoreTaken {
+        /// The position in the grid.
+        index: Vec<i32>,
+        /// The line that asked again.
+        location: &'static Location<'static>,
+    },
+    /// A semaphore of a grid was asked for at a computed position with the checked form.
+    #[error(
+        "{location}: the position in the grid is computed by the kernel; use `at_computed`, which does not check that two handles differ"
+    )]
+    SemaphoreComputed {
+        /// The line that asked.
+        location: &'static Location<'static>,
+    },
     /// A DMA was dropped without being waited for.
     #[error("{location}: the DMA started here is never waited for")]
     Unawaited {
