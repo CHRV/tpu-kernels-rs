@@ -9,10 +9,7 @@
 //! of the checkpoint. Inside a kernel, elementwise math is `f32` (a v5e has
 //! no `bf16` vector arithmetic).
 
-use tpu_kernel::{
-    Args, ContractPrecision, DType, DmaSemaphore, Ix, KernelError, Ref, Scratch, VmemBuffer,
-    VmemSlice,
-};
+use tpu_kernel::{Args, ContractPrecision, DType, DmaSemaphore, KernelError, Scratch, VmemBuffer};
 use tpu_types::TensorSpec;
 
 mod attention;
@@ -192,21 +189,41 @@ impl Numerics {
     }
 }
 
-/// Something the body reads and writes by windows: an operand or a scratch
-/// buffer.
-pub(crate) trait Window {
-    fn window(&self, index: [Ix; 2]) -> VmemSlice<'_>;
+/// Something the body reads and writes by windows of rows: an operand or a scratch buffer.
+pub(crate) trait Rows<'c> {
+    /// The rows `index` selects.
+    fn load_rows(&self, index: [tpu_kiln::Dim<'c>; 2]) -> tpu_kiln::Tile<'c, 2, tpu_kiln::Float>;
+    /// Writes `tile` into the rows `index` selects.
+    fn store_rows(
+        &self,
+        index: [tpu_kiln::Dim<'c>; 2],
+        tile: tpu_kiln::Tile<'c, 2, tpu_kiln::Float>,
+    );
 }
 
-impl Window for Ref {
-    fn window(&self, index: [Ix; 2]) -> VmemSlice<'_> {
-        self.at(index)
+impl<'c> Rows<'c> for tpu_kiln::Vmem<'c, 2, tpu_kiln::Float> {
+    fn load_rows(&self, index: [tpu_kiln::Dim<'c>; 2]) -> tpu_kiln::Tile<'c, 2, tpu_kiln::Float> {
+        self.load_at(index)
+    }
+    fn store_rows(
+        &self,
+        index: [tpu_kiln::Dim<'c>; 2],
+        tile: tpu_kiln::Tile<'c, 2, tpu_kiln::Float>,
+    ) {
+        self.store_at(index, tile);
     }
 }
 
-impl Window for VmemBuffer {
-    fn window(&self, index: [Ix; 2]) -> VmemSlice<'_> {
-        self.at(index)
+impl<'c> Rows<'c> for tpu_kiln::VmemBuf<'c, 2, tpu_kiln::Float> {
+    fn load_rows(&self, index: [tpu_kiln::Dim<'c>; 2]) -> tpu_kiln::Tile<'c, 2, tpu_kiln::Float> {
+        self.load_at(index)
+    }
+    fn store_rows(
+        &self,
+        index: [tpu_kiln::Dim<'c>; 2],
+        tile: tpu_kiln::Tile<'c, 2, tpu_kiln::Float>,
+    ) {
+        self.store_at(index, tile);
     }
 }
 

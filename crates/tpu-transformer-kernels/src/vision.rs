@@ -13,7 +13,7 @@ use tpu_kiln::{Dim, Float, FloatDType, Int, KilnError, with_builder};
 use tpu_types::spec;
 
 use super::Numerics;
-use super::attention::Rotation;
+use super::attention::Rope;
 
 /// Rows of a block of patches.
 pub const PATCH_BLOCK: i64 = 128;
@@ -113,24 +113,28 @@ pub fn vision_rope(rows: i64, width: i64, numerics: Numerics) -> Result<Kernel, 
         .output(half())
         .output(half())
         .build(move |b, args| {
-            let qkv = args.input(0)?;
-            let rope = Rotation {
-                cos: b.load(&args.input(1)?)?,
-                sin_lo: b.load(&args.input(2)?)?,
-                sin_hi: b.load(&args.input(3)?)?,
-            };
-            for (which, out) in [(0, args.output(0)?), (1, args.output(1)?)] {
-                for tile in 0..width / LANES {
-                    let column = which * width + tile * LANES;
-                    let x = b.load(&qkv.at([Ix::All, Ix::ds(column as i32, LANES)]))?;
-                    let x = b.cast(x, DType::F32)?;
-                    let rotated = rope.apply(b, x)?;
-                    let rotated = b.cast(rotated, numerics.dtype())?;
-                    let at = [Ix::All, Ix::ds((tile * LANES) as i32, LANES)];
-                    b.store(&out.at(at), rotated)?;
+            Ok(with_builder(b, |kx| -> Result<(), KilnError> {
+                let dtype = numerics.float_dtype();
+                let qkv = kx.input::<2, Float>(args, 0)?;
+                let rope = Rope {
+                    cos: kx.input::<2, Float>(args, 1)?.load(),
+                    sin_lo: kx.input::<2, Float>(args, 2)?.load(),
+                    sin_hi: kx.input::<2, Float>(args, 3)?.load(),
+                };
+                for (which, out) in
+                    [(0, kx.output::<2, Float>(args, 0)?), (1, kx.output::<2, Float>(args, 1)?)]
+                {
+                    for tile in 0..width / LANES {
+                        let column = which * width + tile * LANES;
+                        let x = qkv
+                            .load_at([Dim::All, Dim::ds(column as i32, LANES)])
+                            .cast(FloatDType::F32);
+                        let rotated = rope.apply(kx, x).cast(dtype);
+                        out.store_at([Dim::All, Dim::ds((tile * LANES) as i32, LANES)], rotated);
+                    }
                 }
-            }
-            Ok(())
+                Ok(())
+            })??)
         })
 }
 

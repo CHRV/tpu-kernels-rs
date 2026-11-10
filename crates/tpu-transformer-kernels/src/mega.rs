@@ -19,7 +19,7 @@ use tpu_kiln::{
 use tpu_types::{TensorSpec, spec};
 
 use super::attention::{
-    AttentionInputs, HEAD_DIM, Rotation, RowsOf, attention_rows, attention_scratch,
+    HEAD_DIM, Inputs as AttentionInputs, Rope, RowsOf, attention_rows, attention_scratch,
 };
 use super::delta::{DELTA_HEAD_DIM, RowInputs, RowScratch, delta_rows, pick_row_of, row_scratch};
 use super::linear::{project_tiles, silu_tile};
@@ -365,11 +365,7 @@ pub fn decode_step(shape: &MegaShape, numerics: Numerics) -> Result<Kernel, Kern
         let load = |index: usize| -> Result<TypedTile<'_, 2, Float>, KilnError> {
             Ok(kx.input::<2, Float>(args, index)?.load())
         };
-        let rope = (load(rope.0)?.into_raw(), load(rope.1)?.into_raw(), load(rope.2)?.into_raw());
-        let rope = match rope {
-            (Some(cos), Some(sin_lo), Some(sin_hi)) => Some(Rotation { cos, sin_lo, sin_hi }),
-            _ => None,
-        };
+        let rope = Rope { cos: load(rope.0)?, sin_lo: load(rope.1)?, sin_hi: load(rope.2)? };
 
         for layer in &layers {
             norm_into(
@@ -380,8 +376,10 @@ pub fn decode_step(shape: &MegaShape, numerics: Numerics) -> Result<Kernel, Kern
                 eps,
                 numerics,
             );
-            let states =
-                (args.hbm_output(layer.memory_out.0)?, args.hbm_output(layer.memory_out.1)?);
+            let states = (
+                kx.hbm_output::<2, Float>(args, layer.memory_out.0)?,
+                kx.hbm_output::<2, Float>(args, layer.memory_out.1)?,
+            );
             match layer.mixer {
                 MixerOperands::Linear { a_log, dt_bias, norm, .. } => {
                     stream.next(|_, chunk| taps.store(chunk.load()));
@@ -389,77 +387,54 @@ pub fn decode_step(shape: &MegaShape, numerics: Numerics) -> Result<Kernel, Kern
                     project_into(&mut stream, &normed, &z, false);
                     project_into(&mut stream, &normed, &beta, false);
                     project_into(&mut stream, &normed, &decay, false);
-                    let inputs = (
-                        f32_of(&qkv).into_raw(),
-                        f32_of(&z).into_raw(),
-                        f32_of(&beta).into_raw(),
-                        f32_of(&decay).into_raw(),
-                        taps.load().into_raw(),
-                        load(a_log)?.into_raw(),
-                        load(dt_bias)?.into_raw(),
-                        load(norm)?.into_raw(),
-                    );
-                    let (
-                        Some(qkv),
-                        Some(z),
-                        Some(beta_input),
-                        Some(decay_input),
-                        Some(conv_weight),
-                        Some(a_log),
-                        Some(dt_bias),
-                        Some(norm),
-                    ) = inputs
-                    else {
-                        continue;
-                    };
                     let inputs = RowInputs {
-                        qkv,
-                        z,
-                        beta_input,
-                        decay_input,
-                        conv_weight,
-                        a_log,
-                        dt_bias,
-                        norm,
+                        qkv: f32_of(&qkv),
+                        z: f32_of(&z),
+                        beta_input: f32_of(&beta),
+                        decay_input: f32_of(&decay),
+                        conv_weight: taps.load(),
+                        a_log: load(a_log)?,
+                        dt_bias: load(dt_bias)?,
+                        norm: load(norm)?,
                     };
-                    kx.run_scoped(&row_scratch(heads, numerics), |scratch| {
-                        let scratch = match RowScratch::take(scratch) {
-                            Ok(scratch) => scratch,
-                            Err(error) => return kx.fail(KilnError::Kernel(error)),
-                        };
-                        let shape = (heads, slots);
-                        let out = kx
-                            .raw(|b| delta_rows(b, &inputs, states, scratch, shape, eps, numerics));
-                        if let Some(out) = out {
-                            attended.store(kx.wrap::<2, Float>(out).cast(numerics.float_dtype()));
+                    kx.run_scoped(&row_scratch(heads, numerics), |scratch| match RowScratch::take(
+                        kx, scratch,
+                    ) {
+                        Ok(scratch) => {
+                            let shape = (heads, slots);
+                            let out =
+                                delta_rows(kx, &inputs, states, scratch, shape, eps, numerics);
+                            attended.store(out.cast(numerics.float_dtype()));
                         }
+                        Err(error) => kx.fail(KilnError::Kernel(error)),
                     });
                 }
                 MixerOperands::Full { q_norm, k_norm, .. } => {
                     project_into(&mut stream, &normed, &qg, false);
                     project_into(&mut stream, &normed, &keys, false);
                     project_into(&mut stream, &normed, &values, false);
-                    let inputs = (
-                        f32_of(&qg).into_raw(),
-                        f32_of(&keys).into_raw(),
-                        f32_of(&values).into_raw(),
-                        load(q_norm)?.into_raw(),
-                        load(k_norm)?.into_raw(),
-                    );
-                    let (Some(qg), Some(k), Some(v), Some(q_norm), Some(k_norm), Some(rope)) =
-                        (inputs.0, inputs.1, inputs.2, inputs.3, inputs.4, rope)
-                    else {
-                        continue;
+                    let inputs = AttentionInputs {
+                        qg: f32_of(&qg),
+                        k: f32_of(&keys),
+                        v: f32_of(&values),
+                        q_norm: load(q_norm)?,
+                        k_norm: load(k_norm)?,
+                        rope,
                     };
-                    let inputs = AttentionInputs { qg, k, v, q_norm, k_norm, rope };
-                    let row_spec =
-                        RowsOf { positions, first: 2 * slots as i32, slots, cache_len: max_len };
-                    let Some(out) = attended.as_raw() else { continue };
                     kx.run_scoped(&attention_scratch(heads, rows, numerics), |scratch| {
+                        let row_spec = RowsOf {
+                            positions: prefetch,
+                            first: 2 * slots as i32,
+                            slots,
+                            cache_len: max_len,
+                        };
                         let rows = (heads, row_spec);
-                        kx.raw(|b| {
-                            attention_rows(b, &inputs, states, scratch, rows, eps, numerics, out)
-                        });
+                        let done = attention_rows(
+                            kx, &inputs, states, scratch, rows, eps, numerics, &attended,
+                        );
+                        if let Err(error) = done {
+                            kx.fail(error);
+                        }
                     });
                 }
             }

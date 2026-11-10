@@ -1,18 +1,15 @@
 //! Gated DeltaNet (linear attention): one decoding step, and a chunk of
 //! tokens at once.
 
-use tpu_kernel::{
-    Comparison, ContractPrecision, DType, DmaSemaphore, DotOptions, HbmRef, Ix, Kernel,
-    KernelBuilder, KernelError, OperandSpec, Scalar, ScratchSpec, Tile, VmemBuffer,
-};
+use tpu_kernel::{ContractPrecision, DotOptions, Kernel, KernelError, OperandSpec};
 use tpu_kiln::{
-    Dim, Float, FloatDType, Int, KilnError, Kx, Scalar as TypedScalar, Tile as TypedTile,
+    Dim, DmaSem, Float, FloatDType, Hbm, Int, IntDType, KilnError, Kx, Mask, Scalar, Tile, VmemBuf,
     with_builder,
 };
 use tpu_types::spec;
 
-use super::linear::{sigmoid, silu};
-use super::{CHUNK_VMEM_LIMIT, Heads, Numerics, ROWS, TakeScratch, Window};
+use super::linear::{sigmoid_tile, silu_tile};
+use super::{CHUNK_VMEM_LIMIT, Heads, Numerics, ROWS, Rows, TakeScratch};
 
 /// Width of a head (one lane tile).
 pub const DELTA_HEAD_DIM: i64 = 128;
@@ -78,7 +75,6 @@ pub fn delta_step_with(
     options: DeltaStepOptions,
 ) -> Result<Kernel, KernelError> {
     check_heads(heads)?;
-    let dtype = numerics.dtype();
     let (conv_width, section) = (heads.conv_width(), heads.delta_value_width());
     let wide = |rows| OperandSpec::vmem(numerics.spec([rows, conv_width]));
     let taps = || OperandSpec::vmem(spec::f32([ROWS, conv_width]));
@@ -104,27 +100,32 @@ pub fn delta_step_with(
         .output(wide(ROWS))
         .output(OperandSpec::vmem(spec::f32([heads.memory_rows(), DELTA_HEAD_DIM])))
         .build(move |b, args| {
-            let mut loaded = Vec::new();
-            for i in 0..5 {
-                let x = b.load(&args.input(i)?)?;
-                loaded.push(b.cast(x, DType::F32)?);
-            }
-            let token = TokenInputs {
-                qkv: loaded[0],
-                z: loaded[1],
-                beta_input: loaded[2],
-                decay_input: loaded[3],
-                conv_state: loaded[4],
-                params: load_params(b, args)?,
-            };
-            let state_in = args.input(9)?;
-            let (out, conv_out, state_out) = (args.output(0)?, args.output(1)?, args.output(2)?);
-            let (next, gated) =
-                step_token(b, &token, &state_in, &state_out, eps, heads, numerics, options)?;
-            let next = b.cast(next, dtype)?;
-            b.store(&conv_out, next)?;
-            let gated = b.cast(gated, dtype)?;
-            b.store(&out, gated)
+            Ok(with_builder(b, |kx| -> Result<(), KilnError> {
+                let dtype = numerics.float_dtype();
+                let mut loaded = Vec::new();
+                for i in 0..5 {
+                    loaded.push(kx.input::<2, Float>(args, i)?.load().cast(FloatDType::F32));
+                }
+                let token = Token {
+                    qkv: loaded[0],
+                    z: loaded[1],
+                    beta_input: loaded[2],
+                    decay_input: loaded[3],
+                    conv_state: loaded[4],
+                    params: load_params(kx, args)?,
+                };
+                let state_in = kx.input::<2, Float>(args, 9)?;
+                let (out, conv_out, state_out) = (
+                    kx.output::<2, Float>(args, 0)?,
+                    kx.output::<2, Float>(args, 1)?,
+                    kx.output::<2, Float>(args, 2)?,
+                );
+                let (next, gated) =
+                    step_token(kx, &token, &state_in, &state_out, eps, heads, numerics, options);
+                conv_out.store(next.cast(dtype));
+                out.store(gated.cast(dtype));
+                Ok(())
+            })??)
         })
 }
 
@@ -151,7 +152,6 @@ pub fn delta_batch(
     if !(1..=rows).contains(&slots) {
         return Err(KernelError::Shape(format!("{slots} slots on {rows} rows")));
     }
-    let dtype = numerics.dtype();
     let (conv_width, section) = (heads.conv_width(), heads.delta_value_width());
     let memory_rows = heads.memory_rows();
     let per_head = || OperandSpec::vmem(spec::f32([1, LANES]));
@@ -177,55 +177,58 @@ pub fn delta_batch(
         def = def.scratch(scratch);
     }
     def.build(move |b, args| {
-        let mut loaded = Vec::new();
-        for i in 0..4 {
-            let x = b.load(&args.input(i)?)?;
-            loaded.push(b.cast(x, DType::F32)?);
-        }
-        let inputs = RowInputs {
-            qkv: loaded[0],
-            z: loaded[1],
-            beta_input: loaded[2],
-            decay_input: loaded[3],
-            conv_weight: b.load(&args.input(4)?)?,
-            a_log: b.load(&args.input(5)?)?,
-            dt_bias: b.load(&args.input(6)?)?,
-            norm: b.load(&args.input(7)?)?,
-        };
-        let states = (args.hbm_output(1)?, args.hbm_output(2)?);
-        let scratch = RowScratch::take(args)?;
-        let out = delta_rows(b, &inputs, states, scratch, (heads, slots), eps, numerics)?;
-        let out = b.cast(out, dtype)?;
-        b.store(&args.output(0)?, out)
+        Ok(with_builder(b, |kx| -> Result<(), KilnError> {
+            let dtype = numerics.float_dtype();
+            let mut loaded = Vec::new();
+            for i in 0..4 {
+                loaded.push(kx.input::<2, Float>(args, i)?.load().cast(FloatDType::F32));
+            }
+            let inputs = RowInputs {
+                qkv: loaded[0],
+                z: loaded[1],
+                beta_input: loaded[2],
+                decay_input: loaded[3],
+                conv_weight: kx.input::<2, Float>(args, 4)?.load(),
+                a_log: kx.input::<2, Float>(args, 5)?.load(),
+                dt_bias: kx.input::<2, Float>(args, 6)?.load(),
+                norm: kx.input::<2, Float>(args, 7)?.load(),
+            };
+            let states = (kx.hbm_output::<2, Float>(args, 1)?, kx.hbm_output::<2, Float>(args, 2)?);
+            let scratch = RowScratch::take(kx, args)?;
+            let out = delta_rows(kx, &inputs, states, scratch, (heads, slots), eps, numerics);
+            kx.output::<2, Float>(args, 0)?.store(out.cast(dtype));
+            Ok(())
+        })??)
     })
 }
 
 /// What [`delta_rows`] reads: the projections of one token per row
 /// (`f32[rows, ...]`), and the layer's parameters as [`delta_step`] takes
 /// them (`conv_weight` `f32[ROWS, conv_width]`, the others `f32[1, 128]`).
-pub(super) struct RowInputs {
-    pub(super) qkv: Tile,
-    pub(super) z: Tile,
-    pub(super) beta_input: Tile,
-    pub(super) decay_input: Tile,
-    pub(super) conv_weight: Tile,
-    pub(super) a_log: Tile,
-    pub(super) dt_bias: Tile,
-    pub(super) norm: Tile,
+pub(super) struct RowInputs<'c> {
+    pub(super) qkv: Tile<'c, 2, Float>,
+    pub(super) z: Tile<'c, 2, Float>,
+    pub(super) beta_input: Tile<'c, 2, Float>,
+    pub(super) decay_input: Tile<'c, 2, Float>,
+    pub(super) conv_weight: Tile<'c, 2, Float>,
+    pub(super) a_log: Tile<'c, 2, Float>,
+    pub(super) dt_bias: Tile<'c, 2, Float>,
+    pub(super) norm: Tile<'c, 2, Float>,
 }
 
 /// The buffers [`delta_rows`] moves a slot's states through: one
 /// convolution state (`[ROWS, conv_width]` of the activations' type) and
 /// one memory (`f32[memory_rows, 128]`).
-pub(super) struct RowScratch {
-    pub(super) conv: VmemBuffer,
-    pub(super) memory: VmemBuffer,
-    pub(super) conv_semaphore: DmaSemaphore,
-    pub(super) memory_semaphore: DmaSemaphore,
+pub(super) struct RowScratch<'c> {
+    pub(super) conv: VmemBuf<'c, 2, Float>,
+    pub(super) memory: VmemBuf<'c, 2, Float>,
+    pub(super) conv_semaphore: DmaSem<'c>,
+    pub(super) memory_semaphore: DmaSem<'c>,
 }
 
 /// The scratch of [`RowScratch`], in its order, for `run_scoped`.
-pub(super) fn row_scratch(heads: Heads, numerics: Numerics) -> Vec<ScratchSpec> {
+pub(super) fn row_scratch(heads: Heads, numerics: Numerics) -> Vec<tpu_kernel::ScratchSpec> {
+    use tpu_kernel::ScratchSpec;
     vec![
         ScratchSpec::Vmem(numerics.spec([ROWS, heads.conv_width()])),
         ScratchSpec::Vmem(spec::f32([heads.memory_rows(), DELTA_HEAD_DIM])),
@@ -234,14 +237,14 @@ pub(super) fn row_scratch(heads: Heads, numerics: Numerics) -> Vec<ScratchSpec> 
     ]
 }
 
-impl RowScratch {
+impl<'c> RowScratch<'c> {
     /// The buffers of [`row_scratch`].
-    pub(super) fn take(scratch: &mut impl TakeScratch) -> Result<Self, KernelError> {
+    pub(super) fn take(kx: Kx<'c>, scratch: &mut impl TakeScratch) -> Result<Self, KernelError> {
         Ok(Self {
-            conv: scratch.vmem(0)?,
-            memory: scratch.vmem(1)?,
-            conv_semaphore: scratch.semaphore(2)?,
-            memory_semaphore: scratch.semaphore(3)?,
+            conv: kx.wrap_buffer(scratch.vmem(0)?),
+            memory: kx.wrap_buffer(scratch.vmem(1)?),
+            conv_semaphore: kx.wrap_semaphore(scratch.semaphore(2)?),
+            memory_semaphore: kx.wrap_semaphore(scratch.semaphore(3)?),
         })
     }
 }
@@ -252,110 +255,88 @@ impl RowScratch {
 /// `states.1`) are read from HBM, stepped as [`delta_step`] does, and
 /// written back. Returns the gated output (`f32[rows, value_width]`), zero on
 /// the rows past `slots`.
-pub(super) fn delta_rows(
-    b: &mut KernelBuilder<'_>,
-    inputs: &RowInputs,
-    (conv_hbm, memory_hbm): (HbmRef, HbmRef),
-    scratch: RowScratch,
+pub(super) fn delta_rows<'c>(
+    kx: Kx<'c>,
+    inputs: &RowInputs<'c>,
+    (conv_hbm, memory_hbm): (Hbm<'c, 2, Float>, Hbm<'c, 2, Float>),
+    scratch: RowScratch<'c>,
     (heads, slots): (Heads, i64),
     eps: f32,
     numerics: Numerics,
-) -> Result<Tile, KernelError> {
-    let raw = with_builder(b, |kx| -> Result<Option<Tile>, KilnError> {
-        let dtype = numerics.float_dtype();
-        let memory_rows = heads.memory_rows();
-        let section = heads.delta_value_width();
-        let wrap = |tile: Tile| kx.wrap::<2, Float>(tile);
-        let loaded = [inputs.qkv, inputs.z, inputs.beta_input, inputs.decay_input].map(wrap);
-        let (conv_weight, norm) = (wrap(inputs.conv_weight), wrap(inputs.norm));
-        let (a_log, dt_bias) = (wrap(inputs.a_log), wrap(inputs.dt_bias));
-        let rows = loaded[0].dims()[0];
-        let (conv_hbm, memory_hbm) =
-            (kx.wrap_hbm::<2, Float>(conv_hbm), kx.wrap_hbm::<2, Float>(memory_hbm));
-        let RowScratch { conv, memory, conv_semaphore, memory_semaphore } = scratch;
-        let mut conv_buffer = kx.wrap_buffer::<2, Float>(conv);
-        let mut memory_buffer = kx.wrap_buffer::<2, Float>(memory);
-        let (mut conv_sem, mut memory_sem) =
-            (kx.wrap_semaphore(conv_semaphore), kx.wrap_semaphore(memory_semaphore));
-        let out_rows = kx.iota([rows, section], 0);
-        let zero = kx.full([rows, section], FloatDType::F32, 0.0);
-        let out = kx.for_range(0, slots as i32, zero, |r, out| {
-            let conv_first = (r * ROWS as i32).multiple_of(ROWS as i32);
-            let conv_window = [Dim::ds(conv_first, ROWS), Dim::All];
-            let memory_first = (r * memory_rows as i32).multiple_of(ROWS as i32);
-            let memory_window = [Dim::ds(memory_first, memory_rows), Dim::All];
-            let conv_in = conv_buffer.copy_in(&conv_hbm.view::<2, _>(conv_window), &mut conv_sem);
-            let memory_in =
-                memory_buffer.copy_in(&memory_hbm.view::<2, _>(memory_window), &mut memory_sem);
-            conv_in.wait();
-            memory_in.wait();
-            let conv_state = conv_buffer.load().cast(FloatDType::F32);
-            // Row r, copied on every row, as `delta_step` takes it.
-            let copies = loaded.map(|x| {
-                let width = x.dims()[1];
-                pick_row_of(kx, x, r).broadcast_to([ROWS, width])
-            });
-            let params = (
-                a_log.broadcast_to([ROWS, LANES]).into_raw(),
-                dt_bias.broadcast_to([ROWS, LANES]).into_raw(),
-            );
-            let token = match (copies.map(TypedTile::into_raw), conv_state.into_raw(), params) {
-                (
-                    [Some(qkv), Some(z), Some(beta_input), Some(decay_input)],
-                    Some(conv_state),
-                    (Some(a_log), Some(dt_bias)),
-                ) => conv_weight.into_raw().zip(norm.into_raw()).map(|(conv_weight, norm)| {
-                    TokenInputs {
-                        qkv,
-                        z,
-                        beta_input,
-                        decay_input,
-                        conv_state,
-                        params: Params { conv_weight, a_log, dt_bias, norm },
-                    }
-                }),
-                _ => None,
-            };
-            let stepped = match (&token, memory_buffer.as_raw()) {
-                (Some(token), Some(memory)) => kx.raw(|b| {
-                    step_token(
-                        b,
-                        token,
-                        memory,
-                        memory,
-                        eps,
-                        heads,
-                        numerics,
-                        DeltaStepOptions::default(),
-                    )
-                }),
-                _ => None,
-            };
-            let Some((next, gated)) = stepped else { return out };
-            let next = kx.wrap::<2, Float>(next).cast(dtype);
-            conv_buffer.store(next);
-            let conv_out = conv_buffer.copy_out(&conv_hbm.view::<2, _>(conv_window), &mut conv_sem);
-            let memory_out =
-                memory_buffer.copy_out(&memory_hbm.view::<2, _>(memory_window), &mut memory_sem);
-            conv_out.wait();
-            memory_out.wait();
-            let gated = kx.wrap::<2, Float>(gated).slice([0, 0], [1, section]);
-            let gated = gated.broadcast_to([rows, section]);
-            let own = r.broadcast_like(out_rows);
-            let is_own = out_rows.eq_tile(own);
-            is_own.select(gated, out)
+) -> Tile<'c, 2, Float> {
+    let dtype = numerics.float_dtype();
+    let memory_rows = heads.memory_rows();
+    let section = heads.delta_value_width();
+    let loaded = [inputs.qkv, inputs.z, inputs.beta_input, inputs.decay_input];
+    let rows = loaded[0].dims()[0];
+    let (conv_weight, norm) = (inputs.conv_weight, inputs.norm);
+    let (a_log, dt_bias) = (inputs.a_log, inputs.dt_bias);
+    let RowScratch {
+        conv: mut conv_buffer,
+        memory: mut memory_buffer,
+        conv_semaphore: mut conv_sem,
+        memory_semaphore: mut memory_sem,
+    } = scratch;
+    let out_rows = kx.iota([rows, section], 0);
+    let zero = kx.full([rows, section], FloatDType::F32, 0.0);
+    kx.for_range(0, slots as i32, zero, |r, out| {
+        let conv_first = (r * ROWS as i32).multiple_of(ROWS as i32);
+        let conv_window = [Dim::ds(conv_first, ROWS), Dim::All];
+        let memory_first = (r * memory_rows as i32).multiple_of(ROWS as i32);
+        let memory_window = [Dim::ds(memory_first, memory_rows), Dim::All];
+        let conv_in = conv_buffer.copy_in(&conv_hbm.view::<2, _>(conv_window), &mut conv_sem);
+        let memory_in =
+            memory_buffer.copy_in(&memory_hbm.view::<2, _>(memory_window), &mut memory_sem);
+        conv_in.wait();
+        memory_in.wait();
+        let conv_state = conv_buffer.load().cast(FloatDType::F32);
+        // Row r, copied on every row, as `delta_step` takes it.
+        let copies = loaded.map(|x| {
+            let width = x.dims()[1];
+            pick_row_of(kx, x, r).broadcast_to([ROWS, width])
         });
-        Ok(out.into_raw())
-    })??;
-    raw.ok_or_else(|| KernelError::Shape("a tile was refused".to_owned()))
+        let token = Token {
+            qkv: copies[0],
+            z: copies[1],
+            beta_input: copies[2],
+            decay_input: copies[3],
+            conv_state,
+            params: Params {
+                conv_weight,
+                a_log: a_log.broadcast_to([ROWS, LANES]),
+                dt_bias: dt_bias.broadcast_to([ROWS, LANES]),
+                norm,
+            },
+        };
+        let (next, gated) = step_token(
+            kx,
+            &token,
+            &memory_buffer,
+            &memory_buffer,
+            eps,
+            heads,
+            numerics,
+            DeltaStepOptions::default(),
+        );
+        conv_buffer.store(next.cast(dtype));
+        let conv_out = conv_buffer.copy_out(&conv_hbm.view::<2, _>(conv_window), &mut conv_sem);
+        let memory_out =
+            memory_buffer.copy_out(&memory_hbm.view::<2, _>(memory_window), &mut memory_sem);
+        conv_out.wait();
+        memory_out.wait();
+        let gated = gated.slice([0, 0], [1, section]).broadcast_to([rows, section]);
+        let own = r.broadcast_like(out_rows);
+        let is_own = out_rows.eq_tile(own);
+        is_own.select(gated, out)
+    })
 }
 
 /// Row `r` of `x`, as a `[1, width]` tile; zeros when `x` has no such row.
 pub(super) fn pick_row_of<'c>(
     kx: Kx<'c>,
-    x: TypedTile<'c, 2, Float>,
-    r: TypedScalar<'c, Int>,
-) -> TypedTile<'c, 2, Float> {
+    x: Tile<'c, 2, Float>,
+    r: Scalar<'c, Int>,
+) -> Tile<'c, 2, Float> {
     let rows = kx.iota(x.dims(), 0);
     let wanted = r.broadcast_like(rows);
     let is_row = rows.eq_tile(wanted);
@@ -365,35 +346,37 @@ pub(super) fn pick_row_of<'c>(
 
 /// The parameters of a DeltaNet layer, as tiles: taps by row, and the
 /// per-head vectors (`a_log`, `dt_bias` copied on [`ROWS`] rows).
-struct Params {
-    conv_weight: Tile,
-    a_log: Tile,
-    dt_bias: Tile,
-    norm: Tile,
+#[derive(Clone, Copy)]
+struct Params<'c> {
+    conv_weight: Tile<'c, 2, Float>,
+    a_log: Tile<'c, 2, Float>,
+    dt_bias: Tile<'c, 2, Float>,
+    norm: Tile<'c, 2, Float>,
 }
 
 /// Inputs 5 to 8 of [`delta_step`].
-fn load_params(b: &mut KernelBuilder<'_>, args: &tpu_kernel::Args) -> Result<Params, KernelError> {
-    let conv_weight = b.load(&args.input(5)?)?;
-    let a_log = b.load(&args.input(6)?)?;
-    let dt_bias = b.load(&args.input(7)?)?;
+fn load_params<'c>(kx: Kx<'c>, args: &tpu_kernel::Args) -> Result<Params<'c>, KilnError> {
+    let conv_weight = kx.input::<2, Float>(args, 5)?.load();
+    let a_log = kx.input::<2, Float>(args, 6)?.load();
+    let dt_bias = kx.input::<2, Float>(args, 7)?.load();
     Ok(Params {
         conv_weight,
-        a_log: b.broadcast_to(a_log, &[ROWS, LANES])?,
-        dt_bias: b.broadcast_to(dt_bias, &[ROWS, LANES])?,
-        norm: b.load(&args.input(8)?)?,
+        a_log: a_log.broadcast_to([ROWS, LANES]),
+        dt_bias: dt_bias.broadcast_to([ROWS, LANES]),
+        norm: kx.input::<2, Float>(args, 8)?.load(),
     })
 }
 
 /// One token of Gated DeltaNet, as `f32[ROWS, ...]` tiles with the token on
 /// every row.
-struct TokenInputs {
-    qkv: Tile,
-    z: Tile,
-    beta_input: Tile,
-    decay_input: Tile,
-    conv_state: Tile,
-    params: Params,
+#[derive(Clone, Copy)]
+struct Token<'c> {
+    qkv: Tile<'c, 2, Float>,
+    z: Tile<'c, 2, Float>,
+    beta_input: Tile<'c, 2, Float>,
+    decay_input: Tile<'c, 2, Float>,
+    conv_state: Tile<'c, 2, Float>,
+    params: Params<'c>,
 }
 
 /// The step of one token: returns the new convolution state and the gated
@@ -401,73 +384,65 @@ struct TokenInputs {
 /// `state_in` and written to `state_out` (which may be the same buffer),
 /// head by head.
 #[allow(clippy::too_many_arguments)] // Explicit recurrence operands and checkpoint arithmetic policy.
-fn step_token(
-    b: &mut KernelBuilder<'_>,
-    token: &TokenInputs,
-    state_in: &impl Window,
-    state_out: &impl Window,
+fn step_token<'c>(
+    kx: Kx<'c>,
+    token: &Token<'c>,
+    state_in: &impl Rows<'c>,
+    state_out: &impl Rows<'c>,
     eps: f32,
     heads: Heads,
     numerics: Numerics,
     options: DeltaStepOptions,
-) -> Result<(Tile, Tile), KernelError> {
-    let TokenInputs { qkv, z, beta_input, decay_input, conv_state, .. } = *token;
+) -> (Tile<'c, 2, Float>, Tile<'c, 2, Float>) {
+    let Token { qkv, z, beta_input, decay_input, conv_state, .. } = *token;
     let Params { conv_weight, a_log, dt_bias, norm } = token.params;
 
     // Causal convolution: tap `j` sees the input `3 - j` steps ago.
-    let mut sum = {
-        let tap = row(b, conv_weight, 3)?;
-        b.mul(tap, qkv)?
-    };
+    let mut sum = row_of(kx, conv_weight, 3) * qkv;
     for j in 0..CONV_TAPS - 1 {
-        let (tap, input) = (row(b, conv_weight, j)?, row(b, conv_state, j)?);
-        let product = b.mul(tap, input)?;
-        sum = b.add(sum, product)?;
+        let (tap, input) = (row_of(kx, conv_weight, j), row_of(kx, conv_state, j));
+        sum += tap * input;
     }
-    let round = |b: &mut KernelBuilder<'_>, x: Tile| -> Result<Tile, KernelError> {
+    let round = |x: Tile<'c, 2, Float>| {
         if options.checkpoint_rounding {
-            let x = b.cast(x, numerics.dtype())?;
-            b.cast(x, DType::F32)
+            x.cast(numerics.float_dtype()).cast(FloatDType::F32)
         } else {
-            Ok(x)
+            x
         }
     };
-    let sum = round(b, sum)?;
-    let y = silu(b, sum)?;
-    let y = round(b, y)?;
+    let sum = round(sum);
+    let y = silu_tile(sum);
+    let y = round(y);
 
     // The state keeps the three last inputs, the current one last.
-    let rows = b.iota(&[ROWS, heads.conv_width()], 0)?;
+    let rows = kx.iota([ROWS, heads.conv_width()], 0);
     let mut next = qkv;
     for j in (0..CONV_TAPS - 2).rev() {
-        let older = row(b, conv_state, j + 1)?;
-        let index = b.splat(j as f64, rows)?;
-        let is_row = b.compare_tiles(rows, Comparison::Eq, index)?;
-        next = b.select_tiles(is_row, older, next)?;
+        let older = row_of(kx, conv_state, j + 1);
+        let index = rows.splat(j as f64);
+        let is_row = rows.eq_tile(index);
+        next = is_row.select(older, next);
     }
 
     // Per-head decay `g` and `beta`, for all heads at once.
     let decay = {
-        let sum = b.add(decay_input, dt_bias)?;
-        let threshold = b.splat(SOFTPLUS_THRESHOLD, sum)?;
-        let large = b.compare_tiles(sum, Comparison::Gt, threshold)?;
-        let exp = b.exp(sum)?;
-        let one = b.splat(1.0, sum)?;
-        let log = b.add(one, exp)?;
-        let log = b.log(log)?;
-        let softplus = b.select_tiles(large, sum, log)?;
-        let rate = b.exp(a_log)?;
-        let rate = b.neg(rate)?;
-        b.mul(rate, softplus)?
+        let sum = decay_input + dt_bias;
+        let threshold = sum.splat(SOFTPLUS_THRESHOLD);
+        let large = sum.gt(threshold);
+        let exp = sum.exp();
+        let one = sum.splat(1.0);
+        let log = (one + exp).ln();
+        let softplus = large.select(sum, log);
+        let rate = -a_log.exp();
+        rate * softplus
     };
-    let decay = b.exp(decay)?;
-    let beta = sigmoid(b, beta_input)?;
-    let beta = round(b, beta)?;
+    let decay = decay.exp();
+    let beta = round(sigmoid_tile(beta_input));
 
-    let lanes = b.iota(&[ROWS, LANES], 1)?;
-    let token_rows = b.iota(&[ROWS, DELTA_HEAD_DIM], 0)?;
-    let zero_row = b.full(&[ROWS, DELTA_HEAD_DIM], DType::S32, 0.0)?;
-    let is_token = b.compare_tiles(token_rows, Comparison::Eq, zero_row)?;
+    let lanes = kx.iota([ROWS, LANES], 1);
+    let token_rows = kx.iota([ROWS, DELTA_HEAD_DIM], 0);
+    let zero_row = kx.full([ROWS, DELTA_HEAD_DIM], IntDType::S32, 0.0);
+    let is_token = token_rows.eq_tile(zero_row);
 
     let precise = DotOptions { precision: Some(STATE_PRECISION), ..DotOptions::default() };
     let outer = DotOptions { transpose_lhs: true, ..precise };
@@ -478,56 +453,52 @@ fn step_token(
     let mut keys = Vec::new();
     for kh in 0..heads.delta_keys {
         let column = kh * DELTA_HEAD_DIM;
-        let q = b.slice(y, &[0, column], &[ROWS, DELTA_HEAD_DIM])?;
-        let k = b.slice(y, &[0, key_width + column], &[ROWS, DELTA_HEAD_DIM])?;
-        let q = l2_normalize(b, q)?;
-        let q_scale = b.splat(1.0 / (DELTA_HEAD_DIM as f64).sqrt(), q)?;
-        let q = b.mul(q, q_scale)?;
-        keys.push((q, l2_normalize(b, k)?));
+        let q = y.slice([0, column], [ROWS, DELTA_HEAD_DIM]);
+        let k = y.slice([0, key_width + column], [ROWS, DELTA_HEAD_DIM]);
+        let q = l2_normalize(q);
+        let q_scale = q.splat(1.0 / (DELTA_HEAD_DIM as f64).sqrt());
+        let q = q * q_scale;
+        keys.push((q, l2_normalize(k)));
     }
     let mut outputs = Vec::new();
     for h in 0..heads.delta_values {
         let column = h * DELTA_HEAD_DIM;
         let (q, k) = keys[(h / ratio) as usize];
-        let v = b.slice(y, &[0, 2 * key_width + column], &[ROWS, DELTA_HEAD_DIM])?;
+        let v = y.slice([0, 2 * key_width + column], [ROWS, DELTA_HEAD_DIM]);
 
-        let decay_h = lane(b, decay, lanes, h)?;
-        let beta_h = lane(b, beta, lanes, h)?;
-        let rows_of_head = [Ix::ds(column as i32, DELTA_HEAD_DIM), Ix::All];
-        let state = b.load(&state_in.window(rows_of_head))?;
-        let decay_state = b.broadcast_to(decay_h, &[DELTA_HEAD_DIM, DELTA_HEAD_DIM])?;
-        let state = b.mul(state, decay_state)?;
-        let recalled = b.dot_with(k, state, precise)?;
-        let error = b.sub(v, recalled)?;
-        let beta_h = b.broadcast_to(beta_h, &[ROWS, DELTA_HEAD_DIM])?;
-        let error = b.mul(error, beta_h)?;
-        let zero = b.splat(0.0, k)?;
-        let k_token = b.select_tiles(is_token, k, zero)?;
-        let update = b.dot_with(k_token, error, outer)?;
-        let state = b.add(state, update)?;
-        b.store(&state_out.window(rows_of_head), state)?;
-        let attended = b.dot_with(q, state, precise)?;
-        let attended = round(b, attended)?;
+        let decay_h = lane(decay, lanes, h);
+        let beta_h = lane(beta, lanes, h);
+        let rows_of_head = [Dim::ds(column as i32, DELTA_HEAD_DIM), Dim::All];
+        let state = state_in.load_rows(rows_of_head);
+        let decay_state = decay_h.broadcast_to([DELTA_HEAD_DIM, DELTA_HEAD_DIM]);
+        let state = state * decay_state;
+        let recalled = k.dot_with(state, precise);
+        let error = v - recalled;
+        let beta_h = beta_h.broadcast_to([ROWS, DELTA_HEAD_DIM]);
+        let error = error * beta_h;
+        let zero = k.splat(0.0);
+        let k_token = is_token.select(k, zero);
+        let update = k_token.dot_with(error, outer);
+        let state = state + update;
+        state_out.store_rows(rows_of_head, state);
+        let attended = round(q.dot_with(state, precise));
 
         // Gated RMS norm.
-        let squares = b.mul(attended, attended)?;
-        let sum = b.reduce_sum(squares, 1)?;
-        let width = b.splat(DELTA_HEAD_DIM as f64, sum)?;
-        let mean = b.div(sum, width)?;
-        let eps = b.splat(f64::from(eps), mean)?;
-        let variance = b.add(mean, eps)?;
-        let inv_rms = b.rsqrt(variance)?;
-        let inv_rms = b.broadcast_to(inv_rms, &[ROWS, DELTA_HEAD_DIM])?;
-        let scale = b.broadcast_to(norm, &[ROWS, DELTA_HEAD_DIM])?;
-        let normalized = b.mul(attended, inv_rms)?;
-        let normalized = round(b, normalized)?;
-        let normalized = b.mul(normalized, scale)?;
-        let normalized = round(b, normalized)?;
-        let gate = b.slice(z, &[0, column], &[ROWS, DELTA_HEAD_DIM])?;
-        let gate = if options.sigmoid_gate { sigmoid(b, gate)? } else { silu(b, gate)? };
-        outputs.push(b.mul(normalized, gate)?);
+        let squares = attended * attended;
+        let sum = squares.sum(1);
+        let width = sum.splat(DELTA_HEAD_DIM as f64);
+        let mean = sum / width;
+        let eps = mean.splat(f64::from(eps));
+        let variance = mean + eps;
+        let inv_rms = variance.rsqrt().broadcast_to([ROWS, DELTA_HEAD_DIM]);
+        let scale = norm.broadcast_to([ROWS, DELTA_HEAD_DIM]);
+        let normalized = round(attended * inv_rms);
+        let normalized = round(normalized * scale);
+        let gate = z.slice([0, column], [ROWS, DELTA_HEAD_DIM]);
+        let gate = if options.sigmoid_gate { sigmoid_tile(gate) } else { silu_tile(gate) };
+        outputs.push(normalized * gate);
     }
-    Ok((next, b.concatenate(&outputs, 1)?))
+    (next, kx.concat(&outputs, 1))
 }
 
 /// Tokens of a [`delta_chunk`]: one lane tile, so that the token-by-token
@@ -556,7 +527,6 @@ pub const DELTA_CHUNK: i64 = 128;
 pub fn delta_chunk(heads: Heads, eps: f32, numerics: Numerics) -> Result<Kernel, KernelError> {
     check_heads(heads)?;
     let c = DELTA_CHUNK;
-    let dtype = numerics.dtype();
     let (conv_width, section) = (heads.conv_width(), heads.delta_value_width());
     let per_head = || OperandSpec::vmem(spec::f32([1, LANES]));
     let conv = || OperandSpec::vmem(numerics.spec([ROWS, conv_width]));
@@ -579,191 +549,188 @@ pub fn delta_chunk(heads: Heads, eps: f32, numerics: Numerics) -> Result<Kernel,
         .output(conv())
         .output(memory())
         .build(move |b, args| {
-            let prefetch = args.prefetch(0)?;
-            let count = b.smem_load(&prefetch, &[0.into()])?;
-            let (qkv, z) = (args.input(0)?, args.input(1)?);
-            let beta_input = b.load(&args.input(2)?)?;
-            let beta_input = b.cast(beta_input, DType::F32)?;
-            let decay_input = b.load(&args.input(3)?)?;
-            let decay_input = b.cast(decay_input, DType::F32)?;
-            let (conv_state, conv_weight) = (args.input(4)?, args.input(5)?);
-            let a_log = b.load(&args.input(6)?)?;
-            let a_log = b.broadcast_to(a_log, &[c, LANES])?;
-            let dt_bias = b.load(&args.input(7)?)?;
-            let dt_bias = b.broadcast_to(dt_bias, &[c, LANES])?;
-            let norm = b.load(&args.input(8)?)?;
-            let state_in = args.input(9)?;
-            let (out, conv_out, state_out) = (args.output(0)?, args.output(1)?, args.output(2)?);
+            Ok(with_builder(b, |kx| -> Result<(), KilnError> {
+                let dtype = numerics.float_dtype();
+                let count = kx.prefetch::<1, Int>(args, 0)?.load([0.into()]);
+                let (qkv, z) = (kx.input::<2, Float>(args, 0)?, kx.input::<2, Float>(args, 1)?);
+                let beta_input = kx.input::<2, Float>(args, 2)?.load().cast(FloatDType::F32);
+                let decay_input = kx.input::<2, Float>(args, 3)?.load().cast(FloatDType::F32);
+                let (conv_state, conv_weight) =
+                    (kx.input::<2, Float>(args, 4)?, kx.input::<2, Float>(args, 5)?);
+                let a_log = kx.input::<2, Float>(args, 6)?.load().broadcast_to([c, LANES]);
+                let dt_bias = kx.input::<2, Float>(args, 7)?.load().broadcast_to([c, LANES]);
+                let norm = kx.input::<2, Float>(args, 8)?.load();
+                let state_in = kx.input::<2, Float>(args, 9)?;
+                let (out, conv_out, state_out) = (
+                    kx.output::<2, Float>(args, 0)?,
+                    kx.output::<2, Float>(args, 1)?,
+                    kx.output::<2, Float>(args, 2)?,
+                );
 
-            let rows = b.iota(&[c, LANES], 0)?;
-            let columns = b.iota(&[c, LANES], 1)?;
-            let counts = b.broadcast(count, rows)?;
-            let valid = b.compare_tiles(rows, Comparison::Lt, counts)?;
-            let state_rows = b.iota(&[ROWS, LANES], 0)?;
-            let three = b.splat(3.0, state_rows)?;
-            let kept_state_rows = b.compare_tiles(state_rows, Comparison::Lt, three)?;
-            let lower = b.compare_tiles(rows, Comparison::Ge, columns)?;
-            let strictly_lower = b.compare_tiles(rows, Comparison::Gt, columns)?;
-            let diagonal = b.compare_tiles(rows, Comparison::Eq, columns)?;
-            let one = b.full(&[c, LANES], DType::F32, 1.0)?;
-            let zero = b.full(&[c, LANES], DType::F32, 0.0)?;
-            let identity = b.select_tiles(diagonal, one, zero)?;
-            let ones_lower = b.select_tiles(lower, one, zero)?;
+                let rows = kx.iota([c, LANES], 0);
+                let columns = kx.iota([c, LANES], 1);
+                let counts = count.broadcast_like(rows);
+                let valid = rows.lt(counts);
+                let state_rows = kx.iota([ROWS, LANES], 0);
+                let three = state_rows.splat(3.0);
+                let kept_state_rows = state_rows.lt(three);
+                let lower = rows.ge(columns);
+                let strictly_lower = rows.gt(columns);
+                let diagonal = rows.eq_tile(columns);
+                let one = kx.full([c, LANES], FloatDType::F32, 1.0);
+                let zero = kx.full([c, LANES], FloatDType::F32, 0.0);
+                let identity = diagonal.select(one, zero);
+                let ones_lower = lower.select(one, zero);
 
-            // Per-token log decay `g` and `beta`, all heads at once; padding
-            // rows neither decay nor write.
-            let g = {
-                let sum = b.add(decay_input, dt_bias)?;
-                let threshold = b.splat(SOFTPLUS_THRESHOLD, sum)?;
-                let large = b.compare_tiles(sum, Comparison::Gt, threshold)?;
-                let exp = b.exp(sum)?;
-                let log = b.add(one, exp)?;
-                let log = b.log(log)?;
-                let softplus = b.select_tiles(large, sum, log)?;
-                let rate = b.exp(a_log)?;
-                let rate = b.neg(rate)?;
-                let g = b.mul(rate, softplus)?;
-                b.select_tiles(valid, g, zero)?
-            };
-            let beta = sigmoid(b, beta_input)?;
-            let beta = b.select_tiles(valid, beta, zero)?;
+                // Per-token log decay `g` and `beta`, all heads at once; padding
+                // rows neither decay nor write.
+                let g = {
+                    let sum = decay_input + dt_bias;
+                    let threshold = sum.splat(SOFTPLUS_THRESHOLD);
+                    let large = sum.gt(threshold);
+                    let exp = sum.exp();
+                    let log = (one + exp).ln();
+                    let softplus = large.select(sum, log);
+                    let rate = -a_log.exp();
+                    let g = rate * softplus;
+                    valid.select(g, zero)
+                };
+                let beta = valid.select(sigmoid_tile(beta_input), zero);
 
-            let precise = DotOptions { precision: Some(STATE_PRECISION), ..DotOptions::default() };
-            let by_transpose = DotOptions { transpose_rhs: true, ..precise };
-            let transposed_lhs = DotOptions { transpose_lhs: true, ..precise };
-            let levels = inverse_levels(b, rows, columns, c)?;
-            // The causal convolution of one column window of the stream, and
-            // its part of the new convolution state.
-            let convolved = |b: &mut KernelBuilder<'_>, column: i64| -> Result<Tile, KernelError> {
-                let window = [Ix::All, Ix::ds(column as i32, LANES)];
-                let x = b.load(&qkv.at(window))?;
-                let x = b.cast(x, DType::F32)?;
-                let previous = b.load(&conv_state.at(window))?;
-                let previous = b.cast(previous, DType::F32)?;
-                let taps = b.load(&conv_weight.at(window))?;
-                let next = next_conv_state(b, x, previous, kept_state_rows, state_rows, count)?;
-                let next = b.cast(next, dtype)?;
-                b.store(&conv_out.at(window), next)?;
-                convolve(b, x, previous, taps, rows, c)
-            };
-            let key_width = heads.delta_key_width();
-            let ratio = heads.delta_values / heads.delta_keys;
-            let mut shared: Option<(Tile, Tile)> = None;
-            for h in 0..heads.delta_values {
-                // A key head's queries and keys, convolved and normalized
-                // once for the `ratio` value heads that share them.
-                if h % ratio == 0 {
-                    let kh = h / ratio;
-                    let q = convolved(b, kh * DELTA_HEAD_DIM)?;
-                    let k = convolved(b, key_width + kh * DELTA_HEAD_DIM)?;
-                    let q = l2_normalize_rows(b, q, c)?;
-                    let q_scale = b.splat(1.0 / (DELTA_HEAD_DIM as f64).sqrt(), q)?;
-                    shared = Some((b.mul(q, q_scale)?, l2_normalize_rows(b, k, c)?));
+                let precise =
+                    DotOptions { precision: Some(STATE_PRECISION), ..DotOptions::default() };
+                let by_transpose = DotOptions { transpose_rhs: true, ..precise };
+                let transposed_lhs = DotOptions { transpose_lhs: true, ..precise };
+                let levels = inverse_levels(kx, rows, columns, c);
+                // The causal convolution of one column window of the stream, and
+                // its part of the new convolution state.
+                let convolved = |column: i64| -> Tile<'_, 2, Float> {
+                    let window = [Dim::All, Dim::ds(column as i32, LANES)];
+                    let x = qkv.load_at(window).cast(FloatDType::F32);
+                    let previous = conv_state.load_at(window).cast(FloatDType::F32);
+                    let taps = conv_weight.load_at(window);
+                    let next = next_conv_state(kx, x, previous, kept_state_rows, state_rows, count);
+                    conv_out.store_at(window, next.cast(dtype));
+                    convolve(kx, x, previous, taps, rows, c)
+                };
+                let key_width = heads.delta_key_width();
+                let ratio = heads.delta_values / heads.delta_keys;
+                let mut shared: Option<(Tile<'_, 2, Float>, Tile<'_, 2, Float>)> = None;
+                for h in 0..heads.delta_values {
+                    // A key head's queries and keys, convolved and normalized
+                    // once for the `ratio` value heads that share them.
+                    if h % ratio == 0 {
+                        let kh = h / ratio;
+                        let q = convolved(kh * DELTA_HEAD_DIM);
+                        let k = convolved(key_width + kh * DELTA_HEAD_DIM);
+                        let q = l2_normalize_rows(q, c);
+                        let q_scale = q.splat(1.0 / (DELTA_HEAD_DIM as f64).sqrt());
+                        shared = Some((q * q_scale, l2_normalize_rows(k, c)));
+                    }
+                    let Some((q, k)) = shared else {
+                        kx.fail(KilnError::Kernel(KernelError::Shape("no key head".to_owned())));
+                        continue;
+                    };
+                    let v = convolved(2 * key_width + h * DELTA_HEAD_DIM);
+
+                    let g_h = lane_column(g, columns, h, c);
+                    let beta_h = lane_column(beta, columns, h, c);
+                    // Cumulative log decay within the chunk, every lane equal.
+                    let cumulative = ones_lower.dot_with(g_h, precise);
+                    let cumulative_row = cumulative.transpose();
+                    // decay[i, j] = exp(G_i - G_j) for j <= i, 0 above.
+                    let difference = cumulative - cumulative_row;
+                    let difference = lower.select(difference, zero);
+                    let decay = difference.exp();
+                    let decay = lower.select(decay, zero);
+
+                    let k_beta = k * beta_h;
+                    let v_beta = v * beta_h;
+                    // A = -(k_beta k^T * decay), strictly lower: the in-chunk
+                    // interactions the delta rule resolves.
+                    let interactions = k_beta.dot_with(k, by_transpose);
+                    let interactions = interactions * decay;
+                    let interactions = -interactions;
+                    let a = strictly_lower.select(interactions, zero);
+                    let inverse = unit_lower_inverse(a, &levels, identity, precise);
+                    let corrected_values = inverse.dot_with(v_beta, precise);
+                    let growth = cumulative.exp();
+                    let decayed_keys = k_beta * growth;
+                    let cumulative_keys = inverse.dot_with(decayed_keys, precise);
+
+                    let head_rows =
+                        [Dim::ds((h * DELTA_HEAD_DIM) as i32, DELTA_HEAD_DIM), Dim::All];
+                    let state = state_in.load_at(head_rows);
+                    let recalled = cumulative_keys.dot_with(state, precise);
+                    let new_values = corrected_values - recalled;
+                    let scores = q.dot_with(k, by_transpose);
+                    let scores = scores * decay;
+                    let scores = lower.select(scores, zero);
+                    let decayed_queries = q * growth;
+                    let from_state = decayed_queries.dot_with(state, precise);
+                    let within = scores.dot_with(new_values, precise);
+                    let attended = from_state + within;
+
+                    // The state after the chunk.
+                    let total = cumulative.slice([c - 1, 0], [1, LANES]);
+                    let total = total.broadcast_to([c, LANES]);
+                    let remaining = (total - cumulative).exp();
+                    let weighted_keys = k * remaining;
+                    let update = weighted_keys.dot_with(new_values, transposed_lhs);
+                    let total_decay = total.slice([0, 0], [1, LANES]).exp();
+                    // Every lane holds the same total.
+                    let total_decay = total_decay.broadcast_to([LANES, LANES]);
+                    let state = state * total_decay;
+                    let state = state + update;
+                    state_out.store_at(head_rows, state);
+
+                    // Gated RMS norm.
+                    let column = h * DELTA_HEAD_DIM;
+                    let window = [Dim::All, Dim::ds(column as i32, DELTA_HEAD_DIM)];
+                    let squares = attended * attended;
+                    let sum = squares.sum(1);
+                    let width = sum.splat(DELTA_HEAD_DIM as f64);
+                    let mean = sum / width;
+                    let eps = mean.splat(f64::from(eps));
+                    let variance = mean + eps;
+                    let inv_rms = variance.rsqrt().broadcast_to([c, DELTA_HEAD_DIM]);
+                    let scale = norm.broadcast_to([c, DELTA_HEAD_DIM]);
+                    let normalized = attended * inv_rms;
+                    let normalized = normalized * scale;
+                    let gate = silu_tile(z.load_at(window).cast(FloatDType::F32));
+                    let gated = (normalized * gate).cast(dtype);
+                    out.store_at(window, gated);
                 }
-                let (q, k) = shared.ok_or_else(|| KernelError::Shape("no key head".to_owned()))?;
-                let v = convolved(b, 2 * key_width + h * DELTA_HEAD_DIM)?;
-
-                let g_h = lane_column(b, g, columns, h, c)?;
-                let beta_h = lane_column(b, beta, columns, h, c)?;
-                // Cumulative log decay within the chunk, every lane equal.
-                let cumulative = b.dot_with(ones_lower, g_h, precise)?;
-                let cumulative_row = b.transpose(cumulative)?;
-                // decay[i, j] = exp(G_i - G_j) for j <= i, 0 above.
-                let difference = b.sub(cumulative, cumulative_row)?;
-                let difference = b.select_tiles(lower, difference, zero)?;
-                let decay = b.exp(difference)?;
-                let decay = b.select_tiles(lower, decay, zero)?;
-
-                let k_beta = b.mul(k, beta_h)?;
-                let v_beta = b.mul(v, beta_h)?;
-                // A = -(k_beta k^T * decay), strictly lower: the in-chunk
-                // interactions the delta rule resolves.
-                let interactions = b.dot_with(k_beta, k, by_transpose)?;
-                let interactions = b.mul(interactions, decay)?;
-                let interactions = b.neg(interactions)?;
-                let a = b.select_tiles(strictly_lower, interactions, zero)?;
-                let inverse = unit_lower_inverse(b, a, &levels, identity, precise)?;
-                let corrected_values = b.dot_with(inverse, v_beta, precise)?;
-                let growth = b.exp(cumulative)?;
-                let decayed_keys = b.mul(k_beta, growth)?;
-                let cumulative_keys = b.dot_with(inverse, decayed_keys, precise)?;
-
-                let head_rows = [Ix::ds((h * DELTA_HEAD_DIM) as i32, DELTA_HEAD_DIM), Ix::All];
-                let state = b.load(&state_in.at(head_rows))?;
-                let recalled = b.dot_with(cumulative_keys, state, precise)?;
-                let new_values = b.sub(corrected_values, recalled)?;
-                let scores = b.dot_with(q, k, by_transpose)?;
-                let scores = b.mul(scores, decay)?;
-                let scores = b.select_tiles(lower, scores, zero)?;
-                let decayed_queries = b.mul(q, growth)?;
-                let from_state = b.dot_with(decayed_queries, state, precise)?;
-                let within = b.dot_with(scores, new_values, precise)?;
-                let attended = b.add(from_state, within)?;
-
-                // The state after the chunk.
-                let total = b.slice(cumulative, &[c - 1, 0], &[1, LANES])?;
-                let total = b.broadcast_to(total, &[c, LANES])?;
-                let remaining = b.sub(total, cumulative)?;
-                let remaining = b.exp(remaining)?;
-                let weighted_keys = b.mul(k, remaining)?;
-                let update = b.dot_with(weighted_keys, new_values, transposed_lhs)?;
-                let total_decay = b.slice(total, &[0, 0], &[1, LANES])?;
-                let total_decay = b.exp(total_decay)?;
-                // Every lane holds the same total.
-                let total_decay = b.broadcast_to(total_decay, &[LANES, LANES])?;
-                let state = b.mul(state, total_decay)?;
-                let state = b.add(state, update)?;
-                b.store(&state_out.at(head_rows), state)?;
-
-                // Gated RMS norm.
-                let column = h * DELTA_HEAD_DIM;
-                let window = [Ix::All, Ix::ds(column as i32, DELTA_HEAD_DIM)];
-                let squares = b.mul(attended, attended)?;
-                let sum = b.reduce_sum(squares, 1)?;
-                let width = b.splat(DELTA_HEAD_DIM as f64, sum)?;
-                let mean = b.div(sum, width)?;
-                let eps = b.splat(f64::from(eps), mean)?;
-                let variance = b.add(mean, eps)?;
-                let inv_rms = b.rsqrt(variance)?;
-                let inv_rms = b.broadcast_to(inv_rms, &[c, DELTA_HEAD_DIM])?;
-                let scale = b.broadcast_to(norm, &[c, DELTA_HEAD_DIM])?;
-                let normalized = b.mul(attended, inv_rms)?;
-                let normalized = b.mul(normalized, scale)?;
-                let gate = b.load(&z.at(window))?;
-                let gate = b.cast(gate, DType::F32)?;
-                let gate = silu(b, gate)?;
-                let gated = b.mul(normalized, gate)?;
-                let gated = b.cast(gated, dtype)?;
-                b.store(&out.at(window), gated)?;
-            }
-            Ok(())
+                Ok(())
+            })??)
         })
 }
 
 /// For each block size `s = 1, 2, 4, ..., c / 2`, the positions `(i, j)`
 /// where row `i` lies in the second `s`-block of a `2s`-block and column `j`
 /// in its first: where [`unit_lower_inverse`] joins two inverted blocks.
-fn inverse_levels(
-    b: &mut KernelBuilder<'_>,
-    rows: Tile,
-    columns: Tile,
+fn inverse_levels<'c>(
+    kx: Kx<'c>,
+    rows: Tile<'c, 2, Int>,
+    columns: Tile<'c, 2, Int>,
     c: i64,
-) -> Result<Vec<tpu_kernel::Mask>, KernelError> {
+) -> Vec<Tile<'c, 2, Mask>> {
+    let _ = kx;
     let mut levels = Vec::new();
-    let one = b.splat(1.0, rows)?;
+    let one = rows.splat(1.0);
     let mut shift = 0;
     while (1 << shift) < c {
-        let amount = b.splat(f64::from(shift), rows)?;
-        let row_block = b.shift_right(rows, amount)?;
-        let column_block = b.shift_right(columns, amount)?;
-        let parity = b.bit_and(row_block, one)?;
-        let second = b.compare_tiles(parity, Comparison::Eq, one)?;
-        let previous = b.sub(row_block, one)?;
-        let first = b.compare_tiles(column_block, Comparison::Eq, previous)?;
-        levels.push(b.mask_and(second, first)?);
+        let amount = rows.splat(f64::from(shift));
+        let row_block = rows >> amount;
+        let column_block = columns >> amount;
+        let parity = row_block & one;
+        let second = parity.eq_tile(one);
+        let previous = row_block - one;
+        let first = column_block.eq_tile(previous);
+        levels.push(second & first);
         shift += 1;
     }
-    Ok(levels)
+    levels
 }
 
 /// `(I - a)^-1` for a strictly lower triangular `a`, by recursive halving:
@@ -772,157 +739,129 @@ fn inverse_levels(
 /// positions of `levels[log2 s]`. Every intermediate is a block of the
 /// inverse, unlike the powers of `a` in `(I + a)(I + a^2)...`, which can
 /// grow far beyond `f32` when keys repeat.
-fn unit_lower_inverse(
-    b: &mut KernelBuilder<'_>,
-    a: Tile,
-    levels: &[tpu_kernel::Mask],
-    identity: Tile,
+fn unit_lower_inverse<'c>(
+    a: Tile<'c, 2, Float>,
+    levels: &[Tile<'c, 2, Mask>],
+    identity: Tile<'c, 2, Float>,
     precise: DotOptions,
-) -> Result<Tile, KernelError> {
-    let zero = b.splat(0.0, a)?;
+) -> Tile<'c, 2, Float> {
+    let zero = a.splat(0.0);
     let mut inverse = identity;
     for &level in levels {
-        let joining = b.select_tiles(level, a, zero)?;
-        let left = b.dot_with(inverse, joining, precise)?;
-        let product = b.dot_with(left, inverse, precise)?;
-        inverse = b.add(inverse, product)?;
+        let joining = level.select(a, zero);
+        let left = inverse.dot_with(joining, precise);
+        let product = left.dot_with(inverse, precise);
+        inverse = inverse + product;
     }
-    Ok(inverse)
+    inverse
 }
 
 /// `silu(sum_j taps[j] * x[t - 3 + j])` for each row `t` of the chunk `x`,
 /// where `x[-3..-1]` are rows 0 to 2 of `previous`.
-fn convolve(
-    b: &mut KernelBuilder<'_>,
-    x: Tile,
-    previous: Tile,
-    taps: Tile,
-    rows: Tile,
+fn convolve<'c>(
+    kx: Kx<'c>,
+    x: Tile<'c, 2, Float>,
+    previous: Tile<'c, 2, Float>,
+    taps: Tile<'c, 2, Float>,
+    rows: Tile<'c, 2, Int>,
     c: i64,
-) -> Result<Tile, KernelError> {
-    let tap = |b: &mut KernelBuilder<'_>, j: i64| -> Result<Tile, KernelError> {
-        let row = b.slice(taps, &[j, 0], &[1, LANES])?;
-        b.broadcast_to(row, &[c, LANES])
-    };
-    let current = tap(b, CONV_TAPS - 1)?;
-    let mut sum = b.mul(current, x)?;
-    let padding = b.full(&[c - ROWS, LANES], DType::F32, 0.0)?;
+) -> Tile<'c, 2, Float> {
+    let tap = |j: i64| taps.slice([j, 0], [1, LANES]).broadcast_to([c, LANES]);
+    let current = tap(CONV_TAPS - 1);
+    let mut sum = current * x;
+    let padding = kx.full([c - ROWS, LANES], FloatDType::F32, 0.0);
     for d in 1..CONV_TAPS {
         // Row t holds x[t - d]; the first d rows come from the state, whose
         // row 3 - d + t a rotation by d - 3 brings to row t.
-        let earlier = b.roll(x, d as i32, 0)?;
-        let carried = b.roll(previous, (d + ROWS - 3) as i32, 0)?;
-        let carried = b.concatenate(&[carried, padding], 0)?;
-        let first = b.splat(d as f64, rows)?;
-        let from_state = b.compare_tiles(rows, Comparison::Lt, first)?;
-        let input = b.select_tiles(from_state, carried, earlier)?;
-        let weight = tap(b, CONV_TAPS - 1 - d)?;
-        let product = b.mul(weight, input)?;
-        sum = b.add(sum, product)?;
+        let earlier = x.roll(kx.int(d as i32), 0);
+        let carried = previous.roll(kx.int((d + ROWS - 3) as i32), 0);
+        let carried = kx.concat(&[carried, padding], 0);
+        let first = rows.splat(d as f64);
+        let from_state = rows.lt(first);
+        let input = from_state.select(carried, earlier);
+        let weight = tap(CONV_TAPS - 1 - d);
+        sum += weight * input;
     }
-    silu(b, sum)
+    silu_tile(sum)
 }
 
 /// The three last inputs of the convolution after `count` tokens of `x`
 /// (rows 0 to 2; row 2 repeated below), from `previous` (rows 0 to 2) and
 /// `x`.
-fn next_conv_state(
-    b: &mut KernelBuilder<'_>,
-    x: Tile,
-    previous: Tile,
-    kept_state_rows: tpu_kernel::Mask,
-    state_rows: Tile,
-    count: Scalar,
-) -> Result<Tile, KernelError> {
-    let zero = b.splat(0.0, previous)?;
-    let previous = b.select_tiles(kept_state_rows, previous, zero)?;
+fn next_conv_state<'c>(
+    kx: Kx<'c>,
+    x: Tile<'c, 2, Float>,
+    previous: Tile<'c, 2, Float>,
+    kept_state_rows: Tile<'c, 2, Mask>,
+    state_rows: Tile<'c, 2, Int>,
+    count: Scalar<'c, Int>,
+) -> Tile<'c, 2, Float> {
+    let zero = previous.splat(0.0);
+    let previous = kept_state_rows.select(previous, zero);
     let mut picked = Vec::new();
     for j in 0..3 {
         // Input count + j of [previous rows 0..3, x]: from the state while it
         // is below 3, from x after.
-        let in_state = b.iadd(count, j);
-        let in_chunk = b.iadd(count, j - 3);
-        let from_state = pick_row(b, previous, in_state)?;
-        let from_chunk = pick_row(b, x, in_chunk)?;
-        let row = b.add(from_state, from_chunk)?;
-        picked.push(b.broadcast_to(row, &[ROWS, LANES])?);
+        let in_state = count + j;
+        let in_chunk = count + (j - 3);
+        let from_state = pick_row_of(kx, previous, in_state);
+        let from_chunk = pick_row_of(kx, x, in_chunk);
+        let row = from_state + from_chunk;
+        picked.push(row.broadcast_to([ROWS, LANES]));
     }
     let mut next = picked[2];
     for j in (0..2).rev() {
-        let index = b.splat(j as f64, state_rows)?;
-        let is_row = b.compare_tiles(state_rows, Comparison::Eq, index)?;
-        next = b.select_tiles(is_row, picked[j], next)?;
+        let index = state_rows.splat(j as f64);
+        let is_row = state_rows.eq_tile(index);
+        next = is_row.select(picked[j], next);
     }
-    Ok(next)
-}
-
-/// Row `r` (a run-time value) of `x` as a `[1, width]` tile; zeros when `x`
-/// has no such row.
-pub(super) fn pick_row(b: &mut KernelBuilder<'_>, x: Tile, r: Scalar) -> Result<Tile, KernelError> {
-    let picked = with_builder(b, |kx| {
-        pick_row_of(kx, kx.wrap::<2, Float>(x), kx.scalar::<Int>(r)).into_raw()
-    })?;
-    picked.ok_or_else(|| KernelError::Shape("a tile was refused".to_owned()))
+    next
 }
 
 /// Lane `h` of each row of `x`, repeated over the lanes.
-fn lane_column(
-    b: &mut KernelBuilder<'_>,
-    x: Tile,
-    columns: Tile,
+fn lane_column<'c>(
+    x: Tile<'c, 2, Float>,
+    columns: Tile<'c, 2, Int>,
     h: i64,
     c: i64,
-) -> Result<Tile, KernelError> {
-    let wanted = b.splat(h as f64, columns)?;
-    let is_lane = b.compare_tiles(columns, Comparison::Eq, wanted)?;
-    let zero = b.splat(0.0, x)?;
-    let picked = b.select_tiles(is_lane, x, zero)?;
-    let sum = b.reduce_sum(picked, 1)?;
-    b.broadcast_to(sum, &[c, LANES])
+) -> Tile<'c, 2, Float> {
+    let wanted = columns.splat(h as f64);
+    let is_lane = columns.eq_tile(wanted);
+    let zero = x.splat(0.0);
+    is_lane.select(x, zero).sum(1).broadcast_to([c, LANES])
 }
 
 /// `x / sqrt(sum(x^2) + 1e-6)` along the lanes of each of the `c` rows.
-fn l2_normalize_rows(b: &mut KernelBuilder<'_>, x: Tile, c: i64) -> Result<Tile, KernelError> {
-    let squares = b.mul(x, x)?;
-    let sum = b.reduce_sum(squares, 1)?;
-    let eps = b.splat(1e-6, sum)?;
-    let norm = b.add(sum, eps)?;
-    let inv = b.rsqrt(norm)?;
-    let inv = b.broadcast_to(inv, &[c, DELTA_HEAD_DIM])?;
-    b.mul(x, inv)
+fn l2_normalize_rows<'c>(x: Tile<'c, 2, Float>, c: i64) -> Tile<'c, 2, Float> {
+    let squares = x * x;
+    let sum = squares.sum(1);
+    let eps = sum.splat(1e-6);
+    let norm = sum + eps;
+    let inv = norm.rsqrt().broadcast_to([c, DELTA_HEAD_DIM]);
+    x * inv
 }
 
 /// Row `index` of `x`, repeated on every row.
-fn row(b: &mut KernelBuilder<'_>, x: Tile, index: i64) -> Result<Tile, KernelError> {
-    let dims = b.dims(x);
-    let rows = b.iota(&dims, 0)?;
-    let wanted = b.splat(index as f64, rows)?;
-    let is_row = b.compare_tiles(rows, Comparison::Eq, wanted)?;
-    let zero = b.splat(0.0, x)?;
-    let picked = b.select_tiles(is_row, x, zero)?;
-    let sum = b.reduce_sum(picked, 0)?;
-    b.broadcast_to(sum, &dims)
+fn row_of<'c>(kx: Kx<'c>, x: Tile<'c, 2, Float>, index: i64) -> Tile<'c, 2, Float> {
+    let dims = x.dims();
+    let rows = kx.iota(dims, 0);
+    let wanted = rows.splat(index as f64);
+    let is_row = rows.eq_tile(wanted);
+    let zero = x.splat(0.0);
+    is_row.select(x, zero).sum(0).broadcast_to(dims)
 }
 
 /// `x / sqrt(sum(x^2) + 1e-6)` along the lanes.
-fn l2_normalize(b: &mut KernelBuilder<'_>, x: Tile) -> Result<Tile, KernelError> {
-    let squares = b.mul(x, x)?;
-    let sum = b.reduce_sum(squares, 1)?;
-    let eps = b.splat(1e-6, sum)?;
-    let norm = b.add(sum, eps)?;
-    let inv = b.rsqrt(norm)?;
-    let inv = b.broadcast_to(inv, &[ROWS, DELTA_HEAD_DIM])?;
-    b.mul(x, inv)
+fn l2_normalize<'c>(x: Tile<'c, 2, Float>) -> Tile<'c, 2, Float> {
+    l2_normalize_rows(x, ROWS)
 }
 
 /// Lane `h` of the first row of `x`, as a `[1, 1]` tile.
-fn lane(b: &mut KernelBuilder<'_>, x: Tile, lanes: Tile, h: i64) -> Result<Tile, KernelError> {
-    let wanted = b.splat(h as f64, lanes)?;
-    let is_lane = b.compare_tiles(lanes, Comparison::Eq, wanted)?;
-    let zero = b.splat(0.0, x)?;
-    let picked = b.select_tiles(is_lane, x, zero)?;
-    let sum = b.reduce_sum(picked, 1)?;
-    b.slice(sum, &[0, 0], &[1, 1])
+fn lane<'c>(x: Tile<'c, 2, Float>, lanes: Tile<'c, 2, Int>, h: i64) -> Tile<'c, 2, Float> {
+    let wanted = lanes.splat(h as f64);
+    let is_lane = lanes.eq_tile(wanted);
+    let zero = x.splat(0.0);
+    is_lane.select(x, zero).sum(1).slice([0, 0], [1, 1])
 }
 
 /// Whether the kernels can run `heads`: value heads a multiple of the key

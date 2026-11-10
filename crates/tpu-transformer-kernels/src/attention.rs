@@ -1,17 +1,14 @@
 //! Gated softmax attention over a key-value cache.
 
-use tpu_kernel::{
-    DType, DotOptions, HbmRef, Ix, Kernel, KernelBuilder, KernelError, OperandSpec, ScratchSpec,
-    SmemRef, Tile, VmemBuffer,
-};
+use tpu_kernel::{DotOptions, Kernel, KernelError, OperandSpec, ScratchSpec, VmemBuffer};
 use tpu_kiln::{
-    Dim, DmaSem, Float, FloatDType, Hbm, Int, KilnError, Kx, Mask, Scalar, Tile as TypedTile,
+    Dim, DmaSem, Float, FloatDType, Hbm, Int, KilnError, Kx, Mask, Scalar, Smem, Tile as TypedTile,
     VmemBuf, with_builder,
 };
 use tpu_types::spec;
 
 use super::linear::sigmoid_tile;
-use super::{CHUNK_VMEM_LIMIT, Heads, Numerics, TakeScratch, Window};
+use super::{CHUNK_VMEM_LIMIT, Heads, Numerics, Rows, TakeScratch};
 
 /// Width of a head: two lane tiles.
 pub const HEAD_DIM: i64 = 256;
@@ -68,15 +65,13 @@ pub fn attention_chunk(
     }
     let c = chunk;
     attention_kernel("attention_chunk", heads, c, cache_len, 2, numerics).build(move |b, args| {
-        let prefetch = args.prefetch(0)?;
-        let start = b.smem_load(&prefetch, &[0.into()])?;
-        let count = b.smem_load(&prefetch, &[1.into()])?;
-        let inputs = load_inputs(b, args)?;
-        let caches = (args.hbm_output(1)?, args.hbm_output(2)?);
-        let out = args.output(0)?;
         Ok(with_builder(b, |kx| -> Result<(), KilnError> {
-            let inputs = inputs.typed(kx);
-            let (start, count) = (kx.scalar::<Int>(start), kx.scalar::<Int>(count));
+            let prefetch = kx.prefetch::<1, Int>(args, 0)?;
+            let start = prefetch.load([0.into()]);
+            let count = prefetch.load([1.into()]);
+            let inputs = load_inputs(kx, args)?;
+            let caches = (kx.hbm_output::<2, Float>(args, 1)?, kx.hbm_output::<2, Float>(args, 2)?);
+            let out = kx.output::<2, Float>(args, 0)?;
             let (kept, moved) = take_parts(kx, args, caches)?;
             let (qg, keys, v) = prepare(kx, &inputs, &kept, heads, eps, numerics);
 
@@ -99,7 +94,7 @@ pub fn attention_chunk(
             let zero = kx.constant(0);
             let blocks_read = (zero, end_block);
             attend_blocks(kx, &kept, blocks, blocks_read, &mask, (heads, c), numerics);
-            finish(kx, &kept, qg, &out, (heads, c), numerics);
+            finish(&kept, qg, &out, (heads, c), numerics);
             Ok(())
         })??)
     })
@@ -135,76 +130,47 @@ pub fn attention_batch(
     let c = rows;
     attention_kernel("attention_batch", heads, c, slots * cache_len, rows, numerics).build(
         move |b, args| {
-            let positions = args.prefetch(0)?;
-            let inputs = load_inputs(b, args)?;
-            let caches = (args.hbm_output(1)?, args.hbm_output(2)?);
-            let out = args.output(0)?;
-            let rows = RowsOf { positions, first: 0, slots, cache_len };
-            attention_rows(b, &inputs, caches, args, (heads, rows), eps, numerics, &out)
+            Ok(with_builder(b, |kx| -> Result<(), KilnError> {
+                let positions = kx.prefetch::<1, Int>(args, 0)?;
+                let inputs = load_inputs(kx, args)?;
+                let caches =
+                    (kx.hbm_output::<2, Float>(args, 1)?, kx.hbm_output::<2, Float>(args, 2)?);
+                let out = kx.output::<2, Float>(args, 0)?;
+                let rows = RowsOf { positions, first: 0, slots, cache_len };
+                attention_rows(kx, &inputs, caches, args, (heads, rows), eps, numerics, &out)?;
+                Ok(())
+            })??)
         },
     )
 }
 
-/// The projections and parameters an attention step reads, as tiles:
-/// `qg`, `k`, `v` in `f32`, the norm scales, and the rotation of each row.
-pub(super) struct AttentionInputs {
-    pub(super) qg: Tile,
-    pub(super) k: Tile,
-    pub(super) v: Tile,
-    pub(super) q_norm: Tile,
-    pub(super) k_norm: Tile,
-    pub(super) rope: Rotation,
-}
-
-impl AttentionInputs {
-    /// The same tiles, typed.
-    fn typed<'c>(&self, kx: Kx<'c>) -> Inputs<'c> {
-        let wrap = |tile: Tile| kx.wrap::<2, Float>(tile);
-        Inputs {
-            qg: wrap(self.qg),
-            k: wrap(self.k),
-            v: wrap(self.v),
-            q_norm: wrap(self.q_norm),
-            k_norm: wrap(self.k_norm),
-            rope: Rope {
-                cos: wrap(self.rope.cos),
-                sin_lo: wrap(self.rope.sin_lo),
-                sin_hi: wrap(self.rope.sin_hi),
-            },
-        }
-    }
-}
-
-/// [`AttentionInputs`] as typed tiles.
-struct Inputs<'c> {
-    qg: TypedTile<'c, 2, Float>,
-    k: TypedTile<'c, 2, Float>,
-    v: TypedTile<'c, 2, Float>,
-    q_norm: TypedTile<'c, 2, Float>,
-    k_norm: TypedTile<'c, 2, Float>,
-    rope: Rope<'c>,
+/// The projections and parameters an attention step reads, as tiles: `qg`, `k`, `v` in `f32`,
+/// the norm scales, and the rotation of each row.
+pub(super) struct Inputs<'c> {
+    pub(super) qg: TypedTile<'c, 2, Float>,
+    pub(super) k: TypedTile<'c, 2, Float>,
+    pub(super) v: TypedTile<'c, 2, Float>,
+    pub(super) q_norm: TypedTile<'c, 2, Float>,
+    pub(super) k_norm: TypedTile<'c, 2, Float>,
+    pub(super) rope: Rope<'c>,
 }
 
 /// Inputs 0 to 7 of an attention kernel.
-fn load_inputs(
-    b: &mut KernelBuilder<'_>,
-    args: &tpu_kernel::Args,
-) -> Result<AttentionInputs, KernelError> {
+fn load_inputs<'c>(kx: Kx<'c>, args: &tpu_kernel::Args) -> Result<Inputs<'c>, KilnError> {
     let mut loaded = Vec::new();
     for i in 0..3 {
-        let x = b.load(&args.input(i)?)?;
-        loaded.push(b.cast(x, DType::F32)?);
+        loaded.push(kx.input::<2, Float>(args, i)?.load().cast(FloatDType::F32));
     }
-    Ok(AttentionInputs {
+    Ok(Inputs {
         qg: loaded[0],
         k: loaded[1],
         v: loaded[2],
-        q_norm: b.load(&args.input(3)?)?,
-        k_norm: b.load(&args.input(4)?)?,
-        rope: Rotation {
-            cos: b.load(&args.input(5)?)?,
-            sin_lo: b.load(&args.input(6)?)?,
-            sin_hi: b.load(&args.input(7)?)?,
+        q_norm: kx.input::<2, Float>(args, 3)?.load(),
+        k_norm: kx.input::<2, Float>(args, 4)?.load(),
+        rope: Rope {
+            cos: kx.input::<2, Float>(args, 5)?.load(),
+            sin_lo: kx.input::<2, Float>(args, 6)?.load(),
+            sin_hi: kx.input::<2, Float>(args, 7)?.load(),
         },
     })
 }
@@ -212,8 +178,8 @@ fn load_inputs(
 /// Which rows [`attention_rows`] does: the first `slots`, row `r` at
 /// position `positions[first + r]` of slot `r` (rows `r * cache_len..` of
 /// the caches).
-pub(super) struct RowsOf {
-    pub(super) positions: SmemRef,
+pub(super) struct RowsOf<'c> {
+    pub(super) positions: Smem<'c, 1, Int>,
     pub(super) first: i32,
     pub(super) slots: i64,
     pub(super) cache_len: i64,
@@ -224,18 +190,17 @@ pub(super) struct RowsOf {
 /// scratch of [`attention_scratch`]; writes the gated output to `out`
 /// (rows past the slots get zeros).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn attention_rows(
-    b: &mut KernelBuilder<'_>,
-    inputs: &AttentionInputs,
-    caches: (HbmRef, HbmRef),
+pub(super) fn attention_rows<'c>(
+    kx: Kx<'c>,
+    inputs: &Inputs<'c>,
+    caches: (Hbm<'c, 2, Float>, Hbm<'c, 2, Float>),
     scratch: &mut impl TakeScratch,
-    (heads, rows): (Heads, RowsOf),
+    (heads, rows): (Heads, RowsOf<'c>),
     eps: f32,
     numerics: Numerics,
-    out: &impl Window,
-) -> Result<(), KernelError> {
-    Ok(with_builder(b, |kx| -> Result<(), KilnError> {
-        let inputs = inputs.typed(kx);
+    out: &impl Rows<'c>,
+) -> Result<(), KilnError> {
+    {
         let c = inputs.qg.dims()[0];
         let (kept, moved) = take_parts(kx, scratch, caches)?;
         let (qg, keys, v) = prepare(kx, &inputs, &kept, heads, eps, numerics);
@@ -243,7 +208,6 @@ pub(super) fn attention_rows(
         let one = kx.constant(1);
         let Moved { mut k_tile, mut v_tile, blocks } = moved;
         let RowsOf { positions, first: offset, slots, cache_len } = rows;
-        let positions = kx.wrap_smem::<1, Int>(positions);
         kx.for_range(0, slots as i32, (), |r, ()| {
             let at_position = r + offset;
             let position = positions.load([at_position.into()]);
@@ -262,9 +226,9 @@ pub(super) fn attention_rows(
             let mask = row_mask(query_rows, bases, ats, own);
             attend_blocks(kx, &kept, blocks, (first, last), &mask, (heads, c), numerics);
         });
-        finish(kx, &kept, qg, out, (heads, c), numerics);
+        finish(&kept, qg, out, (heads, c), numerics);
         Ok(())
-    })??)
+    }
 }
 
 /// The operands and scratch of [`attention_chunk`] and [`attention_batch`]:
@@ -355,14 +319,14 @@ type Blocks<'c> = (VmemBuf<'c, 2, Float>, DmaSem<'c>, VmemBuf<'c, 2, Float>, Dma
 fn take_parts<'c>(
     kx: Kx<'c>,
     scratch: &mut impl TakeScratch,
-    caches: (HbmRef, HbmRef),
+    caches: (Hbm<'c, 2, Float>, Hbm<'c, 2, Float>),
 ) -> Result<(Kept<'c>, Moved<'c>), KernelError> {
     let buffer = |scratch: &mut dyn FnMut(usize) -> Result<VmemBuffer, KernelError>, i| {
         scratch(i).map(|buffer| kx.wrap_buffer::<2, Float>(buffer))
     };
     let mut vmem = |i: usize| scratch.vmem(i);
     let kept = Kept {
-        caches: (kx.wrap_hbm(caches.0), kx.wrap_hbm(caches.1)),
+        caches,
         q: buffer(&mut vmem, 4)?,
         m: buffer(&mut vmem, 5)?,
         l: buffer(&mut vmem, 6)?,
@@ -542,10 +506,9 @@ fn attend_blocks<'c>(
 
 /// Normalizes the attention output, gates it, and stores it in `out`.
 fn finish<'c>(
-    kx: Kx<'c>,
     kept: &Kept<'c>,
     qg: TypedTile<'c, 2, Float>,
-    out: &impl Window,
+    out: &impl Rows<'c>,
     (heads, c): (Heads, i64),
     numerics: Numerics,
 ) {
@@ -567,10 +530,7 @@ fn finish<'c>(
             let gate = window(qg, c, head + HEAD_DIM + half * LANES);
             let gate = sigmoid_tile(gate);
             let gated = (attended * gate).cast(dtype);
-            if let Some(gated) = gated.into_raw() {
-                let part = [Ix::All, Ix::ds((column + half * LANES) as i32, LANES)];
-                kx.raw(|b| b.store(&out.window(part), gated));
-            }
+            out.store_rows([Dim::All, Dim::ds((column + half * LANES) as i32, LANES)], gated);
         }
     }
 }
@@ -640,37 +600,16 @@ fn window<'c>(x: TypedTile<'c, 2, Float>, rows: i64, column: i64) -> TypedTile<'
 
 /// The rotation of one position on the first lane tile of a head.
 #[derive(Clone, Copy)]
-pub(crate) struct Rotation {
-    pub(crate) cos: Tile,
-    pub(crate) sin_lo: Tile,
-    pub(crate) sin_hi: Tile,
-}
-
-impl Rotation {
-    /// `x * cos + roll(x, 96) * sin_lo + roll(x, 32) * sin_hi`, which is
-    /// `x * cos + rotate_half(x) * sin` on the rotated lanes and `x`
-    /// elsewhere.
-    pub(crate) fn apply(&self, b: &mut KernelBuilder<'_>, x: Tile) -> Result<Tile, KernelError> {
-        let rotated = with_builder(b, |kx| {
-            let wrap = |tile: Tile| kx.wrap::<2, Float>(tile);
-            let rope =
-                Rope { cos: wrap(self.cos), sin_lo: wrap(self.sin_lo), sin_hi: wrap(self.sin_hi) };
-            rope.apply(kx, wrap(x)).into_raw()
-        })?;
-        rotated.ok_or_else(|| KernelError::Shape("a tile was refused".to_owned()))
-    }
-}
-
-/// [`Rotation`] as typed tiles.
-#[derive(Clone, Copy)]
-struct Rope<'c> {
-    cos: TypedTile<'c, 2, Float>,
-    sin_lo: TypedTile<'c, 2, Float>,
-    sin_hi: TypedTile<'c, 2, Float>,
+pub(super) struct Rope<'c> {
+    pub(super) cos: TypedTile<'c, 2, Float>,
+    pub(super) sin_lo: TypedTile<'c, 2, Float>,
+    pub(super) sin_hi: TypedTile<'c, 2, Float>,
 }
 
 impl<'c> Rope<'c> {
-    fn apply(&self, kx: Kx<'c>, x: TypedTile<'c, 2, Float>) -> TypedTile<'c, 2, Float> {
+    /// `x * cos + roll(x, 96) * sin_lo + roll(x, 32) * sin_hi`, which is `x * cos +
+    /// rotate_half(x) * sin` on the rotated lanes and `x` elsewhere.
+    pub(super) fn apply(&self, kx: Kx<'c>, x: TypedTile<'c, 2, Float>) -> TypedTile<'c, 2, Float> {
         let from_above = x.roll(kx.int(96), 1);
         let from_below = x.roll(kx.int(32), 1);
         let plain = x * self.cos;
