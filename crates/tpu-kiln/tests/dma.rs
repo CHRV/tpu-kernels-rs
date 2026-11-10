@@ -191,3 +191,52 @@ fn an_operand_of_another_kind_is_refused_when_declared() -> Result {
     let _ = DType::F32;
     Ok(())
 }
+
+#[test]
+fn a_forgotten_dma_is_still_caught_by_the_builder() -> Result {
+    // `forget` skips the `Drop` that reports the line; `tpu-kernel` still refuses a DMA that is
+    // never waited for, without the line.
+    let error = error_of(|kx, args| {
+        let input = kx.hbm_input::<2, Float>(args, 0)?;
+        let mut buffer = kx.scratch_vmem::<2, Float>(args, 0)?;
+        let mut semaphore = kx.dma_semaphore(args, 1)?;
+        std::mem::forget(buffer.copy_in(&input.all(), &mut semaphore));
+        Ok(())
+    })?;
+    assert!(!matches!(error, KilnError::Unawaited { .. }), "{error}");
+    assert!(error.to_string().to_lowercase().contains("dma"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn two_copies_out_to_one_hbm_view_conflict_only_in_checked_mode() -> Result {
+    // `copy_out` takes the destination by shared reference, so the types do not see the
+    // overlap: the memory checker of `tpu-kernel` does (`Signature::checked_memory`).
+    let two_copies = |checked: bool| -> std::result::Result<Kernel, KilnError> {
+        let def = Kernel::builder("two_copies")
+            .input(OperandSpec::hbm(spec::f32([8, 128])))
+            .output(OperandSpec::hbm(spec::f32([8, 128])))
+            .scratch(ScratchSpec::Vmem(spec::f32([8, 128])))
+            .scratch(ScratchSpec::Vmem(spec::f32([8, 128])))
+            .scratch(ScratchSpec::DmaSemaphore)
+            .scratch(ScratchSpec::DmaSemaphore);
+        let def = if checked { def.checked_memory() } else { def };
+        build(def, |kx, args| {
+            let out = kx.hbm_output::<2, Float>(args, 0)?;
+            let (mut first, mut second) =
+                (kx.scratch_vmem::<2, Float>(args, 0)?, kx.scratch_vmem::<2, Float>(args, 1)?);
+            let (mut s, mut t) = (kx.dma_semaphore(args, 2)?, kx.dma_semaphore(args, 3)?);
+            first.store(first.zeros());
+            second.store(second.zeros());
+            let one = first.copy_out(&out.all(), &mut s);
+            let two = second.copy_out(&out.all(), &mut t);
+            one.wait();
+            two.wait();
+            Ok(())
+        })
+    };
+    assert!(two_copies(false).is_ok());
+    let error = two_copies(true).err().ok_or("the checked kernel should not build")?;
+    assert!(error.to_string().contains("conflicts"), "{error}");
+    Ok(())
+}

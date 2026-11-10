@@ -17,6 +17,18 @@ use crate::kind::{
 };
 use crate::scalar::Scalar;
 
+/// The limits of the v5e that `formal/KilnTypes.lean` calls `targetLimit`: 8-bit `add` and `mul`
+/// do not compile (cast to `s32` first) and unsigned `max` / `min` compute a signed one.
+fn target_limit(op: &'static str, dtype: tpu_types::DType) -> Result<(), KernelError> {
+    use tpu_types::DType;
+    let limited = match op {
+        "add" | "mul" => matches!(dtype, DType::S8 | DType::U8),
+        "max" | "min" => matches!(dtype, DType::U8 | DType::U16 | DType::U32),
+        _ => false,
+    };
+    if limited { Err(KernelError::UnsupportedDType { op, dtype }) } else { Ok(()) }
+}
+
 /// A vector value of kind `K` and `D` dimensions. The dimensions and the dtype are run-time
 /// values of the builder; `D` and `K` are checked by the Rust compiler.
 ///
@@ -266,13 +278,19 @@ impl<'c, const D: usize, K: Arith> Tile<'c, D, K> {
     /// Elementwise maximum.
     #[track_caller]
     pub fn max(self, rhs: Self) -> Self {
-        self.zip(rhs, |b, x, y| b.max(x, y))
+        self.zip(rhs, |b, x, y| {
+            target_limit("max", x.dtype())?;
+            b.max(x, y)
+        })
     }
 
     /// Elementwise minimum.
     #[track_caller]
     pub fn min(self, rhs: Self) -> Self {
-        self.zip(rhs, |b, x, y| b.min(x, y))
+        self.zip(rhs, |b, x, y| {
+            target_limit("min", x.dtype())?;
+            b.min(x, y)
+        })
     }
 
     #[track_caller]
@@ -492,7 +510,10 @@ macro_rules! binary_operators {
             type Output = Self;
             #[track_caller]
             fn $method(self, rhs: Self) -> Self {
-                self.zip(rhs, |b, x, y| b.$raw(x, y))
+                self.zip(rhs, |b, x, y| {
+                    target_limit(stringify!($raw), x.dtype())?;
+                    b.$raw(x, y)
+                })
             }
         }
     )+};
@@ -508,6 +529,7 @@ macro_rules! literal_operators {
             #[track_caller]
             fn $method(self, rhs: $lit) -> Self {
                 self.map(|b, x| {
+                    target_limit(stringify!($raw), x.dtype())?;
                     let literal = b.splat(f64::from(rhs), x)?;
                     b.$raw(x, literal)
                 })
@@ -518,6 +540,7 @@ macro_rules! literal_operators {
             #[track_caller]
             fn $method(self, rhs: Tile<'c, D, $kind>) -> Tile<'c, D, $kind> {
                 rhs.map(|b, x| {
+                    target_limit(stringify!($raw), x.dtype())?;
                     let literal = b.splat(f64::from(self), x)?;
                     b.$raw(literal, x)
                 })

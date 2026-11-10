@@ -4,7 +4,7 @@
 //! checks DMA windows, not reads of scratch.)
 
 use tpu_kernel::{Kernel, OperandSpec};
-use tpu_kiln::{Float, FloatDType, Int, IntDType, Tile, build};
+use tpu_kiln::{Float, FloatDType, Int, IntDType, Tile, UInt, build};
 use tpu_types::spec;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -119,5 +119,42 @@ fn the_mxu_and_the_transpose_keep_their_types() -> Result {
         Ok(())
     })?;
     assert!(mosaic(&ints)?.contains("vector<128x128xi32>"));
+    Ok(())
+}
+
+#[test]
+fn the_v5e_limits_of_the_model_are_refused_when_the_kernel_is_built() -> Result {
+    // `targetLimit` of `formal/KilnTypes.lean`: 8-bit `add` and `mul`, unsigned `max` and `min`.
+    let narrow = |body: for<'c> fn(Tile<'c, 2, Int>) -> Tile<'c, 2, Int>| {
+        let def = Kernel::builder("limits")
+            .input(OperandSpec::vmem(spec::s8([32, 128])))
+            .output(OperandSpec::vmem(spec::s8([32, 128])));
+        build(def, |kx, args| {
+            let x = kx.input::<2, Int>(args, 0)?.load();
+            kx.output::<2, Int>(args, 0)?.store(body(x));
+            Ok(())
+        })
+    };
+    for (name, body) in [
+        ("add", (|x| x + x) as for<'c> fn(Tile<'c, 2, Int>) -> Tile<'c, 2, Int>),
+        ("mul", |x| x * 2),
+        ("add a literal", |x| x + 1),
+    ] {
+        let error = narrow(body).err().ok_or(format!("8-bit {name} should be refused"))?;
+        assert!(error.to_string().contains("i8") || error.to_string().contains("s8"), "{error}");
+    }
+    assert!(narrow(|x| x - x).is_ok(), "the subtraction of 8-bit tiles compiles");
+
+    let def = Kernel::builder("unsigned")
+        .input(OperandSpec::vmem(spec::u32([8, 128])))
+        .output(OperandSpec::vmem(spec::u32([8, 128])));
+    let error = build(def, |kx, args| {
+        let x = kx.input::<2, UInt>(args, 0)?.load();
+        kx.output::<2, UInt>(args, 0)?.store(x.max(x));
+        Ok(())
+    })
+    .err()
+    .ok_or("unsigned max should be refused")?;
+    assert!(error.to_string().contains("max"), "{error}");
     Ok(())
 }

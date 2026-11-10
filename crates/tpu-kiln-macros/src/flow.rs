@@ -789,3 +789,100 @@ fn test(pat: &Pat, scrutinee: &Ident) -> Option<Option<TokenStream>> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use proc_macro2::TokenStream;
+    use quote::quote;
+
+    use super::flow;
+
+    /// The message of the error `#[tpu_kiln::flow]` gives for `item`.
+    fn refusal(item: TokenStream) -> String {
+        match flow(TokenStream::new(), item) {
+            Ok(_) => String::new(),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    fn body(statements: TokenStream) -> TokenStream {
+        quote! {
+            fn kernel<'c>(kx: Kx<'c>, x: Tile<'c, 2, Float>) -> Tile<'c, 2, Float> {
+                #statements
+                x
+            }
+        }
+    }
+
+    #[test]
+    fn a_device_loop_cannot_be_left() {
+        for escape in [quote!(break;), quote!(continue;), quote!(return x;)] {
+            let message = refusal(body(quote! {
+                #[device]
+                for i in 0..4 { #escape }
+            }));
+            assert!(message.contains("cannot leave a device loop"), "{message}");
+        }
+        let message = refusal(body(quote! {
+            #[device]
+            while true { break; }
+        }));
+        assert!(message.contains("cannot leave a device loop"), "{message}");
+    }
+
+    #[test]
+    fn a_device_for_runs_over_a_range() {
+        let message = refusal(body(quote! {
+            #[device]
+            for item in items { drop(item); }
+        }));
+        assert!(message.contains("runs over `a..b`"), "{message}");
+    }
+
+    #[test]
+    fn only_local_variables_change_in_a_device_loop() {
+        let message = refusal(body(quote! {
+            #[device]
+            for i in 0..4 { counter.value += 1; }
+        }));
+        assert!(message.contains("only local variables"), "{message}");
+    }
+
+    #[test]
+    fn labels_while_let_and_loop_have_no_device_form() {
+        let labelled = refusal(body(quote! {
+            #[device]
+            'outer: for i in 0..4 { let _ = i; }
+        }));
+        assert!(labelled.contains("has no label"), "{labelled}");
+        let pattern = refusal(body(quote! {
+            #[device]
+            while let Some(i) = next() { let _ = i; }
+        }));
+        assert!(pattern.contains("`while let`"), "{pattern}");
+        let endless = refusal(body(quote! {
+            #[device]
+            loop { let _ = 1; }
+        }));
+        assert!(endless.contains("`loop` cannot run on the TPU"), "{endless}");
+    }
+
+    #[test]
+    fn the_function_needs_a_parameter_that_names_its_context() {
+        let message = refusal(quote! { fn kernel(n: i32) -> i32 { n } });
+        assert!(message.contains("records its device loops"), "{message}");
+        let message = match flow(quote!(fast), quote! { fn kernel(kx: Kx<'_>) {} }) {
+            Ok(_) => String::new(),
+            Err(error) => error.to_string(),
+        };
+        assert!(message.contains("takes no arguments"), "{message}");
+    }
+
+    #[test]
+    fn a_plain_loop_is_left_to_rust() {
+        let message = refusal(body(quote! {
+            for i in 0..4 { if i == 2 { break; } }
+        }));
+        assert!(message.is_empty(), "{message}");
+    }
+}
