@@ -55,10 +55,10 @@ fn dma() -> Result<Kernel, KilnError> {
         let (source, out) = (kx.open_hbm_in(args, source)?, kx.open_hbm_out(args, out)?);
         let mut buffer = kx.open_scratch_vmem(args, buffer)?;
         let mut semaphore = kx.open_scratch_semaphore(args, semaphore)?;
-        buffer.copy_in(&source.all(), &mut semaphore).wait();
+        buffer.fetch(&source.all(), &mut semaphore);
         let y = affine(buffer.load(), 2.0, 1.0);
         buffer.store(y);
-        buffer.copy_out(&out.all(), &mut semaphore).wait();
+        buffer.write_back(&out.all(), &mut semaphore);
         Ok(())
     })
 }

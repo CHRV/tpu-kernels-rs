@@ -3,7 +3,7 @@
 use tpu_kernel::{DotOptions, Kernel, KernelError, OperandSpec, ScratchSpec, VmemBuffer};
 use tpu_kiln::{
     Dim, DmaSem, Float, FloatDType, Hbm, Int, KilnError, Kx, Mask, Scalar, Smem, Tile as TypedTile,
-    VmemBuf, with_builder,
+    VmemBuf, WaitAll, with_builder,
 };
 use tpu_types::spec;
 
@@ -438,10 +438,11 @@ fn attend_blocks<'c>(
     kx.for_range(first, last, (), |i, ()| {
         let first = (i * block as i32).multiple_of(block as i32);
         let rows = [Dim::ds(first, block), Dim::All];
-        let k_dma = k_block.copy_in(&k_cache.view::<2, _>(rows), &mut k_sem);
-        let v_dma = v_block.copy_in(&v_cache.view::<2, _>(rows), &mut v_sem);
-        k_dma.wait();
-        v_dma.wait();
+        (
+            k_block.copy_in(&k_cache.view::<2, _>(rows), &mut k_sem),
+            v_block.copy_in(&v_cache.view::<2, _>(rows), &mut v_sem),
+        )
+            .wait();
         let key_block = k_block.load();
         let value_block = v_block.load();
         let key_first = first.broadcast_like(key_columns);
@@ -571,7 +572,7 @@ fn write_rows<'c>(
     kx.for_range(first, last, (), |i, ()| {
         let block_start = (i * WRITE_BLOCK as i32).multiple_of(WRITE_BLOCK as i32);
         let window = [Dim::ds(block_start, WRITE_BLOCK), Dim::All];
-        tile.copy_in(&cache.view::<2, _>(window), semaphore).wait();
+        tile.fetch(&cache.view::<2, _>(window), semaphore);
         let old = tile.load().cast(FloatDType::F32);
         // Row i of the block is row block_start + i - start + first_row of
         // `rows`.
@@ -589,7 +590,7 @@ fn write_rows<'c>(
         let written = from_start & before_end;
         let updated = written.select(new, old).cast(dtype);
         tile.store(updated);
-        tile.copy_out(&cache.view::<2, _>(window), semaphore).wait();
+        tile.write_back(&cache.view::<2, _>(window), semaphore);
     });
 }
 

@@ -3,7 +3,9 @@
 
 use tpu_kernel::Kernel;
 use tpu_kernel::{DotOptions, KernelError, ScratchSpec};
-use tpu_kiln::{Dim, Float, FloatDType, IntDType, KilnError, Signature, Spec, Tile, VmemBuf};
+use tpu_kiln::{
+    Dim, Float, FloatDType, IntDType, KilnError, Signature, Spec, Tile, VmemBuf, WaitAll,
+};
 use tpu_transformer_kernels::{Numerics, ROWS};
 
 type KResult<T> = Result<T, KernelError>;
@@ -237,10 +239,11 @@ pub fn sparse_attention(heads: i64, kv: i64, hd: i64, limit: i64, n: Numerics) -
                         kx.for_range(0, end, (m, l, out), |i, (old_m, old_l, old_out)| {
                             let start = (i * 128).multiple_of(128);
                             let view = [Dim::ds(start, 128), Dim::All];
-                            let kd = kb.copy_in(&keys.view::<2, _>(view), &mut ks);
-                            let vd = vb.copy_in(&vals.view::<2, _>(view), &mut vs);
-                            kd.wait();
-                            vd.wait();
+                            (
+                                kb.copy_in(&keys.view::<2, _>(view), &mut ks),
+                                vb.copy_in(&vals.view::<2, _>(view), &mut vs),
+                            )
+                                .wait();
                             let group = head / (heads / kv);
                             let key = kb.load().slice([0, group * hd], [128, hd]);
                             let value = vb.load().slice([0, group * hd], [128, hd]);

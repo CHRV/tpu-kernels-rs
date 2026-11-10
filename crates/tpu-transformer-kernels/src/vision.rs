@@ -366,7 +366,7 @@ pub fn insert_rows(
                     let block_start = (i * FEATURE_BLOCK as i32).multiple_of(FEATURE_BLOCK as i32);
                     let rows_of_block =
                         features.view::<2, _>([Dim::ds(block_start, FEATURE_BLOCK), Dim::All]);
-                    buffer.copy_in(&rows_of_block, &mut semaphore).wait();
+                    buffer.fetch(&rows_of_block, &mut semaphore);
                     let block = buffer.load();
                     // Row r takes feature row `r + from - to`, if it is in the block.
                     let starts = block_start.broadcast_like(pick_columns);

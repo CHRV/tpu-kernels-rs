@@ -193,10 +193,10 @@ fn scale_chunks<'c>(
     let _ = kx;
     #[device]
     for i in 0..3 {
-        buffer.copy_in(&x.all(), semaphore).wait();
+        buffer.fetch(&x.all(), semaphore);
         let scaled = buffer.load() * (i + 1).to_float();
         buffer.store(scaled);
-        buffer.copy_out(&out.all(), semaphore).wait();
+        buffer.write_back(&out.all(), semaphore);
     }
 }
 

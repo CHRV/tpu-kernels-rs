@@ -562,7 +562,7 @@ fn embed<'c>(
         let within = prefetch.load([((slots + r) as i32).into()]);
         let first = (block * TABLE_BLOCK as i32).multiple_of(TABLE_BLOCK as i32);
         let source = table.view::<2, _>([Dim::ds(first, TABLE_BLOCK), Dim::All]);
-        rows.copy_in(&source, semaphore).wait();
+        rows.fetch(&source, semaphore);
         let block = rows.load().cast(FloatDType::F32);
         let row = pick_row_of(kx, block, within).broadcast_to(dims);
         let own = row_index.splat(r as f64);

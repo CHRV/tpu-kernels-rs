@@ -4,7 +4,7 @@
 use tpu_kernel::{ContractPrecision, DotOptions, Kernel, KernelError, OperandSpec};
 use tpu_kiln::{
     Dim, DmaSem, Float, FloatDType, Hbm, Int, IntDType, KilnError, Kx, Mask, Scalar, Tile, VmemBuf,
-    with_builder,
+    WaitAll, with_builder,
 };
 use tpu_types::spec;
 
@@ -284,11 +284,11 @@ pub(super) fn delta_rows<'c>(
         let conv_window = [Dim::ds(conv_first, ROWS), Dim::All];
         let memory_first = (r * memory_rows as i32).multiple_of(ROWS as i32);
         let memory_window = [Dim::ds(memory_first, memory_rows), Dim::All];
-        let conv_in = conv_buffer.copy_in(&conv_hbm.view::<2, _>(conv_window), &mut conv_sem);
-        let memory_in =
-            memory_buffer.copy_in(&memory_hbm.view::<2, _>(memory_window), &mut memory_sem);
-        conv_in.wait();
-        memory_in.wait();
+        (
+            conv_buffer.copy_in(&conv_hbm.view::<2, _>(conv_window), &mut conv_sem),
+            memory_buffer.copy_in(&memory_hbm.view::<2, _>(memory_window), &mut memory_sem),
+        )
+            .wait();
         let conv_state = conv_buffer.load().cast(FloatDType::F32);
         // Row r, copied on every row, as `delta_step` takes it.
         let copies = loaded.map(|x| {
@@ -319,11 +319,11 @@ pub(super) fn delta_rows<'c>(
             DeltaStepOptions::default(),
         );
         conv_buffer.store(next.cast(dtype));
-        let conv_out = conv_buffer.copy_out(&conv_hbm.view::<2, _>(conv_window), &mut conv_sem);
-        let memory_out =
-            memory_buffer.copy_out(&memory_hbm.view::<2, _>(memory_window), &mut memory_sem);
-        conv_out.wait();
-        memory_out.wait();
+        (
+            conv_buffer.copy_out(&conv_hbm.view::<2, _>(conv_window), &mut conv_sem),
+            memory_buffer.copy_out(&memory_hbm.view::<2, _>(memory_window), &mut memory_sem),
+        )
+            .wait();
         let gated = gated.slice([0, 0], [1, section]).broadcast_to([rows, section]);
         let own = r.broadcast_like(out_rows);
         let is_own = out_rows.eq_tile(own);
