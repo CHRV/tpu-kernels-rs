@@ -15,12 +15,11 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::task::{Context, Poll, Waker};
 
-use burn_backend::{Backend, BoolStore, TensorData};
-use burn_flex::{Flex, FlexDevice};
-use burn_tpu::{Tpu, TpuDevice, take_checked_programs};
+use burn_backend::{Backend, TensorData};
+use burn_tpu::{TpuDevice, take_checked_programs};
 
 /// The output of a future that is ready at once.
-fn ready<T>(future: impl Future<Output = T>) -> T {
+pub(crate) fn ready<T>(future: impl Future<Output = T>) -> T {
     let mut future = std::pin::pin!(future);
     match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(value) => value,
@@ -28,21 +27,21 @@ fn ready<T>(future: impl Future<Output = T>) -> T {
     }
 }
 
-fn float<B: Backend>(t: B::FloatTensorPrimitive) -> TensorData {
+pub(crate) fn float<B: Backend>(t: B::FloatTensorPrimitive) -> TensorData {
     ready(B::float_into_data(t)).expect("float read")
 }
 
-fn int<B: Backend>(t: B::IntTensorPrimitive) -> TensorData {
+pub(crate) fn int<B: Backend>(t: B::IntTensorPrimitive) -> TensorData {
     ready(B::int_into_data(t)).expect("int read")
 }
 
-fn boolean<B: Backend>(t: B::BoolTensorPrimitive) -> TensorData {
+pub(crate) fn boolean<B: Backend>(t: B::BoolTensorPrimitive) -> TensorData {
     ready(B::bool_into_data(t)).expect("bool read")
 }
 
 /// A `[rows, columns]` float matrix of values in about `[-2, 2]`, the same
 /// on every backend.
-fn matrix(rows: usize, columns: usize, seed: u32) -> TensorData {
+pub(crate) fn matrix(rows: usize, columns: usize, seed: u32) -> TensorData {
     let values: Vec<f32> = (0..rows * columns)
         .map(|i| {
             let h = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed.wrapping_mul(40_503));
@@ -52,71 +51,48 @@ fn matrix(rows: usize, columns: usize, seed: u32) -> TensorData {
     TensorData::new(values, [rows, columns])
 }
 
-/// The cases: a name and a function of the backend giving its results.
-macro_rules! cases {
+/// A case: its name, and its results on `Tpu` and on `Flex`.
+pub(crate) type Case = (&'static str, fn() -> Vec<TensorData>, fn() -> Vec<TensorData>);
+
+/// The cases of the functions named, each generic over the backend:
+/// `fn name<B: Backend>(device: &B::Device) -> Vec<TensorData>`.
+macro_rules! case_list {
     ($($name:ident),* $(,)?) => {
-        fn cases() -> Vec<(&'static str, fn() -> Vec<TensorData>, fn() -> Vec<TensorData>)> {
-            vec![$((stringify!($name), || $name::<Tpu>(&device()), || $name::<Flex>(&FlexDevice))),*]
+        pub(crate) fn cases() -> Vec<$crate::Case> {
+            vec![$((
+                stringify!($name),
+                || $name::<burn_tpu::Tpu>(&$crate::device()),
+                || $name::<burn_flex::Flex>(&burn_flex::FlexDevice),
+            )),*]
         }
     };
 }
+pub(crate) use case_list;
 
-cases!(exp, add_broadcast, add_scalar, sums, max_min_dim, lower, matmul, matmul_batched, int_add);
+// One file of cases per file of `src/lower`.
+mod activation;
+mod base;
+mod float;
+mod int;
+mod logic;
+mod module;
+mod numeric;
 
-fn exp<B: Backend>(d: &B::Device) -> Vec<TensorData> {
-    vec![float::<B>(B::float_exp(B::float_from_data(matrix(5, 300, 1), d)))]
-}
-
-fn add_broadcast<B: Backend>(d: &B::Device) -> Vec<TensorData> {
-    let x = B::float_from_data(matrix(4, 7, 2), d);
-    let row = B::float_from_data(matrix(1, 7, 3), d);
-    vec![float::<B>(B::float_add(x, row))]
-}
-
-fn add_scalar<B: Backend>(d: &B::Device) -> Vec<TensorData> {
-    vec![float::<B>(B::float_add_scalar(B::float_from_data(matrix(3, 3, 4), d), 0.75.into()))]
-}
-
-fn sums<B: Backend>(d: &B::Device) -> Vec<TensorData> {
-    let x = B::float_from_data(matrix(33, 1000, 5), d);
-    vec![
-        float::<B>(B::float_sum_dim(x.clone(), 1)),
-        float::<B>(B::float_sum_dim(x.clone(), 0)),
-        float::<B>(B::float_sum(x)),
+fn cases() -> Vec<Case> {
+    [
+        numeric::cases(),
+        base::cases(),
+        float::cases(),
+        int::cases(),
+        logic::cases(),
+        activation::cases(),
+        module::cases(),
     ]
-}
-
-fn max_min_dim<B: Backend>(d: &B::Device) -> Vec<TensorData> {
-    let x = B::float_from_data(matrix(9, 130, 6), d);
-    vec![float::<B>(B::float_max_dim(x.clone(), 1)), float::<B>(B::float_min_dim(x, 0))]
-}
-
-fn lower<B: Backend>(d: &B::Device) -> Vec<TensorData> {
-    let x = B::float_from_data(matrix(6, 6, 7), d);
-    let y = B::float_from_data(matrix(6, 6, 8), d);
-    vec![boolean::<B>(B::float_lower(x, y, BoolStore::Native))]
-}
-
-fn matmul<B: Backend>(d: &B::Device) -> Vec<TensorData> {
-    let x = B::float_from_data(matrix(37, 300, 9), d);
-    let w = B::float_from_data(matrix(300, 129, 10), d);
-    vec![float::<B>(B::float_matmul(x, w))]
-}
-
-fn matmul_batched<B: Backend>(d: &B::Device) -> Vec<TensorData> {
-    let x = B::float_reshape(B::float_from_data(matrix(6, 20, 11), d), [3, 2, 20].into());
-    let w = B::float_reshape(B::float_from_data(matrix(20, 5, 12), d), [1, 20, 5].into());
-    vec![float::<B>(B::float_matmul(x, w))]
-}
-
-fn int_add<B: Backend>(d: &B::Device) -> Vec<TensorData> {
-    let n = B::int_from_data(TensorData::from([[3i32, -4, 5], [7, 0, -9]]), d);
-    let m = B::int_from_data(TensorData::from([[10i32, 20, 30]]), d);
-    vec![int::<B>(B::int_add(n, m))]
+    .concat()
 }
 
 /// The device the `Tpu` side of the cases runs on.
-fn device() -> TpuDevice {
+pub(crate) fn device() -> TpuDevice {
     if std::env::args().any(|a| a == "--check") { TpuDevice::Check } else { TpuDevice::Tpu(0) }
 }
 

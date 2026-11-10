@@ -158,14 +158,28 @@ impl Lowering {
         out: &TensorIr,
         body: impl for<'c> Fn(Kx<'c>, &[Tile<'c, 2, K>]) -> Tile<'c, 2, O>,
     ) -> Result<(), Error> {
-        let dims = dims(out);
-        let mut values = Vec::with_capacity(inputs.len());
-        for input in inputs {
-            let value = self.input_as(input, K::DTYPE)?;
-            values.push(self.broadcast(value, &dims)?);
-        }
-        let result = kernels::map::<K, O>(&mut self.g, key, &values, body)?;
+        let values = inputs.iter().map(|t| self.input(t)).collect::<Result<Vec<_>, _>>()?;
+        let result = self.map::<K, O>(key, &values, &dims(out), body)?;
         self.output(out, result)
+    }
+
+    /// [`Lowering::elementwise`] on values of the program rather than
+    /// tensors, for an operation made of several kernels: `values` are
+    /// converted to the dtype of `K` and broadcast to `dims`; the result has
+    /// the dtype of `O`.
+    pub(crate) fn map<K: Compute, O: Compute>(
+        &mut self,
+        key: &str,
+        values: &[Value],
+        dims: &[i64],
+        body: impl for<'c> Fn(Kx<'c>, &[Tile<'c, 2, K>]) -> Tile<'c, 2, O>,
+    ) -> Result<Value, Error> {
+        let mut laid = Vec::with_capacity(values.len());
+        for &value in values {
+            let value = self.convert(value, K::DTYPE)?;
+            laid.push(self.broadcast(value, dims)?);
+        }
+        kernels::map::<K, O>(&mut self.g, key, &laid, body)
     }
 
     /// `out` = `input` combined along `axes` by `combine`, computed in the
@@ -178,9 +192,21 @@ impl Lowering {
         axes: &[usize],
         combine: Combine,
     ) -> Result<(), Error> {
-        let value = self.input_as(input, K::DTYPE)?;
-        let result = kernels::reduce::<K>(&mut self.g, value, axes, combine)?;
+        let value = self.input(input)?;
+        let result = self.reduce_value::<K>(value, axes, combine)?;
         self.output(out, result)
+    }
+
+    /// [`Lowering::reduce`] on a value of the program: `value` converted to
+    /// the dtype of `K`, combined along `axes`, which keep size 1.
+    pub(crate) fn reduce_value<K: Reducible>(
+        &mut self,
+        value: Value,
+        axes: &[usize],
+        combine: Combine,
+    ) -> Result<Value, Error> {
+        let value = self.convert(value, K::DTYPE)?;
+        kernels::reduce::<K>(&mut self.g, value, axes, combine)
     }
 
     /// `out` = `lhs @ rhs` in `f32`, Burn's matrix product: the last two
