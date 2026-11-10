@@ -2,10 +2,12 @@
 
 use tpu_kernel::DimensionSemantics::Parallel;
 use tpu_kernel::{
-    Comparison, ContractPrecision, DType, DotOptions, Grid, IndexMap, Ix, Kernel, KernelBuilder,
-    KernelError, OperandSpec, Tile,
+    ContractPrecision, DType, DotOptions, Grid, IndexMap, Ix, Kernel, KernelBuilder, KernelError,
+    Tile as RawTile,
 };
-use tpu_types::{TensorSpec, spec};
+use tpu_kiln::{
+    Float, FloatDType, In, Int, IntDType, Kx, Signature, Spec, Tile, Vmem, lift1, lift2,
+};
 
 use super::Numerics;
 
@@ -101,7 +103,7 @@ pub fn linear_with(
     if options.precise && options.numerics != Numerics::F32 {
         return Err(KernelError::Operand("a precise product needs f32 activations".into()));
     }
-    let act = |dims: [i64; 2]| options.numerics.spec(dims);
+    let dtype = options.numerics.float_dtype();
     let bn = block_width_for(n, k, if options.precise { 6 } else { 2 })?;
     let rb = if rows > ROW_BLOCK { ROW_BLOCK } else { rows };
     if rows % rb != 0 {
@@ -125,107 +127,97 @@ pub fn linear_with(
             Ok(vec![row, grid[column]])
         })
     };
-    let grid = if row_blocks > 1 {
+    let mut kernel = Signature::new("linear");
+    kernel.grid(if row_blocks > 1 {
         Grid::new([row_blocks, n / bn]).semantics([Parallel, Parallel])
     } else {
         Grid::new([n / bn]).semantics([Parallel])
-    };
-    let mut builder = Kernel::builder("linear")
-        .grid(grid)
-        .input(OperandSpec::blocked(act([rows, k]), [rb, k], x_map()))
-        .input(OperandSpec::blocked(spec::bf16([n, k]), [bn, k], w_map()));
-    if options.bias {
-        builder = builder.input(OperandSpec::blocked(spec::f32([1, n]), [1, bn], bias_map()));
-    }
-    if options.residual {
-        builder = builder.input(OperandSpec::blocked(act([rows, n]), [rb, bn], out_map()));
-    }
-    builder.output(OperandSpec::blocked(act([rows, n]), [rb, bn], out_map())).build(
-        move |b, args| {
-            let x = b.load(&args.input(0)?)?;
-            let w = b.load(&args.input(1)?)?;
-            let mut y = if options.precise {
-                let w = b.cast(w, DType::F32)?;
-                let precise = DotOptions {
-                    transpose_rhs: true,
-                    precision: Some(ContractPrecision::Fp32),
-                    ..DotOptions::default()
-                };
-                b.dot_with(x, w, precise)?
-            } else {
-                project(b, x, w)?
+    });
+    let x = kernel.input_blocked(Spec::new(dtype, [rows, k]), [rb, k], x_map());
+    let w = kernel.input_blocked(Spec::new(FloatDType::BF16, [n, k]), [bn, k], w_map());
+    let bias = options
+        .bias
+        .then(|| kernel.input_blocked(Spec::new(FloatDType::F32, [1, n]), [1, bn], bias_map()));
+    let residual = options
+        .residual
+        .then(|| kernel.input_blocked(Spec::new(dtype, [rows, n]), [rb, bn], out_map()));
+    let out = kernel.output_blocked(Spec::new(dtype, [rows, n]), [rb, bn], out_map());
+    Ok(kernel.build(move |kx, args| {
+        let x = kx.open_in(args, x)?.load();
+        let w = kx.open_in(args, w)?.load();
+        let mut y = if options.precise {
+            let precise = DotOptions {
+                transpose_rhs: true,
+                precision: Some(ContractPrecision::Fp32),
+                ..DotOptions::default()
             };
-            let mut next = 2;
-            if options.bias {
-                let bias = b.load(&args.input(next)?)?;
-                let bias = b.broadcast_to(bias, &[rb, bn])?;
-                y = b.add(y, bias)?;
-                next += 1;
-            }
-            y = match options.activation {
-                Activation::Identity => y,
-                Activation::Gelu => gelu(b, y)?,
-                Activation::GeluTanh => gelu_tanh(b, y)?,
-            };
-            if options.residual {
-                let r = b.load(&args.input(next)?)?;
-                let r = b.cast(r, DType::F32)?;
-                y = b.add(y, r)?;
-            }
-            let y = b.cast(y, options.numerics.dtype())?;
-            b.store(&args.output(0)?, y)
-        },
-    )
+            x.dot_with(w.cast(FloatDType::F32), precise)
+        } else {
+            project_tiles(x, w)
+        };
+        if let Some(bias) = bias {
+            y += kx.open_in(args, bias)?.load().broadcast_to([rb, bn]);
+        }
+        y = match options.activation {
+            Activation::Identity => y,
+            Activation::Gelu => gelu(y),
+            Activation::GeluTanh => gelu_tanh(y),
+        };
+        if let Some(residual) = residual {
+            y += kx.open_in(args, residual)?.load().cast(FloatDType::F32);
+        }
+        kx.open_out(args, out)?.store(y.cast(dtype));
+        Ok(())
+    })?)
 }
 
 /// `x * Φ(x)`, `Φ` the normal CDF, with `erf` from Abramowitz and Stegun
 /// 7.1.26 (absolute error below 1.5e-7).
-fn gelu(b: &mut KernelBuilder<'_>, x: Tile) -> Result<Tile, KernelError> {
-    let scaled = b.splat(std::f64::consts::FRAC_1_SQRT_2, x)?;
-    let u = b.mul(x, scaled)?;
-    let z = b.abs(u)?;
-    let p = b.splat(0.327_591_1, z)?;
-    let one = b.splat(1.0, z)?;
-    let pz = b.mul(p, z)?;
-    let denominator = b.add(one, pz)?;
-    let t = b.div(one, denominator)?;
-    let mut poly = b.splat(1.061_405_429, t)?;
+fn gelu<const D: usize>(x: Tile<'_, D, Float>) -> Tile<'_, D, Float> {
+    let scaled = x.splat(std::f64::consts::FRAC_1_SQRT_2);
+    let u = x * scaled;
+    let z = u.abs();
+    let p = z.splat(0.327_591_1);
+    let one = z.splat(1.0);
+    let pz = p * z;
+    let denominator = one + pz;
+    let t = one / denominator;
+    let mut poly = t.splat(1.061_405_429);
     for coefficient in [-1.453_152_027, 1.421_413_741, -0.284_496_736, 0.254_829_592] {
-        let product = b.mul(poly, t)?;
-        let c = b.splat(coefficient, t)?;
-        poly = b.add(product, c)?;
+        let product = poly * t;
+        let c = t.splat(coefficient);
+        poly = product + c;
     }
-    poly = b.mul(poly, t)?;
-    let square = b.mul(z, z)?;
-    let negated = b.neg(square)?;
-    let decay = b.exp(negated)?;
-    let tail = b.mul(poly, decay)?;
-    let erf_abs = b.sub(one, tail)?;
-    let zero = b.splat(0.0, u)?;
-    let negative = b.compare_tiles(u, Comparison::Lt, zero)?;
-    let flipped = b.neg(erf_abs)?;
-    let erf = b.select_tiles(negative, flipped, erf_abs)?;
-    let cdf = b.add(one, erf)?;
-    let half = b.splat(0.5, x)?;
-    let cdf = b.mul(cdf, half)?;
-    b.mul(x, cdf)
+    poly *= t;
+    let square = z * z;
+    let decay = (-square).exp();
+    let tail = poly * decay;
+    let erf_abs = one - tail;
+    let zero = u.splat(0.0);
+    let negative = u.lt(zero);
+    let flipped = -erf_abs;
+    let erf = negative.select(flipped, erf_abs);
+    let cdf = one + erf;
+    let half = x.splat(0.5);
+    let cdf = cdf * half;
+    x * cdf
 }
 
 /// `0.5 x (1 + tanh(sqrt(2 / π) (x + 0.044715 x^3)))`.
-fn gelu_tanh(b: &mut KernelBuilder<'_>, x: Tile) -> Result<Tile, KernelError> {
-    let cube = b.mul(x, x)?;
-    let cube = b.mul(cube, x)?;
-    let c = b.splat(0.044_715, x)?;
-    let cube = b.mul(cube, c)?;
-    let inner = b.add(x, cube)?;
-    let scale = b.splat((2.0 / std::f64::consts::PI).sqrt(), x)?;
-    let inner = b.mul(inner, scale)?;
-    let tanh = b.tanh(inner)?;
-    let one = b.splat(1.0, x)?;
-    let sum = b.add(one, tanh)?;
-    let half = b.splat(0.5, x)?;
-    let half_x = b.mul(x, half)?;
-    b.mul(half_x, sum)
+fn gelu_tanh<const D: usize>(x: Tile<'_, D, Float>) -> Tile<'_, D, Float> {
+    let cube = x * x;
+    let cube = cube * x;
+    let c = x.splat(0.044_715);
+    let cube = cube * c;
+    let inner = x + cube;
+    let scale = x.splat((2.0 / std::f64::consts::PI).sqrt());
+    let inner = inner * scale;
+    let tanh = inner.tanh();
+    let one = x.splat(1.0);
+    let sum = one + tanh;
+    let half = x.splat(0.5);
+    let half_x = x * half;
+    half_x * sum
 }
 
 /// `x[rows, k] @ w[n, k].T`, accumulated in `f32`, plus `residual[rows, n]`
@@ -242,32 +234,27 @@ pub fn linear(
     residual: bool,
     numerics: Numerics,
 ) -> Result<Kernel, KernelError> {
+    let dtype = numerics.float_dtype();
     let bn = block_width(n, k)?;
-    let mut builder = Kernel::builder(if residual { "linear_residual" } else { "linear" })
-        .grid(Grid::new([n / bn]).semantics([Parallel]))
-        .input(OperandSpec::vmem(numerics.spec([rows, k])))
-        .input(OperandSpec::blocked(spec::bf16([n, k]), [bn, k], rows_of_weight()));
-    if residual {
-        builder = builder.input(OperandSpec::blocked(
-            numerics.spec([rows, n]),
-            [rows, bn],
-            columns_of_activation(),
-        ));
-    }
-    builder
-        .output(OperandSpec::blocked(numerics.spec([rows, n]), [rows, bn], columns_of_activation()))
-        .build(move |b, args| {
-            let x = b.load(&args.input(0)?)?;
-            let w = b.load(&args.input(1)?)?;
-            let mut y = project(b, x, w)?;
-            if residual {
-                let r = b.load(&args.input(2)?)?;
-                let r = b.cast(r, DType::F32)?;
-                y = b.add(y, r)?;
-            }
-            let y = b.cast(y, numerics.dtype())?;
-            b.store(&args.output(0)?, y)
-        })
+    let mut kernel = Signature::new(if residual { "linear_residual" } else { "linear" });
+    kernel.grid(Grid::new([n / bn]).semantics([Parallel]));
+    let x = kernel.input(Spec::new(dtype, [rows, k]));
+    let w = kernel.input_blocked(Spec::new(FloatDType::BF16, [n, k]), [bn, k], rows_of_weight());
+    let r = residual.then(|| {
+        kernel.input_blocked(Spec::new(dtype, [rows, n]), [rows, bn], columns_of_activation())
+    });
+    let out =
+        kernel.output_blocked(Spec::new(dtype, [rows, n]), [rows, bn], columns_of_activation());
+    Ok(kernel.build(move |kx, args| {
+        let x = kx.open_in(args, x)?.load();
+        let w = kx.open_in(args, w)?.load();
+        let mut y = project_tiles(x, w);
+        if let Some(r) = r {
+            y += kx.open_in(args, r)?.load().cast(FloatDType::F32);
+        }
+        kx.open_out(args, out)?.store(y.cast(dtype));
+        Ok(())
+    })?)
 }
 
 /// [`linear`] without the residual and with an `f32` output: one core's
@@ -280,17 +267,21 @@ pub fn linear_partial(
     numerics: Numerics,
 ) -> Result<Kernel, KernelError> {
     let bn = block_width(n, k)?;
-    Kernel::builder("linear_partial")
-        .grid(Grid::new([n / bn]).semantics([Parallel]))
-        .input(OperandSpec::vmem(numerics.spec([rows, k])))
-        .input(OperandSpec::blocked(spec::bf16([n, k]), [bn, k], rows_of_weight()))
-        .output(OperandSpec::blocked(spec::f32([rows, n]), [rows, bn], columns_of_activation()))
-        .build(move |b, args| {
-            let x = b.load(&args.input(0)?)?;
-            let w = b.load(&args.input(1)?)?;
-            let y = project(b, x, w)?;
-            b.store(&args.output(0)?, y)
-        })
+    let mut kernel = Signature::new("linear_partial");
+    kernel.grid(Grid::new([n / bn]).semantics([Parallel]));
+    let x = kernel.input(Spec::new(numerics.float_dtype(), [rows, k]));
+    let w = kernel.input_blocked(Spec::new(FloatDType::BF16, [n, k]), [bn, k], rows_of_weight());
+    let out = kernel.output_blocked(
+        Spec::new(FloatDType::F32, [rows, n]),
+        [rows, bn],
+        columns_of_activation(),
+    );
+    Ok(kernel.build(move |kx, args| {
+        let x = kx.open_in(args, x)?.load();
+        let w = kx.open_in(args, w)?.load();
+        kx.open_out(args, out)?.store(project_tiles(x, w));
+        Ok(())
+    })?)
 }
 
 /// `silu(x @ gate.T) * (x @ up.T)`: the gated MLP up-projection.
@@ -298,25 +289,26 @@ pub fn linear_partial(
 /// Inputs: `x` (`[rows, k]`), `gate` and `up` (`bf16[n, k]`). Output:
 /// `[rows, n]`; activations of the `numerics` type.
 pub fn swiglu(rows: i64, k: i64, n: i64, numerics: Numerics) -> Result<Kernel, KernelError> {
+    let dtype = numerics.float_dtype();
     // Two weight blocks per step: half the width of a plain product.
     let bn = block_width(n, 2 * k)?;
-    Kernel::builder("swiglu")
-        .grid(Grid::new([n / bn]).semantics([Parallel]))
-        .input(OperandSpec::vmem(numerics.spec([rows, k])))
-        .input(OperandSpec::blocked(spec::bf16([n, k]), [bn, k], rows_of_weight()))
-        .input(OperandSpec::blocked(spec::bf16([n, k]), [bn, k], rows_of_weight()))
-        .output(OperandSpec::blocked(numerics.spec([rows, n]), [rows, bn], columns_of_activation()))
-        .build(move |b, args| {
-            let x = b.load(&args.input(0)?)?;
-            let gate_w = b.load(&args.input(1)?)?;
-            let up_w = b.load(&args.input(2)?)?;
-            let gate = project(b, x, gate_w)?;
-            let up = project(b, x, up_w)?;
-            let silu = silu(b, gate)?;
-            let y = b.mul(silu, up)?;
-            let y = b.cast(y, numerics.dtype())?;
-            b.store(&args.output(0)?, y)
-        })
+    let mut kernel = Signature::new("swiglu");
+    kernel.grid(Grid::new([n / bn]).semantics([Parallel]));
+    let x = kernel.input(Spec::new(dtype, [rows, k]));
+    let gate = kernel.input_blocked(Spec::new(FloatDType::BF16, [n, k]), [bn, k], rows_of_weight());
+    let up = kernel.input_blocked(Spec::new(FloatDType::BF16, [n, k]), [bn, k], rows_of_weight());
+    let out =
+        kernel.output_blocked(Spec::new(dtype, [rows, n]), [rows, bn], columns_of_activation());
+    Ok(kernel.build(move |kx, args| {
+        let x = kx.open_in(args, x)?.load();
+        let gate_w = kx.open_in(args, gate)?.load();
+        let up_w = kx.open_in(args, up)?.load();
+        let gate = project_tiles(x, gate_w);
+        let up = project_tiles(x, up_w);
+        let y = silu_tile(gate) * up;
+        kx.open_out(args, out)?.store(y.cast(dtype));
+        Ok(())
+    })?)
 }
 
 /// Weights of an int4 matrix packed in an `s32`: [`INT4_PER_WORD`] of them.
@@ -358,16 +350,26 @@ fn check_int4(k: i64, group: i64) -> Result<(), KernelError> {
 /// that each nibble is a contiguous slice of `k`. `scales` is `[k / group,
 /// block]` of the `scales` type (`f32` or `bf16`), one per group of `group`
 /// inputs and output.
-fn int4_operands(k: i64, n: i64, bn: i64, group: i64, scales: DType) -> [OperandSpec; 2] {
-    let scales = TensorSpec::new(scales, vec![k / group, n]);
-    [
-        OperandSpec::blocked(
-            spec::s32([k / INT4_PER_WORD, n]),
-            [k / INT4_PER_WORD, bn],
-            columns_of_activation(),
-        ),
-        OperandSpec::blocked(scales, [k / group, bn], columns_of_activation()),
-    ]
+fn int4_operands(
+    kernel: &mut Signature,
+    k: i64,
+    n: i64,
+    bn: i64,
+    group: i64,
+    scales: DType,
+) -> Result<(In<2, Int>, In<2, Float>), KernelError> {
+    let scales = float_target(scales)?;
+    let packed = kernel.input_blocked(
+        Spec::new(IntDType::S32, [k / INT4_PER_WORD, n]),
+        [k / INT4_PER_WORD, bn],
+        columns_of_activation(),
+    );
+    let scales = kernel.input_blocked(
+        Spec::new(scales, [k / group, n]),
+        [k / group, bn],
+        columns_of_activation(),
+    );
+    Ok((packed, scales))
 }
 
 /// `x @ w` for an int4 `w` given as [`int4_operands`], read from VMEM a
@@ -376,63 +378,67 @@ fn int4_operands(k: i64, n: i64, bn: i64, group: i64, scales: DType) -> [Operand
 /// unpacked (a shift left then an arithmetic shift right leave the signed
 /// value) and multiplied with its part of `x` (rounded to `bf16`), scaled as
 /// [`scaled_product`] does; accumulated in `f32`.
-fn project_int4(
-    b: &mut KernelBuilder<'_>,
-    x: Tile,
-    packed: &tpu_kernel::Ref,
-    scales: &tpu_kernel::Ref,
+fn project_int4<'c>(
+    kx: Kx<'c>,
+    x: Tile<'c, 2, Float>,
+    packed: &Vmem<'c, 2, Int>,
+    scales: &Vmem<'c, 2, Float>,
     group: i64,
-) -> Result<Tile, KernelError> {
-    project_int4_with(b, x, packed, scales, group, false)
+) -> Tile<'c, 2, Float> {
+    project_int4_with(kx, x, packed, scales, group, false)
 }
 
-fn project_int4_with(
-    b: &mut KernelBuilder<'_>,
-    x: Tile,
-    packed: &tpu_kernel::Ref,
-    scales: &tpu_kernel::Ref,
+fn project_int4_with<'c>(
+    kx: Kx<'c>,
+    x: Tile<'c, 2, Float>,
+    packed: &Vmem<'c, 2, Int>,
+    scales: &Vmem<'c, 2, Float>,
     group: i64,
     reconstruct: bool,
-) -> Result<Tile, KernelError> {
-    let x = b.cast(x, DType::BF16)?;
-    let (rows, k) = (b.dims(x)[0], b.dims(x)[1]);
+) -> Tile<'c, 2, Float> {
+    let x = x.cast(FloatDType::BF16);
+    let [rows, k] = x.dims();
     let slice = k / INT4_PER_WORD;
     let window = int4_window(group);
     let groups = window / group;
-    let mut acc = None;
+    let mut acc: Option<Tile<'c, 2, Float>> = None;
     for t in 0..slice / window {
-        let words = b.load(&packed.at([Ix::ds((t * window) as i32, window), Ix::All]))?;
+        let words = packed.load_at([Ix::ds((t * window) as i32, window), Ix::All]);
         for j in 0..INT4_PER_WORD {
-            let up = b.splat((28 - 4 * j) as f64, words)?;
-            let down = b.splat(28.0, words)?;
-            let raised = b.shift_left(words, up)?;
-            let weights = b.shift_right(raised, down)?;
-            let weights = b.cast(weights, DType::F32)?;
+            let weights = nibble(words, j);
             let first = j * slice + t * window;
             let rows_of_scales = [Ix::ds((first / group) as i32, groups), Ix::All];
-            let window_scales = b.load(&scales.at(rows_of_scales))?;
-            let window_scales = b.cast(window_scales, DType::F32)?;
-            let part = b.slice(x, &[0, first], &[rows, window])?;
+            let window_scales = scales.load_at(rows_of_scales).cast(FloatDType::F32);
+            let part = x.slice([0, first], [rows, window]);
             let product = if reconstruct {
-                let mut rows_of_scales = Vec::new();
-                for g in 0..groups {
-                    let row = b.slice(window_scales, &[g, 0], &[1, b.dims(window_scales)[1]])?;
-                    rows_of_scales.push(b.broadcast_to(row, &[group, b.dims(window_scales)[1]])?);
-                }
-                let scales = b.concatenate(&rows_of_scales, 0)?;
-                let weights = b.mul(weights, scales)?;
-                let weights = b.cast(weights, DType::BF16)?;
-                b.dot(part, weights)?
+                let width = window_scales.dims()[1];
+                let spread: Vec<_> = (0..groups)
+                    .map(|g| window_scales.slice([g, 0], [1, width]).broadcast_to([group, width]))
+                    .collect();
+                let scales = kx.concat(&spread, 0);
+                let weights = (weights * scales).cast(FloatDType::BF16);
+                part.dot(weights)
             } else {
-                scaled_product(b, part, weights, window_scales, group)?
+                scaled_product(kx, part, weights, window_scales, group)
             };
             acc = Some(match acc {
-                Some(acc) => b.add(acc, product)?,
+                Some(acc) => acc + product,
                 None => product,
             });
         }
     }
-    acc.ok_or_else(|| KernelError::Shape("an int4 product with no inputs".to_owned()))
+    acc.unwrap_or_else(|| {
+        kx.raw::<()>(|_| Err(KernelError::Shape("an int4 product with no inputs".to_owned())));
+        x
+    })
+}
+
+/// The signed 4-bit value in bits `4j..4j + 4` of each word, as `f32`: a shift left, then
+/// an arithmetic shift right.
+fn nibble<'c>(words: Tile<'c, 2, Int>, j: i64) -> Tile<'c, 2, Float> {
+    let up = words.splat((28 - 4 * j) as f64);
+    let down = words.splat(28.0);
+    ((words << up) >> down).cast(FloatDType::F32)
 }
 
 /// `part @ (weights * scales)` for one window of int4 `weights` (`f32[window,
@@ -441,30 +447,24 @@ fn project_int4_with(
 /// (groups of 128 or more), the integers go to the MXU as they are (exact in
 /// `bf16`) and the scales multiply the product, `rows` values per column
 /// instead of `window`; smaller groups scale each weight, rounded to `bf16`.
-fn scaled_product(
-    b: &mut KernelBuilder<'_>,
-    part: Tile,
-    weights: Tile,
-    scales: Tile,
+fn scaled_product<'c>(
+    kx: Kx<'c>,
+    part: Tile<'c, 2, Float>,
+    weights: Tile<'c, 2, Float>,
+    scales: Tile<'c, 2, Float>,
     group: i64,
-) -> Result<Tile, KernelError> {
-    let (rows, width) = (b.dims(part)[0], b.dims(weights)[1]);
-    let groups = b.dims(scales)[0];
+) -> Tile<'c, 2, Float> {
+    let (rows, width) = (part.dims()[0], weights.dims()[1]);
+    let groups = scales.dims()[0];
     if groups == 1 {
-        let weights = b.cast(weights, DType::BF16)?;
-        let product = b.dot(part, weights)?;
-        let scales = b.broadcast_to(scales, &[rows, width])?;
-        return b.mul(product, scales);
+        let product = part.dot(weights.cast(FloatDType::BF16));
+        return product * scales.broadcast_to([rows, width]);
     }
-    let mut spread = Vec::new();
-    for g in 0..groups {
-        let row = b.slice(scales, &[g, 0], &[1, width])?;
-        spread.push(b.broadcast_to(row, &[group, width])?);
-    }
-    let spread = b.concatenate(&spread, 0)?;
-    let weights = b.mul(weights, spread)?;
-    let weights = b.cast(weights, DType::BF16)?;
-    b.dot(part, weights)
+    let spread: Vec<_> = (0..groups)
+        .map(|g| scales.slice([g, 0], [1, width]).broadcast_to([group, width]))
+        .collect();
+    let spread = kx.concat(&spread, 0);
+    part.dot((weights * spread).cast(FloatDType::BF16))
 }
 
 /// Packs int4 weights `q` (`[k, n]`, row-major, each in `-8..8`) the way
@@ -516,35 +516,28 @@ pub fn linear_int4_with(
     reconstruct: bool,
 ) -> Result<Kernel, KernelError> {
     check_int4(k, group)?;
+    let dtype = numerics.float_dtype();
     let bn = int4_block_width(n, k)?;
-    let [packed, scales] = int4_operands(k, n, bn, group, scales);
     let name = if residual { "linear_int4_residual" } else { "linear_int4" };
-    let mut builder = Kernel::builder(name)
-        .grid(Grid::new([n / bn]).semantics([Parallel]))
-        .input(OperandSpec::vmem(numerics.spec([rows, k])))
-        .input(packed)
-        .input(scales);
-    if residual {
-        builder = builder.input(OperandSpec::blocked(
-            numerics.spec([rows, n]),
-            [rows, bn],
-            columns_of_activation(),
-        ));
-    }
-    builder
-        .output(OperandSpec::blocked(numerics.spec([rows, n]), [rows, bn], columns_of_activation()))
-        .build(move |b, args| {
-            let x = b.load(&args.input(0)?)?;
-            let (packed, scales) = (args.input(1)?, args.input(2)?);
-            let mut y = project_int4_with(b, x, &packed, &scales, group, reconstruct)?;
-            if residual {
-                let r = b.load(&args.input(3)?)?;
-                let r = b.cast(r, DType::F32)?;
-                y = b.add(y, r)?;
-            }
-            let y = b.cast(y, numerics.dtype())?;
-            b.store(&args.output(0)?, y)
-        })
+    let mut kernel = Signature::new(name);
+    kernel.grid(Grid::new([n / bn]).semantics([Parallel]));
+    let x = kernel.input(Spec::new(dtype, [rows, k]));
+    let (packed, scales) = int4_operands(&mut kernel, k, n, bn, group, scales)?;
+    let r = residual.then(|| {
+        kernel.input_blocked(Spec::new(dtype, [rows, n]), [rows, bn], columns_of_activation())
+    });
+    let out =
+        kernel.output_blocked(Spec::new(dtype, [rows, n]), [rows, bn], columns_of_activation());
+    Ok(kernel.build(move |kx, args| {
+        let x = kx.open_in(args, x)?.load();
+        let (packed, scales) = (kx.open_in(args, packed)?, kx.open_in(args, scales)?);
+        let mut y = project_int4_with(kx, x, &packed, &scales, group, reconstruct);
+        if let Some(r) = r {
+            y += kx.open_in(args, r)?.load().cast(FloatDType::F32);
+        }
+        kx.open_out(args, out)?.store(y.cast(dtype));
+        Ok(())
+    })?)
 }
 
 /// Outputs of a block of [`linear_int4_partial`]: eight slices of 128, one
@@ -599,58 +592,54 @@ pub fn linear_int4_partial(
     if k * lanes * 4 > 2 * MAX_BLOCK_BYTES {
         return Err(KernelError::Shape(format!("{k} int4 inputs are too many for one block")));
     }
+    let scales = float_target(scales)?;
     let groups = window / group;
-    Kernel::builder("linear_int4_partial")
-        .grid(Grid::new([n / INT4_OUTPUT_BLOCK]).semantics([Parallel]))
-        .input(OperandSpec::vmem(numerics.spec([rows, k])))
-        .input(OperandSpec::blocked(
-            spec::s32([k, n / INT4_PER_WORD]),
-            [k, lanes],
-            columns_of_activation(),
-        ))
-        .input(OperandSpec::blocked(
-            TensorSpec::new(scales, vec![k / group, n]),
-            [k / group, INT4_OUTPUT_BLOCK],
-            columns_of_activation(),
-        ))
-        .output(OperandSpec::blocked(
-            spec::f32([rows, n]),
-            [rows, INT4_OUTPUT_BLOCK],
-            columns_of_activation(),
-        ))
-        .build(move |b, args| {
-            let x = b.load(&args.input(0)?)?;
-            let x = b.cast(x, DType::BF16)?;
-            let (packed, scales) = (args.input(1)?, args.input(2)?);
-            let mut acc: Vec<Option<Tile>> = vec![None; INT4_PER_WORD as usize];
-            for t in 0..k / window {
-                let words = b.load(&packed.at([Ix::ds((t * window) as i32, window), Ix::All]))?;
-                let rows_of_scales = [Ix::ds((t * window / group) as i32, groups), Ix::All];
-                let window_scales = b.load(&scales.at(rows_of_scales))?;
-                let window_scales = b.cast(window_scales, DType::F32)?;
-                let part = b.slice(x, &[0, t * window], &[rows, window])?;
-                for (j, acc) in acc.iter_mut().enumerate() {
-                    let j = j as i64;
-                    let up = b.splat((28 - 4 * j) as f64, words)?;
-                    let down = b.splat(28.0, words)?;
-                    let raised = b.shift_left(words, up)?;
-                    let weights = b.shift_right(raised, down)?;
-                    let weights = b.cast(weights, DType::F32)?;
-                    let these = b.slice(window_scales, &[0, j * lanes], &[groups, lanes])?;
-                    let product = scaled_product(b, part, weights, these, group)?;
-                    *acc = Some(match *acc {
-                        Some(sum) => b.add(sum, product)?,
-                        None => product,
-                    });
-                }
+    let mut kernel = Signature::new("linear_int4_partial");
+    kernel.grid(Grid::new([n / INT4_OUTPUT_BLOCK]).semantics([Parallel]));
+    let x = kernel.input(Spec::new(numerics.float_dtype(), [rows, k]));
+    let packed = kernel.input_blocked(
+        Spec::new(IntDType::S32, [k, n / INT4_PER_WORD]),
+        [k, lanes],
+        columns_of_activation(),
+    );
+    let scales = kernel.input_blocked(
+        Spec::new(scales, [k / group, n]),
+        [k / group, INT4_OUTPUT_BLOCK],
+        columns_of_activation(),
+    );
+    let out = kernel.output_blocked(
+        Spec::new(FloatDType::F32, [rows, n]),
+        [rows, INT4_OUTPUT_BLOCK],
+        columns_of_activation(),
+    );
+    Ok(kernel.build(move |kx, args| {
+        let x = kx.open_in(args, x)?.load().cast(FloatDType::BF16);
+        let (packed, scales) = (kx.open_in(args, packed)?, kx.open_in(args, scales)?);
+        let mut acc: Vec<Option<Tile<'_, 2, Float>>> = vec![None; INT4_PER_WORD as usize];
+        for t in 0..k / window {
+            let words = packed.load_at([Ix::ds((t * window) as i32, window), Ix::All]);
+            let rows_of_scales = [Ix::ds((t * window / group) as i32, groups), Ix::All];
+            let window_scales = scales.load_at(rows_of_scales).cast(FloatDType::F32);
+            let part = x.slice([0, t * window], [rows, window]);
+            for (j, acc) in acc.iter_mut().enumerate() {
+                let j = j as i64;
+                let weights = nibble(words, j);
+                let these = window_scales.slice([0, j * lanes], [groups, lanes]);
+                let product = scaled_product(kx, part, weights, these, group);
+                *acc = Some(match *acc {
+                    Some(sum) => sum + product,
+                    None => product,
+                });
             }
-            let parts = acc
-                .into_iter()
-                .collect::<Option<Vec<Tile>>>()
-                .ok_or_else(|| KernelError::Shape("an int4 product with no inputs".to_owned()))?;
-            let y = b.concatenate(&parts, 1)?;
-            b.store(&args.output(0)?, y)
-        })
+        }
+        let parts: Option<Vec<Tile<'_, 2, Float>>> = acc.into_iter().collect();
+        let Some(parts) = parts else {
+            kx.raw::<()>(|_| Err(KernelError::Shape("an int4 product with no inputs".to_owned())));
+            return Ok(());
+        };
+        kx.open_out(args, out)?.store(kx.concat(&parts, 1));
+        Ok(())
+    })?)
 }
 
 /// [`swiglu`] with int4 `gate` and `up` matrices: `silu(x @ gate) * (x @
@@ -664,51 +653,75 @@ pub fn swiglu_int4(
     numerics: Numerics,
 ) -> Result<Kernel, KernelError> {
     check_int4(k, group)?;
+    let dtype = numerics.float_dtype();
     // Two matrices per step.
     let bn = int4_block_width(n, 2 * k)?;
-    let [gate_packed, gate_scales] = int4_operands(k, n, bn, group, scales);
-    let [up_packed, up_scales] = int4_operands(k, n, bn, group, scales);
-    Kernel::builder("swiglu_int4")
-        .grid(Grid::new([n / bn]).semantics([Parallel]))
-        .input(OperandSpec::vmem(numerics.spec([rows, k])))
-        .input(gate_packed)
-        .input(gate_scales)
-        .input(up_packed)
-        .input(up_scales)
-        .output(OperandSpec::blocked(numerics.spec([rows, n]), [rows, bn], columns_of_activation()))
-        .build(move |b, args| {
-            let x = b.load(&args.input(0)?)?;
-            let (gate_packed, gate_scales) = (args.input(1)?, args.input(2)?);
-            let (up_packed, up_scales) = (args.input(3)?, args.input(4)?);
-            let gate = project_int4(b, x, &gate_packed, &gate_scales, group)?;
-            let up = project_int4(b, x, &up_packed, &up_scales, group)?;
-            let silu = silu(b, gate)?;
-            let y = b.mul(silu, up)?;
-            let y = b.cast(y, numerics.dtype())?;
-            b.store(&args.output(0)?, y)
-        })
+    let mut kernel = Signature::new("swiglu_int4");
+    kernel.grid(Grid::new([n / bn]).semantics([Parallel]));
+    let x = kernel.input(Spec::new(dtype, [rows, k]));
+    let (gate_packed, gate_scales) = int4_operands(&mut kernel, k, n, bn, group, scales)?;
+    let (up_packed, up_scales) = int4_operands(&mut kernel, k, n, bn, group, scales)?;
+    let out =
+        kernel.output_blocked(Spec::new(dtype, [rows, n]), [rows, bn], columns_of_activation());
+    Ok(kernel.build(move |kx, args| {
+        let x = kx.open_in(args, x)?.load();
+        let (gate_packed, gate_scales) =
+            (kx.open_in(args, gate_packed)?, kx.open_in(args, gate_scales)?);
+        let (up_packed, up_scales) = (kx.open_in(args, up_packed)?, kx.open_in(args, up_scales)?);
+        let gate = project_int4(kx, x, &gate_packed, &gate_scales, group);
+        let up = project_int4(kx, x, &up_packed, &up_scales, group);
+        let y = silu_tile(gate) * up;
+        kx.open_out(args, out)?.store(y.cast(dtype));
+        Ok(())
+    })?)
 }
 
 /// `x @ w.T` with `x` rounded to `bf16`, accumulated in `f32`.
-pub(super) fn project(b: &mut KernelBuilder<'_>, x: Tile, w: Tile) -> Result<Tile, KernelError> {
-    let x = b.cast(x, DType::BF16)?;
-    b.dot_with(x, w, DotOptions { transpose_rhs: true, ..DotOptions::default() })
+pub(super) fn project_tiles<'c>(
+    x: Tile<'c, 2, Float>,
+    w: Tile<'c, 2, Float>,
+) -> Tile<'c, 2, Float> {
+    x.cast(FloatDType::BF16)
+        .dot_with(w, DotOptions { transpose_rhs: true, ..DotOptions::default() })
 }
 
 /// `x * sigmoid(x)`.
-pub(crate) fn silu(b: &mut KernelBuilder<'_>, x: Tile) -> Result<Tile, KernelError> {
-    let negated = b.neg(x)?;
-    let exp = b.exp(negated)?;
-    let one = b.splat(1.0, x)?;
-    let denominator = b.add(one, exp)?;
-    b.div(x, denominator)
+pub(super) fn silu_tile<const D: usize>(x: Tile<'_, D, Float>) -> Tile<'_, D, Float> {
+    let exp = (-x).exp();
+    let one = x.splat(1.0);
+    let denominator = one + exp;
+    x / denominator
 }
 
 /// `1 / (1 + exp(-x))`.
-pub(crate) fn sigmoid(b: &mut KernelBuilder<'_>, x: Tile) -> Result<Tile, KernelError> {
-    let negated = b.neg(x)?;
-    let exp = b.exp(negated)?;
-    let one = b.splat(1.0, x)?;
-    let denominator = b.add(one, exp)?;
-    b.div(one, denominator)
+pub(super) fn sigmoid_tile<const D: usize>(x: Tile<'_, D, Float>) -> Tile<'_, D, Float> {
+    let exp = (-x).exp();
+    let one = x.splat(1.0);
+    let denominator = one + exp;
+    one / denominator
+}
+
+/// [`project_tiles`] for code that holds `tpu-kernel` tiles.
+pub(super) fn project(
+    b: &mut KernelBuilder<'_>,
+    x: RawTile,
+    w: RawTile,
+) -> Result<RawTile, KernelError> {
+    lift2::<2, Float>(b, x, w, project_tiles)
+}
+
+/// `x * sigmoid(x)`.
+pub(crate) fn silu(b: &mut KernelBuilder<'_>, x: RawTile) -> Result<RawTile, KernelError> {
+    lift1::<2, Float>(b, x, silu_tile)
+}
+
+/// `1 / (1 + exp(-x))`.
+pub(crate) fn sigmoid(b: &mut KernelBuilder<'_>, x: RawTile) -> Result<RawTile, KernelError> {
+    lift1::<2, Float>(b, x, sigmoid_tile)
+}
+
+/// The float dtype `dtype`, for scales.
+fn float_target(dtype: DType) -> Result<FloatDType, KernelError> {
+    FloatDType::new(dtype)
+        .ok_or(KernelError::UnsupportedDType { op: "int4 scales (f32 or bf16)", dtype })
 }

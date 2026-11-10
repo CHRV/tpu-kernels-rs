@@ -9,6 +9,7 @@ use tpu_kernel::{
     Comparison, DType, DotOptions, Grid, IndexMap, Ix, Kernel, KernelError, OperandSpec,
     ScratchSpec,
 };
+use tpu_kiln::{Dim, Float, FloatDType, Int, KilnError, with_builder};
 use tpu_types::spec;
 
 use super::Numerics;
@@ -173,87 +174,77 @@ pub fn vision_attention(rows: i64, width: i64, numerics: Numerics) -> Result<Ker
         ))
         .output(OperandSpec::blocked(numerics.spec([rows, width]), [PATCH_BLOCK, LANES], tile(0)))
         .build(move |b, args| {
-            let prefetch = args.prefetch(0)?;
-            let count = b.smem_load(&prefetch, &[0.into()])?;
-            let segment = b.smem_load(&prefetch, &[1.into()])?;
-            let q = b.load(&args.input(0)?)?;
-            let (keys, values) = (args.input(1)?, args.input(2)?);
-            // The segment of each query row.
-            let query_rows = b.iota(&[PATCH_BLOCK, LANES], 0)?;
-            let first_query = b.program_id(0)?;
-            let first_query = b.imul(first_query, PATCH_BLOCK as i32);
-            let first_query = b.broadcast(first_query, query_rows)?;
-            let query_index = b.add(query_rows, first_query)?;
-            let segments = b.broadcast(segment, query_rows)?;
-            let query_segment = b.div(query_index, segments)?;
-            let lanes = b.iota(&[PATCH_BLOCK, LANES], 1)?;
-            let half = b.splat(VISION_HEAD_DIM as f64, lanes)?;
-            let first_head = b.compare_tiles(lanes, Comparison::Lt, half)?;
-            let zero = b.full(&[PATCH_BLOCK, LANES], DType::F32, 0.0)?;
-            let q = b.cast(q, DType::F32)?;
-            let qa = b.select_tiles(first_head, q, zero)?;
-            let qb = b.select_tiles(first_head, zero, q)?;
-            let (qa, qb) = (b.cast(qa, numerics.dtype())?, b.cast(qb, numerics.dtype())?);
-            let columns = b.iota(&[PATCH_BLOCK, LANES], 1)?;
-            let counts = b.broadcast(count, columns)?;
-            let floor = b.full(&[PATCH_BLOCK, LANES], DType::F32, -1e30)?;
-            let scores_options = DotOptions {
-                transpose_rhs: true,
-                precision: numerics.precision(),
-                ..DotOptions::default()
-            };
-            let plain = DotOptions { precision: numerics.precision(), ..DotOptions::default() };
-            let scale = b.splat(1.0 / (VISION_HEAD_DIM as f64).sqrt(), zero)?;
-            let init = ((floor, zero), (floor, zero), zero);
-            let blocks = (rows / PATCH_BLOCK) as i32;
-            let ((_, sum_a), (_, sum_b), acc) = b.fori_loop(
-                0,
-                blocks,
-                init,
-                move |b, i, ((max_a, sum_a), (max_b, sum_b), acc)| {
-                    let first = b.imul(i, PATCH_BLOCK as i32);
-                    let first = b.multiple_of(first, PATCH_BLOCK as i32);
-                    let window = [Ix::ds(first, PATCH_BLOCK), Ix::All];
-                    let k = b.load(&keys.at(window))?;
-                    let v = b.load(&values.at(window))?;
-                    let offset = b.broadcast(first, columns)?;
-                    let key_index = b.add(columns, offset)?;
-                    let padding = b.compare_tiles(key_index, Comparison::Ge, counts)?;
-                    let key_segment = b.div(key_index, segments)?;
-                    let elsewhere = b.compare_tiles(key_segment, Comparison::Ne, query_segment)?;
-                    let padding = b.mask_or(padding, elsewhere)?;
-                    let mut heads = Vec::new();
-                    for (query, max, sum) in [(qa, max_a, sum_a), (qb, max_b, sum_b)] {
-                        let scores = b.dot_with(query, k, scores_options)?;
-                        let scores = b.mul(scores, scale)?;
-                        let scores = b.select_tiles(padding, floor, scores)?;
-                        let row_max = b.reduce_max(scores, 1)?;
-                        let row_max = b.broadcast_to(row_max, &[PATCH_BLOCK, LANES])?;
-                        let new_max = b.max(max, row_max)?;
-                        let shifted = b.sub(scores, new_max)?;
-                        let p = b.exp(shifted)?;
-                        let drift = b.sub(max, new_max)?;
-                        let correction = b.exp(drift)?;
-                        let row_sum = b.reduce_sum(p, 1)?;
-                        let row_sum = b.broadcast_to(row_sum, &[PATCH_BLOCK, LANES])?;
-                        let scaled = b.mul(sum, correction)?;
-                        let new_sum = b.add(scaled, row_sum)?;
-                        let weights = b.cast(p, numerics.dtype())?;
-                        let weighted = b.dot_with(weights, v, plain)?;
-                        heads.push((new_max, new_sum, correction, weighted));
-                    }
-                    let (a, c) = (heads[0], heads[1]);
-                    let correction = b.select_tiles(first_head, a.2, c.2)?;
-                    let weighted = b.select_tiles(first_head, a.3, c.3)?;
-                    let acc = b.mul(acc, correction)?;
-                    let acc = b.add(acc, weighted)?;
-                    Ok(((a.0, a.1), (c.0, c.1), acc))
-                },
-            )?;
-            let sum = b.select_tiles(first_head, sum_a, sum_b)?;
-            let out = b.div(acc, sum)?;
-            let out = b.cast(out, numerics.dtype())?;
-            b.store(&args.output(0)?, out)
+            Ok(with_builder(b, |kx| -> Result<(), KilnError> {
+                let dtype = numerics.float_dtype();
+                let prefetch = kx.prefetch::<1, Int>(args, 0)?;
+                let count = prefetch.load([0.into()]);
+                let segment = prefetch.load([1.into()]);
+                let q = kx.input::<2, Float>(args, 0)?.load();
+                let keys = kx.input::<2, Float>(args, 1)?;
+                let values = kx.input::<2, Float>(args, 2)?;
+                // The segment of each query row.
+                let query_rows = kx.iota([PATCH_BLOCK, LANES], 0);
+                let first_query = kx.program_id(0) * PATCH_BLOCK as i32;
+                let first_query = first_query.broadcast_like(query_rows);
+                let query_index = query_rows + first_query;
+                let segments = segment.broadcast_like(query_rows);
+                let query_segment = query_index / segments;
+                let lanes = kx.iota([PATCH_BLOCK, LANES], 1);
+                let half = lanes.splat(VISION_HEAD_DIM as f64);
+                let first_head = lanes.lt(half);
+                let zero = kx.full([PATCH_BLOCK, LANES], FloatDType::F32, 0.0);
+                let q = q.cast(FloatDType::F32);
+                let qa = first_head.select(q, zero);
+                let qb = first_head.select(zero, q);
+                let (qa, qb) = (qa.cast(dtype), qb.cast(dtype));
+                let columns = kx.iota([PATCH_BLOCK, LANES], 1);
+                let counts = count.broadcast_like(columns);
+                let floor = kx.full([PATCH_BLOCK, LANES], FloatDType::F32, -1e30);
+                let scores_options = DotOptions {
+                    transpose_rhs: true,
+                    precision: numerics.precision(),
+                    ..DotOptions::default()
+                };
+                let plain = DotOptions { precision: numerics.precision(), ..DotOptions::default() };
+                let scale = zero.splat(1.0 / (VISION_HEAD_DIM as f64).sqrt());
+                let init = ((floor, zero), (floor, zero), zero);
+                let blocks = (rows / PATCH_BLOCK) as i32;
+                let ((_, sum_a), (_, sum_b), acc) =
+                    kx.for_range(0, blocks, init, |i, ((max_a, sum_a), (max_b, sum_b), acc)| {
+                        let first = (i * PATCH_BLOCK as i32).multiple_of(PATCH_BLOCK as i32);
+                        let window = [Dim::ds(first, PATCH_BLOCK), Dim::All];
+                        let k = keys.load_at(window);
+                        let v = values.load_at(window);
+                        let offset = first.broadcast_like(columns);
+                        let key_index = columns + offset;
+                        let padding = key_index.ge(counts);
+                        let key_segment = key_index / segments;
+                        let elsewhere = key_segment.ne_tile(query_segment);
+                        let padding = padding | elsewhere;
+                        let mut heads = Vec::new();
+                        for (query, max, sum) in [(qa, max_a, sum_a), (qb, max_b, sum_b)] {
+                            let scores = query.dot_with(k, scores_options) * scale;
+                            let scores = padding.select(floor, scores);
+                            let row_max = scores.reduce_max(1).broadcast_to([PATCH_BLOCK, LANES]);
+                            let new_max = max.max(row_max);
+                            let p = (scores - new_max).exp();
+                            let correction = (max - new_max).exp();
+                            let row_sum = p.sum(1).broadcast_to([PATCH_BLOCK, LANES]);
+                            let new_sum = sum * correction + row_sum;
+                            let weighted = p.cast(dtype).dot_with(v, plain);
+                            heads.push((new_max, new_sum, correction, weighted));
+                        }
+                        let (a, c) = (heads[0], heads[1]);
+                        let correction = first_head.select(a.2, c.2);
+                        let weighted = first_head.select(a.3, c.3);
+                        let acc = acc * correction + weighted;
+                        ((a.0, a.1), (c.0, c.1), acc)
+                    });
+                let sum = first_head.select(sum_a, sum_b);
+                let out = (acc / sum).cast(dtype);
+                kx.output::<2, Float>(args, 0)?.store(out);
+                Ok(())
+            })??)
         })
 }
 
@@ -326,7 +317,6 @@ pub fn insert_rows(
             "{feature_rows} feature rows: need a multiple of 16"
         )));
     }
-    let dtype = numerics.dtype();
     Kernel::builder("insert_rows")
         .scalar_prefetch(spec::s32([3]))
         .input(OperandSpec::vmem(numerics.spec([chunk, width])))
@@ -335,63 +325,62 @@ pub fn insert_rows(
         .scratch(ScratchSpec::Vmem(numerics.spec([FEATURE_BLOCK, width])))
         .scratch(ScratchSpec::DmaSemaphore)
         .build(move |b, args| {
-            let prefetch = args.prefetch(0)?;
-            let to = b.smem_load(&prefetch, &[0.into()])?;
-            let from = b.smem_load(&prefetch, &[1.into()])?;
-            let count = b.smem_load(&prefetch, &[2.into()])?;
-            let x = b.load(&args.input(0)?)?;
-            let x = b.cast(x, DType::F32)?;
-            let features = args.hbm_input(1)?;
-            let (buffer, semaphore) = (args.take_vmem(0)?, args.take_semaphore(1)?);
-            // For each row of the chunk, the feature row it receives.
-            let rows = b.iota(&[chunk, width], 0)?;
-            let shift = b.isub(from, to);
-            let shifts = b.broadcast(shift, rows)?;
-            let source = b.add(rows, shifts)?;
-            let tos = b.broadcast(to, rows)?;
-            let end = b.iadd(to, count);
-            let ends = b.broadcast(end, rows)?;
-            let after_start = b.compare_tiles(rows, Comparison::Ge, tos)?;
-            let before_end = b.compare_tiles(rows, Comparison::Lt, ends)?;
-            let receiving = b.mask_and(after_start, before_end)?;
-            let pick_rows = b.iota(&[chunk, FEATURE_BLOCK], 0)?;
-            let pick_columns = b.iota(&[chunk, FEATURE_BLOCK], 1)?;
-            let pick_shifts = b.broadcast(shift, pick_rows)?;
-            let wanted = b.add(pick_rows, pick_shifts)?;
-            let one = b.full(&[chunk, FEATURE_BLOCK], dtype, 1.0)?;
-            let zero = b.full(&[chunk, FEATURE_BLOCK], dtype, 0.0)?;
-            let exact = DotOptions { precision: numerics.precision(), ..DotOptions::default() };
-            let first = b.idiv(from, FEATURE_BLOCK as i32);
-            let last = b.iadd(from, count);
-            let last = b.isub(last, 1);
-            let last = b.idiv(last, FEATURE_BLOCK as i32);
-            let last = b.iadd(last, 1);
-            let x = b.fori_loop_dynamic(first, last, 1, x, move |b, i, x| {
-                let block_start = b.imul(i, FEATURE_BLOCK as i32);
-                let block_start = b.multiple_of(block_start, FEATURE_BLOCK as i32);
-                let dma = b.copy_in(
-                    features.at([Ix::ds(block_start, FEATURE_BLOCK), Ix::All]),
-                    buffer,
-                    semaphore,
-                )?;
-                let (buffer, _) = b.wait(dma);
-                let block = b.load(&buffer)?;
-                // Row r takes feature row `r + from - to`, if it is in the block.
-                let starts = b.broadcast(block_start, pick_columns)?;
-                let feature = b.add(pick_columns, starts)?;
-                let picks = b.compare_tiles(feature, Comparison::Eq, wanted)?;
-                let selection = b.select_tiles(picks, one, zero)?;
-                let placed = b.dot_with(selection, block, exact)?;
-                let block_starts = b.broadcast(block_start, rows)?;
-                let in_block = b.compare_tiles(source, Comparison::Ge, block_starts)?;
-                let block_end = b.iadd(block_start, FEATURE_BLOCK as i32);
-                let block_ends = b.broadcast(block_end, rows)?;
-                let below_end = b.compare_tiles(source, Comparison::Lt, block_ends)?;
-                let in_block = b.mask_and(in_block, below_end)?;
-                let taken = b.mask_and(in_block, receiving)?;
-                b.select_tiles(taken, placed, x)
-            })?;
-            let x = b.cast(x, dtype)?;
-            b.store(&args.output(0)?, x)
+            Ok(with_builder(b, |kx| -> Result<(), KilnError> {
+                let dtype = numerics.float_dtype();
+                let prefetch = kx.prefetch::<1, Int>(args, 0)?;
+                let to = prefetch.load([0.into()]);
+                let from = prefetch.load([1.into()]);
+                let count = prefetch.load([2.into()]);
+                let x = kx.input::<2, Float>(args, 0)?.load().cast(FloatDType::F32);
+                let features = kx.hbm_input::<2, Float>(args, 1)?;
+                let mut buffer = kx.scratch_vmem::<2, Float>(args, 0)?;
+                let mut semaphore = kx.dma_semaphore(args, 1)?;
+                // For each row of the chunk, the feature row it receives.
+                let rows = kx.iota([chunk, width], 0);
+                let shift = from - to;
+                let shifts = shift.broadcast_like(rows);
+                let source = rows + shifts;
+                let tos = to.broadcast_like(rows);
+                let end = to + count;
+                let ends = end.broadcast_like(rows);
+                let after_start = rows.ge(tos);
+                let before_end = rows.lt(ends);
+                let receiving = after_start & before_end;
+                let pick_rows = kx.iota([chunk, FEATURE_BLOCK], 0);
+                let pick_columns = kx.iota([chunk, FEATURE_BLOCK], 1);
+                let pick_shifts = shift.broadcast_like(pick_rows);
+                let wanted = pick_rows + pick_shifts;
+                let one = kx.full([chunk, FEATURE_BLOCK], dtype, 1.0);
+                let zero = kx.full([chunk, FEATURE_BLOCK], dtype, 0.0);
+                let exact = DotOptions { precision: numerics.precision(), ..DotOptions::default() };
+                let first = from / FEATURE_BLOCK as i32;
+                let last = from + count;
+                let last = last - 1;
+                let last = last / FEATURE_BLOCK as i32;
+                let last = last + 1;
+                let x = kx.for_range(first, last, x, |i, x| {
+                    let block_start = (i * FEATURE_BLOCK as i32).multiple_of(FEATURE_BLOCK as i32);
+                    let rows_of_block =
+                        features.view::<2, _>([Dim::ds(block_start, FEATURE_BLOCK), Dim::All]);
+                    buffer.copy_in(&rows_of_block, &mut semaphore).wait();
+                    let block = buffer.load();
+                    // Row r takes feature row `r + from - to`, if it is in the block.
+                    let starts = block_start.broadcast_like(pick_columns);
+                    let feature = pick_columns + starts;
+                    let picks = feature.eq_tile(wanted);
+                    let selection = picks.select(one, zero);
+                    let placed = selection.dot_with(block, exact);
+                    let block_starts = block_start.broadcast_like(rows);
+                    let in_block = source.ge(block_starts);
+                    let block_end = block_start + FEATURE_BLOCK as i32;
+                    let block_ends = block_end.broadcast_like(rows);
+                    let below_end = source.lt(block_ends);
+                    let in_block = in_block & below_end;
+                    let taken = in_block & receiving;
+                    taken.select(placed, x)
+                });
+                kx.output::<2, Float>(args, 0)?.store(x.cast(dtype));
+                Ok(())
+            })??)
         })
 }

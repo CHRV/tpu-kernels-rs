@@ -11,19 +11,20 @@
 //! `delta_batch`, `attention_batch`, `pick`), rounded at the same places,
 //! so the step chooses the tokens a pass of those kernels chooses.
 
-use tpu_kernel::{
-    Comparison, DType, DmaSemaphore, HbmRef, Ix, Kernel, KernelBuilder, KernelError, OperandSpec,
-    ScratchSpec, SmemRef, StreamSource, Tile, VmemBuffer, VmemSlice,
+use tpu_kernel::{DType, Kernel, KernelError, OperandSpec, ScratchSpec};
+use tpu_kiln::{
+    Dim, DmaSem, Float, FloatDType, Hbm, Int, KilnError, Kx, Scalar, Smem, Source, Stream,
+    Tile as TypedTile, Vmem, VmemBuf, build,
 };
 use tpu_types::{TensorSpec, spec};
 
 use super::attention::{
     AttentionInputs, HEAD_DIM, Rotation, RowsOf, attention_rows, attention_scratch,
 };
-use super::delta::{DELTA_HEAD_DIM, RowInputs, RowScratch, delta_rows, pick_row, row_scratch};
-use super::linear::{project, silu};
-use super::norm::normalize;
-use super::sample::{merge_best, reset_best};
+use super::delta::{DELTA_HEAD_DIM, RowInputs, RowScratch, delta_rows, pick_row_of, row_scratch};
+use super::linear::{project_tiles, silu_tile};
+use super::norm::normalize_tiles;
+use super::sample::{merge_tiles, reset_tiles};
 use super::{Heads, Numerics, ROWS};
 use crate::LayerKind;
 
@@ -290,18 +291,23 @@ pub fn decode_step(shape: &MegaShape, numerics: Numerics) -> Result<Kernel, Kern
         .scratch(vmem(vec![rows, LANES], DType::F32))
         .scratch(vmem(vec![rows, LANES], DType::S32));
 
-    def.build(move |k, args| {
-        let prefetch = args.prefetch(0)?;
+    build(def, move |kx, args| {
+        let positions = args.prefetch(0)?;
+        let prefetch = kx.wrap_smem::<1, Int>(positions);
         // Every matrix of the step, in the order it is used.
-        let wide = |index: usize, rows: i64| -> Result<StreamSource, KernelError> {
+        let wide = |index: usize, rows: i64| -> Result<Source<'_, 2, Float>, KilnError> {
             let rows = rows.min(wide_rows);
-            Ok(StreamSource::new(args.hbm_input(index)?, WIDE, rows))
+            Ok(Source::new(&kx.hbm_input::<2, Float>(args, index)?.all(), WIDE, rows))
         };
+        let tall =
+            |index: usize, pair: usize, rows: i64| -> Result<Source<'_, 2, Float>, KilnError> {
+                Ok(Source::new(&kx.hbm_input::<2, Float>(args, index)?.all(), pair, rows))
+            };
         let mut sources = Vec::new();
         for layer in &layers {
             match layer.mixer {
                 MixerOperands::Linear { qkv, z, b, a, conv_weight, out, .. } => {
-                    sources.push(StreamSource::new(args.hbm_input(conv_weight)?, TAPS, ROWS));
+                    sources.push(tall(conv_weight, TAPS, ROWS)?);
                     sources.push(wide(qkv, conv_width)?);
                     sources.push(wide(z, value)?);
                     sources.push(wide(b, LANES)?);
@@ -317,17 +323,17 @@ pub fn decode_step(shape: &MegaShape, numerics: Numerics) -> Result<Kernel, Kern
             }
             sources.push(wide(layer.gate, m)?);
             sources.push(wide(layer.up, m)?);
-            sources.push(StreamSource::new(args.hbm_input(layer.down)?, DEEP, deep_rows));
+            sources.push(tall(layer.down, DEEP, deep_rows)?);
         }
         sources.push(wide(embedding, vocab)?);
         let pairs = vec![
-            (args.take_vmem(SLOTS_WIDE)?, args.take_semaphores(SLOTS_WIDE + 1)?),
-            (args.take_vmem(SLOTS_DEEP)?, args.take_semaphores(SLOTS_DEEP + 1)?),
-            (args.take_vmem(SLOTS_TAPS)?, args.take_semaphores(SLOTS_TAPS + 1)?),
+            kx.scratch_slots::<3, Float>(args, SLOTS_WIDE, SLOTS_WIDE + 1)?,
+            kx.scratch_slots::<3, Float>(args, SLOTS_DEEP, SLOTS_DEEP + 1)?,
+            kx.scratch_slots::<3, Float>(args, SLOTS_TAPS, SLOTS_TAPS + 1)?,
         ];
-        let mut stream = k.chunk_stream(pairs, sources)?;
+        let mut stream = kx.chunk_stream(pairs, sources);
 
-        let mut buffer = |i: usize| args.take_vmem(i);
+        let mut buffer = |i: usize| kx.scratch_vmem::<2, Float>(args, i);
         let x = buffer(X)?;
         let normed = buffer(NORMED)?;
         let qkv = buffer(QKV)?;
@@ -341,125 +347,167 @@ pub fn decode_step(shape: &MegaShape, numerics: Numerics) -> Result<Kernel, Kern
         let qg = buffer(QG)?;
         let keys = buffer(KEYS)?;
         let values = buffer(VALUES)?;
-        let table_rows = buffer(TABLE_ROWS)?;
-        let (best, best_index) = (buffer(BEST)?, buffer(BEST_INDEX)?);
-        let table_semaphore = args.take_semaphore(TABLE_SEMAPHORE)?;
+        let mut table_rows = buffer(TABLE_ROWS)?;
+        let best = buffer(BEST)?;
+        let best_index = kx.scratch_vmem::<2, Int>(args, BEST_INDEX)?;
+        let mut table_semaphore = kx.dma_semaphore(args, TABLE_SEMAPHORE)?;
 
-        let table = args.hbm_input(embedding)?;
-        let table_buffers = (table_rows, table_semaphore);
-        embed(k, &prefetch, &table, table_buffers, &x, (slots, h), numerics)?;
-        let rope = Rotation {
-            cos: k.load(&args.input(rope.0)?)?,
-            sin_lo: k.load(&args.input(rope.1)?)?,
-            sin_hi: k.load(&args.input(rope.2)?)?,
+        let table = kx.hbm_input::<2, Float>(args, embedding)?;
+        embed(
+            kx,
+            &prefetch,
+            &table,
+            (&mut table_rows, &mut table_semaphore),
+            &x,
+            (slots, h),
+            numerics,
+        );
+        let load = |index: usize| -> Result<TypedTile<'_, 2, Float>, KilnError> {
+            Ok(kx.input::<2, Float>(args, index)?.load())
         };
-        let f32_of =
-            |k: &mut KernelBuilder<'_>, buffer: &VmemBuffer| -> Result<Tile, KernelError> {
-                let x = k.load(buffer)?;
-                k.cast(x, DType::F32)
-            };
+        let rope = (load(rope.0)?.into_raw(), load(rope.1)?.into_raw(), load(rope.2)?.into_raw());
+        let rope = match rope {
+            (Some(cos), Some(sin_lo), Some(sin_hi)) => Some(Rotation { cos, sin_lo, sin_hi }),
+            _ => None,
+        };
 
         for layer in &layers {
-            norm_into(k, &x, &args.input(layer.input_norm)?, &normed, eps, numerics)?;
+            norm_into(
+                kx,
+                &x,
+                &kx.input::<2, Float>(args, layer.input_norm)?,
+                &normed,
+                eps,
+                numerics,
+            );
             let states =
                 (args.hbm_output(layer.memory_out.0)?, args.hbm_output(layer.memory_out.1)?);
             match layer.mixer {
                 MixerOperands::Linear { a_log, dt_bias, norm, .. } => {
-                    k.stream_next(&mut stream, |k, _, chunk| {
-                        let t = k.load(chunk)?;
-                        k.store(&taps, t)
-                    })?;
-                    project_into(k, &mut stream, &normed, &qkv, false)?;
-                    project_into(k, &mut stream, &normed, &z, false)?;
-                    project_into(k, &mut stream, &normed, &beta, false)?;
-                    project_into(k, &mut stream, &normed, &decay, false)?;
-                    let inputs = RowInputs {
-                        qkv: f32_of(k, &qkv)?,
-                        z: f32_of(k, &z)?,
-                        beta_input: f32_of(k, &beta)?,
-                        decay_input: f32_of(k, &decay)?,
-                        conv_weight: k.load(&taps)?,
-                        a_log: k.load(&args.input(a_log)?)?,
-                        dt_bias: k.load(&args.input(dt_bias)?)?,
-                        norm: k.load(&args.input(norm)?)?,
+                    stream.next(|_, chunk| taps.store(chunk.load()));
+                    project_into(&mut stream, &normed, &qkv, false);
+                    project_into(&mut stream, &normed, &z, false);
+                    project_into(&mut stream, &normed, &beta, false);
+                    project_into(&mut stream, &normed, &decay, false);
+                    let inputs = (
+                        f32_of(&qkv).into_raw(),
+                        f32_of(&z).into_raw(),
+                        f32_of(&beta).into_raw(),
+                        f32_of(&decay).into_raw(),
+                        taps.load().into_raw(),
+                        load(a_log)?.into_raw(),
+                        load(dt_bias)?.into_raw(),
+                        load(norm)?.into_raw(),
+                    );
+                    let (
+                        Some(qkv),
+                        Some(z),
+                        Some(beta_input),
+                        Some(decay_input),
+                        Some(conv_weight),
+                        Some(a_log),
+                        Some(dt_bias),
+                        Some(norm),
+                    ) = inputs
+                    else {
+                        continue;
                     };
-                    k.run_scoped(&row_scratch(heads, numerics), |k, scratch| {
-                        let scratch = RowScratch::take(scratch)?;
+                    let inputs = RowInputs {
+                        qkv,
+                        z,
+                        beta_input,
+                        decay_input,
+                        conv_weight,
+                        a_log,
+                        dt_bias,
+                        norm,
+                    };
+                    kx.run_scoped(&row_scratch(heads, numerics), |scratch| {
+                        let scratch = match RowScratch::take(scratch) {
+                            Ok(scratch) => scratch,
+                            Err(error) => return kx.fail(KilnError::Kernel(error)),
+                        };
                         let shape = (heads, slots);
-                        let out = delta_rows(k, &inputs, states, scratch, shape, eps, numerics)?;
-                        let out = k.cast(out, dtype)?;
-                        k.store(&attended, out)
-                    })?;
+                        let out = kx
+                            .raw(|b| delta_rows(b, &inputs, states, scratch, shape, eps, numerics));
+                        if let Some(out) = out {
+                            attended.store(kx.wrap::<2, Float>(out).cast(numerics.float_dtype()));
+                        }
+                    });
                 }
                 MixerOperands::Full { q_norm, k_norm, .. } => {
-                    project_into(k, &mut stream, &normed, &qg, false)?;
-                    project_into(k, &mut stream, &normed, &keys, false)?;
-                    project_into(k, &mut stream, &normed, &values, false)?;
-                    let inputs = AttentionInputs {
-                        qg: f32_of(k, &qg)?,
-                        k: f32_of(k, &keys)?,
-                        v: f32_of(k, &values)?,
-                        q_norm: k.load(&args.input(q_norm)?)?,
-                        k_norm: k.load(&args.input(k_norm)?)?,
-                        rope,
+                    project_into(&mut stream, &normed, &qg, false);
+                    project_into(&mut stream, &normed, &keys, false);
+                    project_into(&mut stream, &normed, &values, false);
+                    let inputs = (
+                        f32_of(&qg).into_raw(),
+                        f32_of(&keys).into_raw(),
+                        f32_of(&values).into_raw(),
+                        load(q_norm)?.into_raw(),
+                        load(k_norm)?.into_raw(),
+                    );
+                    let (Some(qg), Some(k), Some(v), Some(q_norm), Some(k_norm), Some(rope)) =
+                        (inputs.0, inputs.1, inputs.2, inputs.3, inputs.4, rope)
+                    else {
+                        continue;
                     };
-                    let row_spec = RowsOf {
-                        positions: prefetch,
-                        first: 2 * slots as i32,
-                        slots,
-                        cache_len: max_len,
-                    };
-                    k.run_scoped(&attention_scratch(heads, rows, numerics), |k, scratch| {
+                    let inputs = AttentionInputs { qg, k, v, q_norm, k_norm, rope };
+                    let row_spec =
+                        RowsOf { positions, first: 2 * slots as i32, slots, cache_len: max_len };
+                    let Some(out) = attended.as_raw() else { continue };
+                    kx.run_scoped(&attention_scratch(heads, rows, numerics), |scratch| {
                         let rows = (heads, row_spec);
-                        attention_rows(k, &inputs, states, scratch, rows, eps, numerics, &attended)
-                    })?;
+                        kx.raw(|b| {
+                            attention_rows(b, &inputs, states, scratch, rows, eps, numerics, out)
+                        });
+                    });
                 }
             }
             // The output projection, with the residual.
-            project_into(k, &mut stream, &attended, &x, true)?;
+            project_into(&mut stream, &attended, &x, true);
 
-            norm_into(k, &x, &args.input(layer.post_norm)?, &normed, eps, numerics)?;
-            project_into(k, &mut stream, &normed, &gate, false)?;
-            let input = k.load(&normed)?;
-            let input = k.cast(input, DType::BF16)?;
-            k.stream_next(&mut stream, |k, i, chunk| {
-                let w = k.load(chunk)?;
-                let up = project(k, input, w)?;
-                let width = k.dims(up)[1];
-                let columns = columns_of(k, i, width)?;
-                let gate = k.load(&gate.at(columns))?;
-                let gate = silu(k, gate)?;
-                let y = k.mul(gate, up)?;
-                let y = k.cast(y, dtype)?;
-                k.store(&hidden.at(columns), y)
-            })?;
-            project_into(k, &mut stream, &hidden, &x, true)?;
+            norm_into(
+                kx,
+                &x,
+                &kx.input::<2, Float>(args, layer.post_norm)?,
+                &normed,
+                eps,
+                numerics,
+            );
+            project_into(&mut stream, &normed, &gate, false);
+            let input = normed.load().cast(FloatDType::BF16);
+            stream.next(|i, chunk| {
+                let w = chunk.load();
+                let up = project_tiles(input, w);
+                let columns = columns_of(i, up.dims()[1]);
+                let gate = silu_tile(gate.load_at(columns));
+                let y = (gate * up).cast(numerics.float_dtype());
+                hidden.store_at(columns, y);
+            });
+            project_into(&mut stream, &hidden, &x, true);
         }
 
         // The output projection (the embedding table) and the argmax.
-        norm_into(k, &x, &args.input(final_norm)?, &normed, eps, numerics)?;
-        reset_best(k, &best, &best_index, rows)?;
-        let input = k.load(&normed)?;
-        let input = k.cast(input, DType::BF16)?;
-        k.stream_next(&mut stream, |k, i, chunk| {
-            let w = k.load(chunk)?;
-            let logits = project(k, input, w)?;
+        norm_into(kx, &x, &kx.input::<2, Float>(args, final_norm)?, &normed, eps, numerics);
+        reset_tiles(kx, &best, &best_index, rows);
+        let input = normed.load().cast(FloatDType::BF16);
+        stream.next(|i, chunk| {
+            let w = chunk.load();
+            let logits = project_tiles(input, w);
             // The logits are activations: rounded like `linear`'s output.
-            let logits = k.cast(logits, dtype)?;
-            let logits = k.cast(logits, DType::F32)?;
-            let dims = k.dims(logits);
-            let columns = k.iota(&dims, 1)?;
-            let first = k.imul(i, dims[1] as i32);
-            let first = k.broadcast(first, columns)?;
-            let index = k.add(columns, first)?;
-            merge_best(k, logits, index, &best, &best_index)?;
-            Ok(())
-        })?;
-        let picks = k.load(&best_index)?;
-        k.store(&args.output(0)?, picks)?;
-        let _ = k.finish_stream(stream)?;
+            let logits = logits.cast(numerics.float_dtype()).cast(FloatDType::F32);
+            let dims = logits.dims();
+            let columns = kx.iota(dims, 1);
+            let first = (i * dims[1] as i32).broadcast_like(columns);
+            let index = columns + first;
+            merge_tiles(logits, index, &best, &best_index);
+        });
+        let picks = best_index.load();
+        kx.output::<2, Int>(args, 0)?.store(picks);
+        stream.finish();
         Ok(())
     })
+    .map_err(KernelError::from)
 }
 
 /// Rows of a chunk of a `[n, k]` matrix: the most of 512, 256 and 128 that
@@ -471,96 +519,82 @@ fn chunk_rows(n: i64, k: i64) -> Result<i64, KernelError> {
         .ok_or_else(|| KernelError::Shape(format!("no chunk of a {n}x{k} matrix fits")))
 }
 
+/// An activation buffer as an `f32` tile.
+fn f32_of<'c>(buffer: &VmemBuf<'c, 2, Float>) -> TypedTile<'c, 2, Float> {
+    buffer.load().cast(FloatDType::F32)
+}
+
 /// Columns `i * width..(i + 1) * width` of an activation buffer.
-fn columns_of(
-    k: &mut KernelBuilder<'_>,
-    i: tpu_kernel::Scalar,
-    width: i64,
-) -> Result<[Ix; 2], KernelError> {
-    let first = k.imul(i, width as i32);
-    let first = k.multiple_of(first, width as i32);
-    Ok([Ix::All, Ix::ds(first, width)])
+fn columns_of<'c>(i: Scalar<'c, Int>, width: i64) -> [Dim<'c>; 2] {
+    let first = (i * width as i32).multiple_of(width as i32);
+    [Dim::All, Dim::ds(first, width)]
 }
 
 /// `out = in @ w.T` (plus `out`, with `residual`), `w` being the next source
 /// of `stream`: each chunk of `w`'s rows gives the same columns of `out`,
 /// rounded to `out`'s type.
-fn project_into(
-    k: &mut KernelBuilder<'_>,
-    stream: &mut tpu_kernel::ChunkStream,
-    input: &VmemBuffer,
-    out: &VmemBuffer,
+fn project_into<'c>(
+    stream: &mut Stream<'c, 3, 2, Float>,
+    input: &VmemBuf<'c, 2, Float>,
+    out: &VmemBuf<'c, 2, Float>,
     residual: bool,
-) -> Result<(), KernelError> {
-    let x = k.load(input)?;
-    let x = k.cast(x, DType::BF16)?;
-    k.stream_next(stream, |k, i, chunk: &VmemSlice<'_>| {
-        let w = k.load(chunk)?;
-        let mut y = project(k, x, w)?;
-        let width = k.dims(y)[1];
-        let columns = columns_of(k, i, width)?;
-        let target = out.at(columns);
+) {
+    let x = input.load().cast(FloatDType::BF16);
+    stream.next(|i, chunk| {
+        let w = chunk.load();
+        let mut y = project_tiles(x, w);
+        let columns = columns_of(i, y.dims()[1]);
         if residual {
-            let r = k.load(&target)?;
-            let r = k.cast(r, DType::F32)?;
-            y = k.add(y, r)?;
+            y += out.load_at(columns).cast(FloatDType::F32);
         }
-        let dtype = k.vmem_dtype(out);
-        let y = k.cast(y, dtype)?;
-        k.store(&target, y)
-    })
+        // The buffers are activations: `bf16` or `f32`.
+        let dtype = FloatDType::new(out.dtype()).unwrap_or(FloatDType::F32);
+        out.store_at(columns, y.cast(dtype));
+    });
 }
 
 /// `out = rmsnorm(x) * scale`, rounded to the activations' type.
-fn norm_into(
-    k: &mut KernelBuilder<'_>,
-    x: &VmemBuffer,
-    scale: &tpu_kernel::Ref,
-    out: &VmemBuffer,
+fn norm_into<'c>(
+    kx: Kx<'c>,
+    x: &VmemBuf<'c, 2, Float>,
+    scale: &Vmem<'c, 2, Float>,
+    out: &VmemBuf<'c, 2, Float>,
     eps: f32,
     numerics: Numerics,
-) -> Result<(), KernelError> {
-    let x = k.load(x)?;
-    let x = k.cast(x, DType::F32)?;
-    let scale = k.load(scale)?;
-    let y = normalize(k, x, scale, eps)?;
-    let y = k.cast(y, numerics.dtype())?;
-    k.store(out, y)
+) {
+    let _ = kx;
+    let y = normalize_tiles(x.load().cast(FloatDType::F32), scale.load(), eps);
+    out.store(y.cast(numerics.float_dtype()));
 }
 
 /// Row `r` of `x` is the embedding of slot `r`'s token, for the first
 /// `slots` rows; the others are zeros. Each token's row is read with the
 /// [`TABLE_BLOCK`] rows around it (an aligned `bf16` tile).
-fn embed(
-    k: &mut KernelBuilder<'_>,
-    prefetch: &SmemRef,
-    table: &HbmRef,
-    (rows, semaphore): (VmemBuffer, DmaSemaphore),
-    x: &VmemBuffer,
+fn embed<'c>(
+    kx: Kx<'c>,
+    prefetch: &Smem<'c, 1, Int>,
+    table: &Hbm<'c, 2, Float>,
+    (rows, semaphore): (&mut VmemBuf<'c, 2, Float>, &mut DmaSem<'c>),
+    x: &VmemBuf<'c, 2, Float>,
     (slots, width): (i64, i64),
     numerics: Numerics,
-) -> Result<(), KernelError> {
+) {
     let dims = [((slots.max(ROWS) + ROWS - 1) / ROWS * ROWS), width];
-    let row_index = k.iota(&dims, 0)?;
-    let mut out = k.full(&dims, DType::F32, 0.0)?;
-    let (mut rows, mut semaphore) = (rows, semaphore);
+    let row_index = kx.iota(dims, 0);
+    let mut out = kx.full(dims, FloatDType::F32, 0.0);
     for r in 0..slots {
-        let block = k.smem_load(prefetch, &[(r as i32).into()])?;
-        let within = k.smem_load(prefetch, &[((slots + r) as i32).into()])?;
-        let first = k.imul(block, TABLE_BLOCK as i32);
-        let first = k.multiple_of(first, TABLE_BLOCK as i32);
-        let dma = k.copy_in(table.at([Ix::ds(first, TABLE_BLOCK), Ix::All]), rows, semaphore)?;
-        (rows, semaphore) = k.wait(dma);
-        let block = k.load(&rows)?;
-        let block = k.cast(block, DType::F32)?;
-        let row = pick_row(k, block, within)?;
-        let row = k.broadcast_to(row, &dims)?;
-        let own = k.splat(r as f64, row_index)?;
-        let is_own = k.compare_tiles(row_index, Comparison::Eq, own)?;
-        out = k.select_tiles(is_own, row, out)?;
+        let block = prefetch.load([(r as i32).into()]);
+        let within = prefetch.load([((slots + r) as i32).into()]);
+        let first = (block * TABLE_BLOCK as i32).multiple_of(TABLE_BLOCK as i32);
+        let source = table.view::<2, _>([Dim::ds(first, TABLE_BLOCK), Dim::All]);
+        rows.copy_in(&source, semaphore).wait();
+        let block = rows.load().cast(FloatDType::F32);
+        let row = pick_row_of(kx, block, within).broadcast_to(dims);
+        let own = row_index.splat(r as f64);
+        let is_own = row_index.eq_tile(own);
+        out = is_own.select(row, out);
     }
-    let out = k.cast(out, numerics.dtype())?;
-    k.store(x, out)
+    x.store(out.cast(numerics.float_dtype()));
 }
 
 #[cfg(test)]

@@ -48,10 +48,11 @@
 use tpu_kernel::DimensionSemantics::{Arbitrary, Parallel};
 use tpu_kernel::{
     CmpIPredicate, Comparison, ContractPrecision, DType, DotOptions, Grid, IndexMap, Ix, Kernel,
-    KernelBuilder, KernelError, OperandSpec, Pred, Ref, Scalar, ScalarArg, ScratchSpec, SmemRef,
-    Tile,
+    KernelBuilder, KernelError, OperandSpec, Pred, Ref, ScratchSpec, SmemRef, Tile,
 };
 use tpu_types::{TensorSpec, spec};
+
+use tpu_kiln::{Int, KilnError, Kx, Scalar as Sc, Smem, with_builder};
 
 use super::linear::{INT4_OUTPUT_BLOCK, INT4_PER_WORD, project, sigmoid, silu};
 use super::{CHUNK_VMEM_LIMIT, Numerics};
@@ -1146,32 +1147,28 @@ pub fn capacity_plan(local: i64, cores: i64, capacity: i64) -> Vec<i32> {
 
 /// `ceil(count / tile) * tile` for the count of expert `expert` of core
 /// `core` in `counts` (`s32[cores, lanes]` in SMEM).
-fn padded_count(
-    b: &mut KernelBuilder<'_>,
-    counts: &SmemRef,
-    core: ScalarArg,
-    expert: ScalarArg,
-) -> Result<Scalar, KernelError> {
+fn padded_count<'c>(
+    counts: Smem<'c, 2, Int>,
+    core: Sc<'c, Int>,
+    expert: Sc<'c, Int>,
+) -> Sc<'c, Int> {
     let tile = MOE_TILE as i32;
-    let count = b.smem_load(counts, &[core, expert])?;
-    let count = b.iadd(count, tile - 1);
-    let tiles = b.idiv(count, tile);
-    Ok(b.imul(tiles, tile))
+    let count = counts.load([core.into(), expert.into()]);
+    let count = count + (tile - 1);
+    let tiles = count / tile;
+    tiles * tile
 }
 
 /// The padded counts of experts `from..to` of core `core`, added up.
-fn padded_sum(
-    b: &mut KernelBuilder<'_>,
-    counts: &SmemRef,
-    core: ScalarArg,
-    from: ScalarArg,
-    to: ScalarArg,
-) -> Result<Scalar, KernelError> {
-    let zero = b.constant(0);
-    b.fori_loop_dynamic(from, to, 1, zero, |b, e, sum| {
-        let rows = padded_count(b, counts, core, e.into())?;
-        Ok(b.iadd(sum, rows))
-    })
+fn padded_sum<'c>(
+    kx: Kx<'c>,
+    counts: Smem<'c, 2, Int>,
+    core: Sc<'c, Int>,
+    from: Sc<'c, Int>,
+    to: Sc<'c, Int>,
+) -> Sc<'c, Int> {
+    let zero = kx.constant(0);
+    kx.for_range(from, to, zero, |e, sum| sum + padded_count(counts, core, e))
 }
 
 /// What a ragged all-to-all of [`Dispatch::Sorted`] buffers over `cores`
@@ -1220,92 +1217,95 @@ pub fn ragged_plan(routing: Routing, cores: i64) -> Result<Kernel, KernelError> 
         .output(OperandSpec::smem(spec::s32([2, width])))
         .scratch(ScratchSpec::Smem(spec::s32([cores])))
         .build(move |b, args| {
-            let counts = args.smem_input(0)?;
-            let core = args.smem_input(1)?;
-            let me = b.smem_load(&core, &[0.into()])?;
-            let input_offsets = args.smem_output(0)?;
-            let send_sizes = args.smem_output(1)?;
-            let output_offsets = args.smem_output(2)?;
-            let recv_sizes = args.smem_output(3)?;
-            let back_inputs = args.smem_output(4)?;
-            let back_outputs = args.smem_output(5)?;
-            let plan = args.smem_output(6)?;
-            let starts = args.take_smem(0)?;
-            let local_i = local as i32;
-            let tile = MOE_TILE as i32;
+            Ok(with_builder(b, |kx| -> Result<(), KilnError> {
+                let counts = kx.smem_input::<2, Int>(args, 0)?;
+                let core = kx.smem_input::<1, Int>(args, 1)?;
+                let me = core.load([0.into()]);
+                let input_offsets = kx.smem_output::<1, Int>(args, 0)?;
+                let send_sizes = kx.smem_output::<1, Int>(args, 1)?;
+                let output_offsets = kx.smem_output::<1, Int>(args, 2)?;
+                let recv_sizes = kx.smem_output::<1, Int>(args, 3)?;
+                let back_inputs = kx.smem_output::<1, Int>(args, 4)?;
+                let back_outputs = kx.smem_output::<1, Int>(args, 5)?;
+                let plan = kx.smem_output::<2, Int>(args, 6)?;
+                let starts = kx.take_smem::<1, Int>(args, 0)?;
+                let local_i = local as i32;
+                let tile = MOE_TILE as i32;
 
-            // The way there.
-            let mut offset = b.constant(0);
-            for d in 0..cores as i32 {
-                let from = ScalarArg::Const(d * local_i);
-                let to = ScalarArg::Const((d + 1) * local_i);
-                let size = padded_sum(b, &counts, me.into(), from, to)?;
-                b.smem_store(&input_offsets, &[d.into()], offset)?;
-                b.smem_store(&send_sizes, &[d.into()], size)?;
-                offset = b.iadd(offset, size);
-                let mut before = b.constant(0);
-                for s in 0..cores as i32 {
-                    let size = padded_sum(b, &counts, s.into(), from, to)?;
-                    let earlier = b.compare(s, CmpIPredicate::Slt, me);
-                    let size = b.select(earlier, size, 0);
-                    before = b.iadd(before, size);
+                // The way there.
+                let mut offset = kx.constant(0);
+                for d in 0..cores as i32 {
+                    let from = kx.int(d * local_i);
+                    let to = kx.int((d + 1) * local_i);
+                    let size = padded_sum(kx, counts, me, from, to);
+                    input_offsets.store([d.into()], offset);
+                    send_sizes.store([d.into()], size);
+                    offset += size;
+                    let mut before = kx.constant(0);
+                    for s in 0..cores as i32 {
+                        let size = padded_sum(kx, counts, kx.int(s), from, to);
+                        let earlier = kx.int(s).lt(me);
+                        let size = earlier.select(size, kx.int(0));
+                        before += size;
+                    }
+                    output_offsets.store([d.into()], before);
                 }
-                b.smem_store(&output_offsets, &[d.into()], before)?;
-            }
 
-            // The way back.
-            let mine = b.imul(me, local_i);
-            let mine_end = b.iadd(mine, local_i);
-            let mut received = b.constant(0);
-            for s in 0..cores as i32 {
-                let size = padded_sum(b, &counts, s.into(), mine.into(), mine_end.into())?;
-                let start = padded_sum(b, &counts, s.into(), 0.into(), mine.into())?;
-                b.smem_store(&recv_sizes, &[s.into()], size)?;
-                b.smem_store(&back_inputs, &[s.into()], received)?;
-                b.smem_store(&back_outputs, &[s.into()], start)?;
-                received = b.iadd(received, size);
-            }
-
-            // The plan: each local expert's pieces, source by source.
-            b.fori_loop(0, width as i32, (), |b, i, ()| {
-                b.smem_store(&plan, &[0.into(), i.into()], 0)?;
-                b.smem_store(&plan, &[1.into(), i.into()], 0)
-            })?;
-            for s in 0..cores as i32 {
-                b.smem_store(&starts, &[s.into()], 0)?;
-            }
-            let zero = b.constant(0);
-            let (used, last) = b.fori_loop(0, local_i, (zero, zero), |b, e, (step, last)| {
-                let expert = b.iadd(mine, e);
-                let (mut step, mut last) = (step, last);
+                // The way back.
+                let mine = me * local_i;
+                let mine_end = mine + local_i;
+                let mut received = kx.constant(0);
                 for s in 0..cores as i32 {
-                    let rows = padded_count(b, &counts, s.into(), expert.into())?;
-                    let base = b.smem_load(&back_inputs, &[s.into()])?;
-                    let within = b.smem_load(&starts, &[s.into()])?;
-                    let first_row = b.iadd(base, within);
-                    let first_tile = b.idiv(first_row, tile);
-                    let pieces = b.idiv(rows, tile);
-                    step = b.fori_loop_dynamic(0, pieces, 1, step, |b, i, step| {
-                        let t = b.iadd(first_tile, i);
-                        b.smem_store(&plan, &[0.into(), step.into()], t)?;
-                        b.smem_store(&plan, &[1.into(), step.into()], e)?;
-                        Ok(b.iadd(step, 1))
-                    })?;
-                    let any = b.compare(pieces, CmpIPredicate::Sgt, 0);
-                    last = b.select(any, e, last);
-                    let next = b.iadd(within, rows);
-                    b.smem_store(&starts, &[s.into()], next)?;
+                    let size = padded_sum(kx, counts, kx.int(s), mine, mine_end);
+                    let start = padded_sum(kx, counts, kx.int(s), kx.int(0), mine);
+                    recv_sizes.store([s.into()], size);
+                    back_inputs.store([s.into()], received);
+                    back_outputs.store([s.into()], start);
+                    received += size;
                 }
-                Ok((step, last))
-            })?;
-            // The tiles past the received rows: zeros, with the weights of the
-            // last expert (nothing fetched).
-            let first_unused = b.idiv(received, tile);
-            b.fori_loop_dynamic(first_unused, tiles as i32, 1, used, |b, t, step| {
-                b.smem_store(&plan, &[0.into(), step.into()], t)?;
-                b.smem_store(&plan, &[1.into(), step.into()], last)?;
-                Ok(b.iadd(step, 1))
-            })?;
-            b.smem_store(&plan, &[0.into(), ((width - 1) as i32).into()], used)
+
+                // The plan: each local expert's pieces, source by source.
+                kx.for_range(0, width as i32, (), |i, ()| {
+                    plan.store([0.into(), i.into()], kx.int(0));
+                    plan.store([1.into(), i.into()], kx.int(0));
+                });
+                for s in 0..cores as i32 {
+                    starts.store([s.into()], kx.int(0));
+                }
+                let zero = kx.constant(0);
+                let (used, last) = kx.for_range(0, local_i, (zero, zero), |e, (step, last)| {
+                    let expert = mine + e;
+                    let (mut step, mut last) = (step, last);
+                    for s in 0..cores as i32 {
+                        let rows = padded_count(counts, kx.int(s), expert);
+                        let base = back_inputs.load([s.into()]);
+                        let within = starts.load([s.into()]);
+                        let first_row = base + within;
+                        let first_tile = first_row / tile;
+                        let pieces = rows / tile;
+                        step = kx.for_range(0, pieces, step, |i, step| {
+                            let t = first_tile + i;
+                            plan.store([0.into(), step.into()], t);
+                            plan.store([1.into(), step.into()], e);
+                            step + 1
+                        });
+                        let any = pieces.gt(kx.int(0));
+                        last = any.select(e, last);
+                        let next = within + rows;
+                        starts.store([s.into()], next);
+                    }
+                    (step, last)
+                });
+                // The tiles past the received rows: zeros, with the weights of the
+                // last expert (nothing fetched).
+                let first_unused = received / tile;
+                kx.for_range(first_unused, tiles as i32, used, |t, step| {
+                    plan.store([0.into(), step.into()], t);
+                    plan.store([1.into(), step.into()], last);
+                    step + 1
+                });
+                plan.store([0.into(), ((width - 1) as i32).into()], used);
+                Ok(())
+            })??)
         })
 }

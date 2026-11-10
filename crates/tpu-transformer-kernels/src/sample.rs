@@ -1,9 +1,10 @@
 //! Choosing the next token on the device: the argmax of each row of logits,
 //! or a sample from the softmax of `logits / temperature`.
 
-use tpu_kernel::{
-    Comparison, DType, Grid, IndexMap, Kernel, KernelBuilder, KernelError, OperandSpec,
-    ScratchSpec, Tile, VmemBuffer,
+use tpu_kernel::{Grid, IndexMap, Kernel, KernelError, OperandSpec, ScratchSpec};
+use tpu_kiln::{
+    Float, FloatDType, Int, IntDType, KilnError, Kx, Scalar, Signature, Spec, Tile, UInt,
+    UIntDType, VmemBuf, with_builder,
 };
 use tpu_types::spec;
 
@@ -62,44 +63,46 @@ pub fn pick(
         .scratch(ScratchSpec::Vmem(spec::f32([rows, LANES])))
         .scratch(ScratchSpec::Vmem(spec::s32([rows, LANES])))
         .build(move |b, args| {
-            let step = b.program_id(0)?;
-            let x = b.load(&args.input(0)?)?;
-            let mut x = b.cast(x, DType::F32)?;
-            let first_column = b.imul(step, bv as i32);
-            let columns = b.iota(&[rows, bv], 1)?;
-            let offset = b.broadcast(first_column, columns)?;
-            let index = b.add(columns, offset)?;
-            if sample {
-                let (keys, inverses) = (args.smem_input(1)?, args.smem_input(2)?);
-                let row = b.iota(&[rows, bv], 0)?;
-                // Each row's key and `1 / temperature`, on its row.
-                let mut key = b.full(&[rows, bv], DType::S32, 0.0)?;
-                let mut scale = b.full(&[rows, bv], DType::F32, 0.0)?;
-                for r in 0..rows {
-                    let row_key = b.smem_load(&keys, &[(r as i32).into()])?;
-                    let row_inverse = b.smem_load_f32(&inverses, &[(r as i32).into()])?;
-                    let wanted = b.splat(r as f64, row)?;
-                    let is_row = b.compare_tiles(row, Comparison::Eq, wanted)?;
-                    let row_key = b.broadcast(row_key, row)?;
-                    let row_inverse = b.broadcast_float(row_inverse, x)?;
-                    key = b.select_tiles(is_row, row_key, key)?;
-                    scale = b.select_tiles(is_row, row_inverse, scale)?;
+            Ok(with_builder(b, |kx| -> Result<(), KilnError> {
+                let step = kx.program_id(0);
+                let x = kx.input::<2, Float>(args, 0)?.load();
+                let mut x = x.cast(FloatDType::F32);
+                let index = column_indices(kx, step, rows, bv);
+                if sample {
+                    let keys = kx.smem_input::<1, Int>(args, 1)?;
+                    let inverses = kx.smem_input::<1, Float>(args, 2)?;
+                    let row = kx.iota([rows, bv], 0);
+                    // Each row's key and `1 / temperature`, on its row.
+                    let mut key = kx.full([rows, bv], IntDType::S32, 0.0);
+                    let mut scale = kx.full([rows, bv], FloatDType::F32, 0.0);
+                    for r in 0..rows {
+                        let row_key = keys.load([(r as i32).into()]);
+                        let row_inverse = inverses.load([(r as i32).into()]);
+                        let wanted = row.splat(r as f64);
+                        let is_row = row.eq_tile(wanted);
+                        let row_key = row_key.broadcast_like(row);
+                        let row_inverse = row_inverse.broadcast_like(x);
+                        key = is_row.select(row_key, key);
+                        scale = is_row.select(row_inverse, scale);
+                    }
+                    let u = uniform(index, key);
+                    let inner = u.ln();
+                    let inner = -inner;
+                    let outer = inner.ln();
+                    let noise = -outer;
+                    x *= scale;
+                    x += noise;
                 }
-                let u = uniform(b, index, key)?;
-                let inner = b.log(u)?;
-                let inner = b.neg(inner)?;
-                let outer = b.log(inner)?;
-                let noise = b.neg(outer)?;
-                x = b.mul(x, scale)?;
-                x = b.add(x, noise)?;
-            }
-            let (best, best_index) = (args.take_vmem(0)?, args.take_vmem(1)?);
-            let is_first = b.compare(step, tpu_kernel::CmpIPredicate::Eq, 0);
-            b.when(is_first, |b| reset_best(b, &best, &best_index, rows))?;
-            let new_index = merge_best(b, x, index, &best, &best_index)?;
-            let is_last = b.compare(step, tpu_kernel::CmpIPredicate::Eq, (steps - 1) as i32);
-            let out = args.output(0)?;
-            b.when(is_last, |b| b.store(&out, new_index))
+                let best = kx.scratch_vmem::<2, Float>(args, 0)?;
+                let best_index = kx.scratch_vmem::<2, Int>(args, 1)?;
+                let is_first = step.eq_scalar(kx.int(0));
+                kx.when(is_first, || reset_tiles(kx, &best, &best_index, rows));
+                let new_index = merge_tiles(x, index, &best, &best_index);
+                let is_last = step.eq_scalar(kx.int((steps - 1) as i32));
+                let out = kx.output::<2, Int>(args, 0)?;
+                kx.when(is_last, || out.store(new_index));
+                Ok(())
+            })??)
         })
 }
 
@@ -130,41 +133,40 @@ pub fn pick_shard(rows: i64, width: i64, numerics: Numerics) -> Result<Kernel, K
         .scratch(ScratchSpec::Vmem(spec::f32([rows, LANES])))
         .scratch(ScratchSpec::Vmem(spec::s32([rows, LANES])))
         .build(move |b, args| {
-            let step = b.program_id(0)?;
-            let shard = args.smem_input(1)?;
-            let first = b.smem_load(&shard, &[0.into()])?;
-            let valid = b.smem_load(&shard, &[1.into()])?;
-            let core = b.smem_load(&shard, &[2.into()])?;
-            let x = b.load(&args.input(0)?)?;
-            let x = b.cast(x, DType::F32)?;
-            let first_column = b.imul(step, bv as i32);
-            let columns = b.iota(&[rows, bv], 1)?;
-            let offset = b.broadcast(first_column, columns)?;
-            let index = b.add(columns, offset)?;
-            let limit = b.broadcast(valid, index)?;
-            let real = b.compare_tiles(index, Comparison::Lt, limit)?;
-            let lowest = b.neg_inf(&[rows, bv], DType::F32)?;
-            let x = b.select_tiles(real, x, lowest)?;
-            let (best, best_index) = (args.take_vmem(0)?, args.take_vmem(1)?);
-            let is_first = b.compare(step, tpu_kernel::CmpIPredicate::Eq, 0);
-            b.when(is_first, |b| reset_best(b, &best, &best_index, rows))?;
-            let new_index = merge_best(b, x, index, &best, &best_index)?;
-            let is_last = b.compare(step, tpu_kernel::CmpIPredicate::Eq, (steps - 1) as i32);
-            let out = args.output(0)?;
-            b.when(is_last, |b| {
-                let value = b.load(&best)?;
-                let start = b.broadcast(first, new_index)?;
-                let index = b.add(new_index, start)?;
-                let index = b.cast(index, DType::F32)?;
-                let lane = b.iota(&[rows, LANES], 1)?;
-                let mine = b.broadcast(core, lane)?;
-                let is_mine = b.compare_tiles(lane, Comparison::Eq, mine)?;
-                let zero = b.full(&[rows, LANES], DType::F32, 0.0)?;
-                let value = b.select_tiles(is_mine, value, zero)?;
-                let index = b.select_tiles(is_mine, index, zero)?;
-                let both = b.concatenate(&[value, index], 1)?;
-                b.store(&out, both)
-            })
+            Ok(with_builder(b, |kx| -> Result<(), KilnError> {
+                let step = kx.program_id(0);
+                let shard = kx.smem_input::<1, Int>(args, 1)?;
+                let first = shard.load([0.into()]);
+                let valid = shard.load([1.into()]);
+                let core = shard.load([2.into()]);
+                let x = kx.input::<2, Float>(args, 0)?.load();
+                let x = x.cast(FloatDType::F32);
+                let index = column_indices(kx, step, rows, bv);
+                let limit = valid.broadcast_like(index);
+                let real = index.lt(limit);
+                let lowest = kx.neg_inf([rows, bv], FloatDType::F32);
+                let x = real.select(x, lowest);
+                let best = kx.scratch_vmem::<2, Float>(args, 0)?;
+                let best_index = kx.scratch_vmem::<2, Int>(args, 1)?;
+                let is_first = step.eq_scalar(kx.int(0));
+                kx.when(is_first, || reset_tiles(kx, &best, &best_index, rows));
+                let new_index = merge_tiles(x, index, &best, &best_index);
+                let is_last = step.eq_scalar(kx.int((steps - 1) as i32));
+                let out = kx.output::<2, Float>(args, 0)?;
+                kx.when(is_last, || {
+                    let value = best.load();
+                    let start = first.broadcast_like(new_index);
+                    let index = (new_index + start).cast(FloatDType::F32);
+                    let lane = kx.iota([rows, LANES], 1);
+                    let mine = core.broadcast_like(lane);
+                    let is_mine = lane.eq_tile(mine);
+                    let zero = kx.full([rows, LANES], FloatDType::F32, 0.0);
+                    let value = is_mine.select(value, zero);
+                    let index = is_mine.select(index, zero);
+                    out.store(kx.concat(&[value, index], 1));
+                });
+                Ok(())
+            })??)
         })
 }
 
@@ -176,113 +178,117 @@ pub fn merge_picks(rows: i64, cores: i64) -> Result<Kernel, KernelError> {
     if cores > LANES {
         return Err(KernelError::Shape(format!("{cores} cores do not fit {LANES} lanes")));
     }
-    Kernel::builder("merge_picks")
-        .input(OperandSpec::vmem(spec::f32([rows, 2 * LANES])))
-        .output(OperandSpec::vmem(spec::s32([rows, LANES])))
-        .build(move |b, args| {
-            let both = b.load(&args.input(0)?)?;
-            let values = b.slice(both, &[0, 0], &[rows, LANES])?;
-            let indices = b.slice(both, &[0, LANES], &[rows, LANES])?;
-            let lane = b.iota(&[rows, LANES], 1)?;
-            let count = b.splat(cores as f64, lane)?;
-            let real = b.compare_tiles(lane, Comparison::Lt, count)?;
-            let lowest = b.neg_inf(&[rows, LANES], DType::F32)?;
-            let values = b.select_tiles(real, values, lowest)?;
-            let best = b.reduce_max(values, 1)?;
-            let best = b.broadcast_to(best, &[rows, LANES])?;
-            let is_best = b.compare_tiles(values, Comparison::Eq, best)?;
-            let is_best = b.mask_and(is_best, real)?;
-            let past_end = b.splat(f64::from(1u32 << 30), indices)?;
-            let candidates = b.select_tiles(is_best, indices, past_end)?;
-            let index = b.reduce_min(candidates, 1)?;
-            let index = b.cast(index, DType::S32)?;
-            let index = b.broadcast_to(index, &[rows, LANES])?;
-            b.store(&args.output(0)?, index)
-        })
+    let mut signature = Signature::new("merge_picks");
+    let input = signature.input(Spec::new(FloatDType::F32, [rows, 2 * LANES]));
+    let output = signature.output(Spec::new(IntDType::S32, [rows, LANES]));
+    Ok(signature.build(move |kx, args| {
+        let both = kx.open_in(args, input)?.load();
+        let values = both.slice([0, 0], [rows, LANES]);
+        let indices = both.slice([0, LANES], [rows, LANES]);
+        let lane = kx.iota([rows, LANES], 1);
+        let count = lane.splat(cores as f64);
+        let real = lane.lt(count);
+        let lowest = kx.neg_inf([rows, LANES], FloatDType::F32);
+        let values = real.select(values, lowest);
+        let best = values.reduce_max(1);
+        let best = best.broadcast_to([rows, LANES]);
+        let is_best = values.eq_tile(best);
+        let is_best = is_best & real;
+        let past_end = indices.splat(f64::from(1u32 << 30));
+        let candidates = is_best.select(indices, past_end);
+        let index = candidates.reduce_min(1);
+        let index = index.cast(IntDType::S32);
+        let index = index.broadcast_to([rows, LANES]);
+        kx.open_out(args, output)?.store(index);
+        Ok(())
+    })?)
 }
 
-/// Empties a running argmax of `rows` rows: `-inf` in `best` (`f32[rows,
-/// 128]`), index 0 in `best_index` (`s32[rows, 128]`).
-pub(super) fn reset_best(
-    b: &mut KernelBuilder<'_>,
-    best: &VmemBuffer,
-    best_index: &VmemBuffer,
+/// The vocabulary index of every element of the block of grid point `step`.
+fn column_indices<'c>(
+    kx: Kx<'c>,
+    step: Scalar<'c, Int>,
     rows: i64,
-) -> Result<(), KernelError> {
-    let lowest = b.neg_inf(&[rows, LANES], DType::F32)?;
-    b.store(best, lowest)?;
-    let zero = b.full(&[rows, LANES], DType::S32, 0.0)?;
-    b.store(best_index, zero)
+    width: i64,
+) -> Tile<'c, 2, Int> {
+    let first_column = step * width as i32;
+    let columns = kx.iota([rows, width], 1);
+    let offset = first_column.broadcast_like(columns);
+    columns + offset
 }
 
-/// Folds a block of values `x` (`f32[rows, width]`) with their column
-/// indices `index` (`s32`, same shape) into the running argmax `best` /
-/// `best_index`: the largest value of each row, the first one on ties,
-/// blocks seen first winning ties too. Returns the new indices.
-pub(super) fn merge_best(
-    b: &mut KernelBuilder<'_>,
-    x: Tile,
-    index: Tile,
-    best: &VmemBuffer,
-    best_index: &VmemBuffer,
-) -> Result<Tile, KernelError> {
-    let dims = b.dims(x);
+/// Empties a running argmax of `rows` rows: `-inf` in `best` (`f32[rows, 128]`), index 0 in
+/// `best_index` (`s32[rows, 128]`).
+#[track_caller]
+pub(super) fn reset_tiles<'c>(
+    kx: Kx<'c>,
+    best: &VmemBuf<'c, 2, Float>,
+    best_index: &VmemBuf<'c, 2, Int>,
+    rows: i64,
+) {
+    let lowest = kx.neg_inf([rows, LANES], FloatDType::F32);
+    best.store(lowest);
+    let zero = kx.full([rows, LANES], IntDType::S32, 0.0);
+    best_index.store(zero);
+}
+
+/// Folds a block of values `x` (`f32[rows, width]`) with their column indices `index` (`s32`,
+/// same shape) into the running argmax `best` / `best_index`: the largest value of each row,
+/// the first one on ties, blocks seen first winning ties too. Returns the new indices.
+#[track_caller]
+pub(super) fn merge_tiles<'c>(
+    x: Tile<'c, 2, Float>,
+    index: Tile<'c, 2, Int>,
+    best: &VmemBuf<'c, 2, Float>,
+    best_index: &VmemBuf<'c, 2, Int>,
+) -> Tile<'c, 2, Int> {
+    let dims = x.dims();
     let rows = dims[0];
-    let block_max = b.reduce_max(x, 1)?;
-    let spread = b.broadcast_to(block_max, &dims)?;
-    let is_max = b.compare_tiles(x, Comparison::Eq, spread)?;
-    let past_end = b.splat(f64::from(i32::MAX), index)?;
-    let candidates = b.select_tiles(is_max, index, past_end)?;
-    let block_index = b.reduce_min(candidates, 1)?;
-    let block_max = b.broadcast_to(block_max, &[rows, LANES])?;
-    let block_index = b.broadcast_to(block_index, &[rows, LANES])?;
-    let old = b.load(best)?;
-    let old_index = b.load(best_index)?;
+    let block_max = x.reduce_max(1);
+    let spread = block_max.broadcast_to(dims);
+    let is_max = x.eq_tile(spread);
+    let past_end = index.splat(f64::from(i32::MAX));
+    let candidates = is_max.select(index, past_end);
+    let block_index = candidates.reduce_min(1);
+    let block_max = block_max.broadcast_to([rows, LANES]);
+    let block_index = block_index.broadcast_to([rows, LANES]);
+    let old = best.load();
+    let old_index = best_index.load();
     // Strictly greater: an earlier block wins a tie.
-    let better = b.compare_tiles(block_max, Comparison::Gt, old)?;
-    let new = b.select_tiles(better, block_max, old)?;
-    let new_index = b.select_tiles(better, block_index, old_index)?;
-    b.store(best, new)?;
-    b.store(best_index, new_index)?;
-    Ok(new_index)
+    let better = block_max.gt(old);
+    let new = better.select(block_max, old);
+    let new_index = better.select(block_index, old_index);
+    best.store(new);
+    best_index.store(new_index);
+    new_index
 }
 
 /// A uniform value in `(0, 1)` for each counter (`s32`), given a key of the
 /// same shape: 24 bits of `fmix32(fmix32(counter ^ key) + key)`, MurmurHash3's
 /// finalizer, plus half a step. [`uniform_host`] computes the same values.
-fn uniform(b: &mut KernelBuilder<'_>, counter: Tile, key: Tile) -> Result<Tile, KernelError> {
-    let counter = b.bitcast(counter, DType::U32)?;
-    let key = b.bitcast(key, DType::U32)?;
-    let mixed = b.bit_xor(counter, key)?;
-    let mixed = fmix32(b, mixed)?;
-    let mixed = b.add(mixed, key)?;
-    let mixed = fmix32(b, mixed)?;
-    let eight = b.splat(8.0, mixed)?;
-    let top = b.shift_right(mixed, eight)?;
-    let top = b.cast(top, DType::F32)?;
-    let half = b.splat(0.5, top)?;
-    let top = b.add(top, half)?;
-    let step = b.splat(1.0 / f64::from(1u32 << 24), top)?;
-    let value = b.mul(top, step)?;
-    let upper = b.splat(f64::from(f32::from_bits(0x3f7f_ffff)), value)?;
-    b.min(value, upper)
+fn uniform<'c>(counter: Tile<'c, 2, Int>, key: Tile<'c, 2, Int>) -> Tile<'c, 2, Float> {
+    let counter = counter.bitcast(UIntDType::U32);
+    let key = key.bitcast(UIntDType::U32);
+    let mixed = fmix32(counter ^ key);
+    let mixed = fmix32(mixed + key);
+    let top = (mixed >> mixed.splat(8.0)).cast(FloatDType::F32);
+    let top = top + 0.5;
+    let value = top * (1.0 / (1u32 << 24) as f32);
+    value.min(value.splat(f64::from(f32::from_bits(0x3f7f_ffff))))
 }
 
 /// MurmurHash3's 32-bit finalizer on a `u32` tile.
-fn fmix32(b: &mut KernelBuilder<'_>, h: Tile) -> Result<Tile, KernelError> {
+fn fmix32<'c>(h: Tile<'c, 2, UInt>) -> Tile<'c, 2, UInt> {
     let mut h = h;
     for (shift, multiplier) in
         [(16.0, Some(0x85EB_CA6Bu32)), (13.0, Some(0xC2B2_AE35)), (16.0, None)]
     {
-        let amount = b.splat(shift, h)?;
-        let shifted = b.shift_right(h, amount)?;
-        h = b.bit_xor(h, shifted)?;
+        h = h ^ (h >> h.splat(shift));
         if let Some(multiplier) = multiplier {
-            let multiplier = b.splat(f64::from(multiplier), h)?;
-            h = b.mul(h, multiplier)?;
+            h *= multiplier;
         }
     }
-    Ok(h)
+    h
 }
 
 /// MurmurHash3's 32-bit finalizer.

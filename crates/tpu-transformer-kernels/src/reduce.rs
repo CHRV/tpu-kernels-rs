@@ -2,8 +2,8 @@
 //! up in a fixed order.
 
 use tpu_kernel::DimensionSemantics::Parallel;
-use tpu_kernel::{DType, Grid, IndexMap, Kernel, KernelError, OperandSpec};
-use tpu_types::spec;
+use tpu_kernel::{Grid, IndexMap, Kernel, KernelError};
+use tpu_kiln::{FloatDType, Signature, Spec};
 
 use super::Numerics;
 
@@ -35,26 +35,24 @@ pub fn sum_parts(
         .find(|&b| width % b == 0 && fits(b))
         .ok_or_else(|| KernelError::Shape(format!("no block for {cores} parts of {width}")))?;
     let columns = || IndexMap::new(|ib, grid| Ok(vec![ib.constant(0), grid[0]]));
-    Kernel::builder("sum_parts")
-        .grid(Grid::new([width / block]).semantics([Parallel]))
-        .input(OperandSpec::blocked(
-            spec::f32([cores * rows, width]),
-            [cores * rows, block],
-            columns(),
-        ))
-        .input(OperandSpec::blocked(numerics.spec([rows, width]), [rows, block], columns()))
-        .output(OperandSpec::blocked(numerics.spec([rows, width]), [rows, block], columns()))
-        .build(move |b, args| {
-            let parts = b.load(&args.input(0)?)?;
-            let mut sum = b.slice(parts, &[0, 0], &[rows, block])?;
-            for core in 1..cores {
-                let part = b.slice(parts, &[core * rows, 0], &[rows, block])?;
-                sum = b.add(sum, part)?;
-            }
-            let residual = b.load(&args.input(1)?)?;
-            let residual = b.cast(residual, DType::F32)?;
-            let sum = b.add(sum, residual)?;
-            let sum = b.cast(sum, numerics.dtype())?;
-            b.store(&args.output(0)?, sum)
-        })
+    let dtype = numerics.float_dtype();
+    let mut kernel = Signature::new("sum_parts");
+    kernel.grid(Grid::new([width / block]).semantics([Parallel]));
+    let parts = kernel.input_blocked(
+        Spec::new(FloatDType::F32, [cores * rows, width]),
+        [cores * rows, block],
+        columns(),
+    );
+    let residual = kernel.input_blocked(Spec::new(dtype, [rows, width]), [rows, block], columns());
+    let out = kernel.output_blocked(Spec::new(dtype, [rows, width]), [rows, block], columns());
+    Ok(kernel.build(move |kx, args| {
+        let parts = kx.open_in(args, parts)?.load();
+        let mut sum = parts.slice([0, 0], [rows, block]);
+        for core in 1..cores {
+            sum += parts.slice([core * rows, 0], [rows, block]);
+        }
+        let residual = kx.open_in(args, residual)?.load().cast(FloatDType::F32);
+        kx.open_out(args, out)?.store((sum + residual).cast(dtype));
+        Ok(())
+    })?)
 }

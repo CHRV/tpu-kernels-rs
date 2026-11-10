@@ -5,6 +5,10 @@ use tpu_kernel::{
     Comparison, ContractPrecision, DType, DmaSemaphore, DotOptions, HbmRef, Ix, Kernel,
     KernelBuilder, KernelError, OperandSpec, Scalar, ScratchSpec, Tile, VmemBuffer,
 };
+use tpu_kiln::{
+    Dim, Float, FloatDType, Int, KilnError, Kx, Scalar as TypedScalar, Tile as TypedTile,
+    with_builder,
+};
 use tpu_types::spec;
 
 use super::linear::{sigmoid, silu};
@@ -257,73 +261,106 @@ pub(super) fn delta_rows(
     eps: f32,
     numerics: Numerics,
 ) -> Result<Tile, KernelError> {
-    let dtype = numerics.dtype();
-    let memory_rows = heads.memory_rows();
-    let section = heads.delta_value_width();
-    let rows = b.dims(inputs.qkv)[0];
-    let loaded = [inputs.qkv, inputs.z, inputs.beta_input, inputs.decay_input];
-    let (conv_weight, norm) = (inputs.conv_weight, inputs.norm);
-    let (a_log, dt_bias) = (inputs.a_log, inputs.dt_bias);
-    let RowScratch { conv: conv_buffer, memory: memory_buffer, conv_semaphore, memory_semaphore } =
-        scratch;
-    let (conv_sem, memory_sem) = (conv_semaphore, memory_semaphore);
-    let out_rows = b.iota(&[rows, section], 0)?;
-    let zero = b.full(&[rows, section], DType::F32, 0.0)?;
-    b.fori_loop(0, slots as i32, zero, move |b, r, out| {
-        let conv_first = b.imul(r, ROWS as i32);
-        let conv_first = b.multiple_of(conv_first, ROWS as i32);
-        let conv_window = [Ix::ds(conv_first, ROWS), Ix::All];
-        let memory_first = b.imul(r, memory_rows as i32);
-        let memory_first = b.multiple_of(memory_first, ROWS as i32);
-        let memory_window = [Ix::ds(memory_first, memory_rows), Ix::All];
-        let conv_in = b.copy_in(conv_hbm.at(conv_window), conv_buffer, conv_sem)?;
-        let memory_in = b.copy_in(memory_hbm.at(memory_window), memory_buffer, memory_sem)?;
-        let (conv_buffer, conv_sem) = b.wait(conv_in);
-        let (memory_buffer, memory_sem) = b.wait(memory_in);
-        let conv_state = b.load(&conv_buffer)?;
-        let conv_state = b.cast(conv_state, DType::F32)?;
-        // Row r, copied on every row, as `delta_step` takes it.
-        let mut copies = Vec::new();
-        for x in &loaded {
-            let width = b.dims(*x)[1];
-            let picked = pick_row(b, *x, r)?;
-            copies.push(b.broadcast_to(picked, &[ROWS, width])?);
-        }
-        let token = TokenInputs {
-            qkv: copies[0],
-            z: copies[1],
-            beta_input: copies[2],
-            decay_input: copies[3],
-            conv_state,
-            params: Params {
-                conv_weight,
-                a_log: b.broadcast_to(a_log, &[ROWS, LANES])?,
-                dt_bias: b.broadcast_to(dt_bias, &[ROWS, LANES])?,
-                norm,
-            },
-        };
-        let (next, gated) = step_token(
-            b,
-            &token,
-            &memory_buffer,
-            &memory_buffer,
-            eps,
-            heads,
-            numerics,
-            DeltaStepOptions::default(),
-        )?;
-        let next = b.cast(next, dtype)?;
-        b.store(&conv_buffer, next)?;
-        let conv_out = b.copy_out(conv_buffer, conv_hbm.at(conv_window), conv_sem)?;
-        let memory_out = b.copy_out(memory_buffer, memory_hbm.at(memory_window), memory_sem)?;
-        let _ = b.wait(conv_out);
-        let _ = b.wait(memory_out);
-        let gated = b.slice(gated, &[0, 0], &[1, section])?;
-        let gated = b.broadcast_to(gated, &[rows, section])?;
-        let own = b.broadcast(r, out_rows)?;
-        let is_own = b.compare_tiles(out_rows, Comparison::Eq, own)?;
-        b.select_tiles(is_own, gated, out)
-    })
+    let raw = with_builder(b, |kx| -> Result<Option<Tile>, KilnError> {
+        let dtype = numerics.float_dtype();
+        let memory_rows = heads.memory_rows();
+        let section = heads.delta_value_width();
+        let wrap = |tile: Tile| kx.wrap::<2, Float>(tile);
+        let loaded = [inputs.qkv, inputs.z, inputs.beta_input, inputs.decay_input].map(wrap);
+        let (conv_weight, norm) = (wrap(inputs.conv_weight), wrap(inputs.norm));
+        let (a_log, dt_bias) = (wrap(inputs.a_log), wrap(inputs.dt_bias));
+        let rows = loaded[0].dims()[0];
+        let (conv_hbm, memory_hbm) =
+            (kx.wrap_hbm::<2, Float>(conv_hbm), kx.wrap_hbm::<2, Float>(memory_hbm));
+        let RowScratch { conv, memory, conv_semaphore, memory_semaphore } = scratch;
+        let mut conv_buffer = kx.wrap_buffer::<2, Float>(conv);
+        let mut memory_buffer = kx.wrap_buffer::<2, Float>(memory);
+        let (mut conv_sem, mut memory_sem) =
+            (kx.wrap_semaphore(conv_semaphore), kx.wrap_semaphore(memory_semaphore));
+        let out_rows = kx.iota([rows, section], 0);
+        let zero = kx.full([rows, section], FloatDType::F32, 0.0);
+        let out = kx.for_range(0, slots as i32, zero, |r, out| {
+            let conv_first = (r * ROWS as i32).multiple_of(ROWS as i32);
+            let conv_window = [Dim::ds(conv_first, ROWS), Dim::All];
+            let memory_first = (r * memory_rows as i32).multiple_of(ROWS as i32);
+            let memory_window = [Dim::ds(memory_first, memory_rows), Dim::All];
+            let conv_in = conv_buffer.copy_in(&conv_hbm.view::<2, _>(conv_window), &mut conv_sem);
+            let memory_in =
+                memory_buffer.copy_in(&memory_hbm.view::<2, _>(memory_window), &mut memory_sem);
+            conv_in.wait();
+            memory_in.wait();
+            let conv_state = conv_buffer.load().cast(FloatDType::F32);
+            // Row r, copied on every row, as `delta_step` takes it.
+            let copies = loaded.map(|x| {
+                let width = x.dims()[1];
+                pick_row_of(kx, x, r).broadcast_to([ROWS, width])
+            });
+            let params = (
+                a_log.broadcast_to([ROWS, LANES]).into_raw(),
+                dt_bias.broadcast_to([ROWS, LANES]).into_raw(),
+            );
+            let token = match (copies.map(TypedTile::into_raw), conv_state.into_raw(), params) {
+                (
+                    [Some(qkv), Some(z), Some(beta_input), Some(decay_input)],
+                    Some(conv_state),
+                    (Some(a_log), Some(dt_bias)),
+                ) => conv_weight.into_raw().zip(norm.into_raw()).map(|(conv_weight, norm)| {
+                    TokenInputs {
+                        qkv,
+                        z,
+                        beta_input,
+                        decay_input,
+                        conv_state,
+                        params: Params { conv_weight, a_log, dt_bias, norm },
+                    }
+                }),
+                _ => None,
+            };
+            let stepped = match (&token, memory_buffer.as_raw()) {
+                (Some(token), Some(memory)) => kx.raw(|b| {
+                    step_token(
+                        b,
+                        token,
+                        memory,
+                        memory,
+                        eps,
+                        heads,
+                        numerics,
+                        DeltaStepOptions::default(),
+                    )
+                }),
+                _ => None,
+            };
+            let Some((next, gated)) = stepped else { return out };
+            let next = kx.wrap::<2, Float>(next).cast(dtype);
+            conv_buffer.store(next);
+            let conv_out = conv_buffer.copy_out(&conv_hbm.view::<2, _>(conv_window), &mut conv_sem);
+            let memory_out =
+                memory_buffer.copy_out(&memory_hbm.view::<2, _>(memory_window), &mut memory_sem);
+            conv_out.wait();
+            memory_out.wait();
+            let gated = kx.wrap::<2, Float>(gated).slice([0, 0], [1, section]);
+            let gated = gated.broadcast_to([rows, section]);
+            let own = r.broadcast_like(out_rows);
+            let is_own = out_rows.eq_tile(own);
+            is_own.select(gated, out)
+        });
+        Ok(out.into_raw())
+    })??;
+    raw.ok_or_else(|| KernelError::Shape("a tile was refused".to_owned()))
+}
+
+/// Row `r` of `x`, as a `[1, width]` tile; zeros when `x` has no such row.
+pub(super) fn pick_row_of<'c>(
+    kx: Kx<'c>,
+    x: TypedTile<'c, 2, Float>,
+    r: TypedScalar<'c, Int>,
+) -> TypedTile<'c, 2, Float> {
+    let rows = kx.iota(x.dims(), 0);
+    let wanted = r.broadcast_like(rows);
+    let is_row = rows.eq_tile(wanted);
+    let zero = x.splat(0.0);
+    is_row.select(x, zero).sum(0)
 }
 
 /// The parameters of a DeltaNet layer, as tiles: taps by row, and the
@@ -822,13 +859,10 @@ fn next_conv_state(
 /// Row `r` (a run-time value) of `x` as a `[1, width]` tile; zeros when `x`
 /// has no such row.
 pub(super) fn pick_row(b: &mut KernelBuilder<'_>, x: Tile, r: Scalar) -> Result<Tile, KernelError> {
-    let dims = b.dims(x);
-    let rows = b.iota(&dims, 0)?;
-    let wanted = b.broadcast(r, rows)?;
-    let is_row = b.compare_tiles(rows, Comparison::Eq, wanted)?;
-    let zero = b.splat(0.0, x)?;
-    let picked = b.select_tiles(is_row, x, zero)?;
-    b.reduce_sum(picked, 0)
+    let picked = with_builder(b, |kx| {
+        pick_row_of(kx, kx.wrap::<2, Float>(x), kx.scalar::<Int>(r)).into_raw()
+    })?;
+    picked.ok_or_else(|| KernelError::Shape("a tile was refused".to_owned()))
 }
 
 /// Lane `h` of each row of `x`, repeated over the lanes.

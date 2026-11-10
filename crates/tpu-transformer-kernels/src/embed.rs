@@ -1,7 +1,7 @@
 //! Embedding lookup.
 
-use tpu_kernel::{Comparison, DType, Grid, IndexMap, Ix, Kernel, KernelError, OperandSpec};
-use tpu_types::spec;
+use tpu_kernel::{DType, Grid, IndexMap, Kernel, KernelError};
+use tpu_kiln::{Dim, FloatDType, IntDType, Signature, Spec, Target};
 
 use super::{Numerics, ROWS};
 
@@ -19,37 +19,36 @@ pub fn embed(vocab: i64, width: i64, numerics: Numerics) -> Result<Kernel, Kerne
     if vocab % TABLE_BLOCK != 0 {
         return Err(KernelError::Shape(format!("{vocab} embedding rows is not a multiple of 16")));
     }
-    Kernel::builder("embed")
-        .grid(Grid::new([1]))
-        .scalar_prefetch(spec::s32([2]))
-        .input(OperandSpec::blocked(
-            spec::bf16([vocab, width]),
-            [TABLE_BLOCK, width],
-            IndexMap::new(|ib, _| {
-                let prefetch = ib.prefetch(0)?;
-                Ok(vec![ib.smem_load(&prefetch, &[0.into()])?, ib.constant(0)])
-            }),
-        ))
-        .output(OperandSpec::blocked(
-            numerics.spec([ROWS, width]),
-            [ROWS, width],
-            IndexMap::new(|ib, _| Ok(vec![ib.constant(0), ib.constant(0)])),
-        ))
-        .build(move |b, args| {
-            let position = args.prefetch(0)?;
-            let row = b.smem_load(&position, &[1.into()])?;
-            let block = b.load(&args.input(0)?)?;
-            let block = b.cast(block, DType::F32)?;
-            let rows = b.iota(&[TABLE_BLOCK, width], 0)?;
-            let wanted = b.broadcast(row, rows)?;
-            let is_row = b.compare_tiles(rows, Comparison::Eq, wanted)?;
-            let zero = b.splat(0.0, block)?;
-            let picked = b.select_tiles(is_row, block, zero)?;
-            let embedding = b.reduce_sum(picked, 0)?;
-            let embedding = b.broadcast_to(embedding, &[ROWS, width])?;
-            let embedding = b.cast(embedding, numerics.dtype())?;
-            b.store(&args.output(0)?, embedding)
-        })
+    let dtype = numerics.float_dtype();
+    let mut kernel = Signature::new("embed");
+    kernel.grid(Grid::new([1]));
+    let position = kernel.scalar_prefetch(Spec::new(IntDType::S32, [2]));
+    let table = kernel.input_blocked(
+        Spec::new(FloatDType::BF16, [vocab, width]),
+        [TABLE_BLOCK, width],
+        IndexMap::new(|ib, _| {
+            let prefetch = ib.prefetch(0)?;
+            Ok(vec![ib.smem_load(&prefetch, &[0.into()])?, ib.constant(0)])
+        }),
+    );
+    let out = kernel.output_blocked(
+        Spec::new(dtype, [ROWS, width]),
+        [ROWS, width],
+        IndexMap::new(|ib, _| Ok(vec![ib.constant(0), ib.constant(0)])),
+    );
+    Ok(kernel.build(move |kx, args| {
+        let position = kx.open_prefetch(args, position)?;
+        let row = position.load([1.into()]);
+        let block = kx.open_in(args, table)?.load().cast(FloatDType::F32);
+        let rows = kx.iota([TABLE_BLOCK, width], 0);
+        let wanted = row.broadcast_like(rows);
+        let is_row = rows.eq_tile(wanted);
+        let zero = block.splat(0.0);
+        let picked = is_row.select(block, zero);
+        let embedding = picked.sum(0).broadcast_to([ROWS, width]);
+        kx.open_out(args, out)?.store(embedding.cast(dtype));
+        Ok(())
+    })?)
 }
 
 /// The embeddings of `chunk` tokens, as `[chunk, width]` (of the
@@ -72,52 +71,49 @@ pub fn embed_chunk(
             "{vocab} embedding rows, {chunk} tokens: need multiples of 16 and {output_block}"
         )));
     }
-    Kernel::builder("embed_chunk")
-        .grid(Grid::new([chunk]))
-        .scalar_prefetch(spec::s32([2 * chunk]))
-        .input(OperandSpec::blocked(
-            spec::bf16([vocab, width]),
-            [TABLE_BLOCK, width],
-            IndexMap::new(|ib, grid| {
-                let prefetch = ib.prefetch(0)?;
-                let at = ib.imul(grid[0], 2);
-                Ok(vec![ib.smem_load(&prefetch, &[at.into()])?, ib.constant(0)])
-            }),
-        ))
-        .output(OperandSpec::blocked(
-            numerics.spec([chunk, width]),
-            [output_block, width],
-            IndexMap::new(move |ib, grid| {
-                Ok(vec![ib.idiv(grid[0], output_block as i32), ib.constant(0)])
-            }),
-        ))
-        .build(move |b, args| {
-            let token = b.program_id(0)?;
-            let prefetch = args.prefetch(0)?;
-            let at = b.imul(token, 2);
-            let at = b.iadd(at, 1);
-            let row = b.smem_load(&prefetch, &[at.into()])?;
-            let block = b.load(&args.input(0)?)?;
-            let block = b.cast(block, DType::F32)?;
-            let rows = b.iota(&[TABLE_BLOCK, width], 0)?;
-            let wanted = b.broadcast(row, rows)?;
-            let is_row = b.compare_tiles(rows, Comparison::Eq, wanted)?;
-            let zero = b.splat(0.0, block)?;
-            let picked = b.select_tiles(is_row, block, zero)?;
-            let embedding = b.reduce_sum(picked, 0)?;
-            let embedding = b.broadcast_to(embedding, &[output_block, width])?;
-            // Row `token % output_block` of the output block.
-            let out = args.output(0)?;
-            let previous = b.load(&out)?;
-            let previous = b.cast(previous, DType::F32)?;
-            let slot = b.irem(token, output_block as i32);
-            let slots = b.iota(&[output_block, width], 0)?;
-            let wanted = b.broadcast(slot, slots)?;
-            let is_slot = b.compare_tiles(slots, Comparison::Eq, wanted)?;
-            let updated = b.select_tiles(is_slot, embedding, previous)?;
-            let updated = b.cast(updated, numerics.dtype())?;
-            b.store(&out, updated)
-        })
+    let dtype = numerics.float_dtype();
+    let mut kernel = Signature::new("embed_chunk");
+    kernel.grid(Grid::new([chunk]));
+    let positions = kernel.scalar_prefetch(Spec::new(IntDType::S32, [2 * chunk]));
+    let table = kernel.input_blocked(
+        Spec::new(FloatDType::BF16, [vocab, width]),
+        [TABLE_BLOCK, width],
+        IndexMap::new(|ib, grid| {
+            let prefetch = ib.prefetch(0)?;
+            let at = ib.imul(grid[0], 2);
+            Ok(vec![ib.smem_load(&prefetch, &[at.into()])?, ib.constant(0)])
+        }),
+    );
+    let out = kernel.output_blocked(
+        Spec::new(dtype, [chunk, width]),
+        [output_block, width],
+        IndexMap::new(move |ib, grid| {
+            Ok(vec![ib.idiv(grid[0], output_block as i32), ib.constant(0)])
+        }),
+    );
+    Ok(kernel.build(move |kx, args| {
+        let token = kx.program_id(0);
+        let positions = kx.open_prefetch(args, positions)?;
+        let at = token * 2 + 1;
+        let row = positions.load([at.into()]);
+        let block = kx.open_in(args, table)?.load().cast(FloatDType::F32);
+        let rows = kx.iota([TABLE_BLOCK, width], 0);
+        let wanted = row.broadcast_like(rows);
+        let is_row = rows.eq_tile(wanted);
+        let zero = block.splat(0.0);
+        let picked = is_row.select(block, zero);
+        let embedding = picked.sum(0).broadcast_to([output_block, width]);
+        // Row `token % output_block` of the output block.
+        let out = kx.open_out(args, out)?;
+        let previous = out.load().cast(FloatDType::F32);
+        let slot = token % output_block as i32;
+        let slots = kx.iota([output_block, width], 0);
+        let wanted = slot.broadcast_like(slots);
+        let is_slot = slots.eq_tile(wanted);
+        let updated = is_slot.select(embedding, previous);
+        out.store(updated.cast(dtype));
+        Ok(())
+    })?)
 }
 
 /// Rows `first..first + ROWS` of a chunk `[chunk, width]` (wrapping past
@@ -129,24 +125,24 @@ pub fn take_rows(chunk: i64, width: i64, numerics: Numerics) -> Result<Kernel, K
     if chunk % ROWS != 0 {
         return Err(KernelError::Shape(format!("a chunk of {chunk} rows is not whole tiles")));
     }
-    Kernel::builder("take_rows")
-        .scalar_prefetch(spec::s32([1]))
-        .input(OperandSpec::vmem(numerics.spec([chunk, width])))
-        .output(OperandSpec::vmem(numerics.spec([ROWS, width])))
-        .build(move |b, args| {
-            let prefetch = args.prefetch(0)?;
-            let first = b.smem_load(&prefetch, &[0.into()])?;
-            let x = b.load(&args.input(0)?)?;
-            // Rolled as `f32`: `bf16` rows are packed in pairs.
-            let x = b.cast(x, DType::F32)?;
-            // Rolling by `chunk - first` brings row `first` to row 0.
-            let shift = b.isub(chunk as i32, first);
-            let shift = b.irem(shift, chunk as i32);
-            let rolled = b.roll(x, shift, 0)?;
-            let head = b.slice(rolled, &[0, 0], &[ROWS, width])?;
-            let head = b.cast(head, numerics.dtype())?;
-            b.store(&args.output(0)?, head)
-        })
+    let dtype = numerics.float_dtype();
+    let mut kernel = Signature::new("take_rows");
+    let first = kernel.scalar_prefetch(Spec::new(IntDType::S32, [1]));
+    let x = kernel.input(Spec::new(dtype, [chunk, width]));
+    let out = kernel.output(Spec::new(dtype, [ROWS, width]));
+    Ok(kernel.build(move |kx, args| {
+        let first = kx.open_prefetch(args, first)?.load([0.into()]);
+        let x = kx.open_in(args, x)?.load();
+        // Rolled as `f32`: `bf16` rows are packed in pairs.
+        let x = x.cast(FloatDType::F32);
+        // Rolling by `chunk - first` brings row `first` to row 0.
+        let shift = chunk as i32 - first;
+        let shift = shift % chunk as i32;
+        let rolled = x.roll(shift, 0);
+        let head = rolled.slice([0, 0], [ROWS, width]);
+        kx.open_out(args, out)?.store(head.cast(dtype));
+        Ok(())
+    })?)
 }
 
 /// Copies `source` (`[rows, width]` of `dtype`, in HBM) into rows `offset..
@@ -161,22 +157,35 @@ pub fn copy_into(rows: i64, width: i64, total: i64, dtype: DType) -> Result<Kern
             "{rows} rows into {total}: need slots of 16k rows"
         )));
     }
-    let array = |rows: i64| OperandSpec::hbm(tpu_types::TensorSpec::new(dtype, vec![rows, width]));
-    Kernel::builder("copy_into")
-        .scalar_prefetch(spec::s32([1]))
-        .input(array(rows))
-        .input(array(total))
-        .output(array(total))
-        .alias(1, 0)
-        .scratch(tpu_kernel::ScratchSpec::DmaSemaphore)
-        .build(move |b, args| {
-            let prefetch = args.prefetch(0)?;
-            let offset = b.smem_load(&prefetch, &[0.into()])?;
-            let offset = b.multiple_of(offset, TABLE_BLOCK as i32);
-            let (source, target) = (args.hbm_input(0)?, args.hbm_output(0)?);
-            let semaphore = args.take_semaphore(0)?;
-            let copy = b.copy_hbm(source, target.at([Ix::ds(offset, rows), Ix::All]), semaphore)?;
-            let _ = b.wait_hbm(copy);
-            Ok(())
-        })
+    match (FloatDType::new(dtype), IntDType::new(dtype)) {
+        (Some(dtype), _) => copy_rows(dtype, rows, width, total),
+        (_, Some(dtype)) => copy_rows(dtype, rows, width, total),
+        _ => Err(KernelError::UnsupportedDType { op: "copy_into", dtype }),
+    }
+}
+
+/// [`copy_into`] for a dtype of one kind.
+fn copy_rows<T: Target>(
+    dtype: T,
+    rows: i64,
+    width: i64,
+    total: i64,
+) -> Result<Kernel, KernelError> {
+    let mut signature = Signature::new("copy_into");
+    let offsets = signature.scalar_prefetch(Spec::new(IntDType::S32, [1]));
+    let source = signature.input_hbm(Spec::new(dtype, [rows, width]));
+    let slots = signature.input_hbm(Spec::new(dtype, [total, width]));
+    let target = signature.output_hbm(Spec::new(dtype, [total, width]));
+    signature.alias_hbm(slots, target);
+    let semaphore = signature.scratch_dma_semaphore();
+    Ok(signature.build(move |kx, args| {
+        let offset = kx.open_prefetch(args, offsets)?.load([0.into()]);
+        let offset = offset.multiple_of(TABLE_BLOCK as i32);
+        let source = kx.open_hbm_in(args, source)?;
+        let target = kx.open_hbm_out(args, target)?;
+        let mut semaphore = kx.open_scratch_semaphore(args, semaphore)?;
+        let window = target.view::<2, _>([Dim::ds(offset, rows), Dim::All]);
+        source.all().copy_to(&window, &mut semaphore).wait();
+        Ok(())
+    })?)
 }
