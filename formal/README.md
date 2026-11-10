@@ -360,10 +360,13 @@ buffer or a DMA token carried out of its region.
   skips the check (handles with index uses, scoped scratch, DMA tokens are not values of the
   model; the Rust checks them in `Tile::live`, `Scalar::checked`, `VmemBuf::held`,
   `HbmView::raw`, `Dma::wait`).
-* `writes_in_bounds` (R7) states the rule a store window must meet in a loop with static bounds.
-  The Rust frontend does not check it: it relies on `KernelDef::checked_memory` of `tpu-kernel`
-  for DMA windows, which `tpu_kiln::build` does not turn on by itself, and on the device for the
-  rest.
+* `writes_in_bounds` (R7) states the rule a window must meet in a loop with static bounds. The
+  Rust check is the memory checker of `tpu-kernel` (`KernelDef::checked_memory`, on with
+  `Signature::checked_memory`), which refuses a window (a store, a load or a DMA) that leaves its
+  buffer on the last iteration and one indexed by a loop with run-time bounds
+  (`tpu-kiln/tests/bounds.rs`: `oob` over `0..5`, `0..4` accepted, `dynBound`). `tpu_kiln::build`
+  does not turn it on by itself, since it also refuses what it cannot prove (remote DMAs need an
+  authorization, aliases must be declared); without it the device is the only check.
 * `while` has two regions in Rust and one in the model; the loop index is not a value; known
   conditions and scalars, the priority of errors, and panics are not modelled.
 

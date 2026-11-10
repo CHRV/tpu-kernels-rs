@@ -275,6 +275,16 @@ impl Signature {
         self.def = self.def.take().map(change);
     }
 
+    /// Turns on the memory checker of `tpu-kernel` (`KernelDef::checked_memory`): a window of a
+    /// buffer that leaves it on some iteration of a loop with static bounds, a window indexed
+    /// by a loop with run-time bounds, and DMAs that conflict are refused when the kernel is
+    /// built. It is the check of R7 (`writes_in_bounds`, `formal/KilnRegions.lean`); it is off
+    /// by default because it also refuses kernels that rely on what it cannot prove (remote
+    /// DMAs need an authorization, aliases must be declared).
+    pub fn checked_memory(&mut self) {
+        self.configure(KernelDef::checked_memory);
+    }
+
     /// Records the kernel; see [`build`].
     pub fn build(
         self,
