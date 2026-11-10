@@ -16,8 +16,10 @@ pub(crate) fn lower(cx: &mut Lowering, _dtype: DType, op: &Op) -> Result<(), Err
         Op::Log(op) => {
             cx.elementwise::<Float, Float>("log", &[&op.input], &op.out, |_, t| t[0].ln())
         }
+        // The TPU numerics of these (and of the compositions below) are
+        // checked by `burn_check`.
         Op::Log1p(op) => {
-            cx.elementwise::<Float, Float>("log1p", &[&op.input], &op.out, |_, t| log1p(t[0]))
+            cx.elementwise::<Float, Float>("log1p", &[&op.input], &op.out, |_, t| t[0].ln_1p())
         }
         Op::Sqrt(op) => {
             cx.elementwise::<Float, Float>("sqrt", &[&op.input], &op.out, |_, t| t[0].sqrt())
@@ -29,7 +31,58 @@ pub(crate) fn lower(cx: &mut Lowering, _dtype: DType, op: &Op) -> Result<(), Err
             cx.elementwise::<Float, Float>("recip", &[&op.input], &op.out, |_, t| 1.0 / t[0])
         }
         Op::Erf(op) => {
-            cx.elementwise::<Float, Float>("erf", &[&op.input], &op.out, |_, t| erf(t[0]))
+            cx.elementwise::<Float, Float>("erf", &[&op.input], &op.out, |_, t| t[0].erf())
+        }
+        Op::Sin(op) => {
+            cx.elementwise::<Float, Float>("sin", &[&op.input], &op.out, |_, t| t[0].sin())
+        }
+        Op::Cos(op) => {
+            cx.elementwise::<Float, Float>("cos", &[&op.input], &op.out, |_, t| t[0].cos())
+        }
+        Op::Tan(op) => {
+            cx.elementwise::<Float, Float>("tan", &[&op.input], &op.out, |_, t| t[0].tan())
+        }
+        Op::Floor(op) => {
+            cx.elementwise::<Float, Float>("floor", &[&op.input], &op.out, |_, t| t[0].floor())
+        }
+        Op::Ceil(op) => {
+            cx.elementwise::<Float, Float>("ceil", &[&op.input], &op.out, |_, t| t[0].ceil())
+        }
+        // Burn's `round` takes halves to even, as `round_even`.
+        Op::Round(op) => {
+            cx.elementwise::<Float, Float>("round", &[&op.input], &op.out, |_, t| t[0].round_even())
+        }
+        Op::Trunc(op) => {
+            cx.elementwise::<Float, Float>("trunc", &[&op.input], &op.out, |_, t| trunc(t[0]))
+        }
+        Op::Sinh(op) => {
+            cx.elementwise::<Float, Float>("sinh", &[&op.input], &op.out, |_, t| sinh(t[0]))
+        }
+        Op::Cosh(op) => {
+            cx.elementwise::<Float, Float>("cosh", &[&op.input], &op.out, |_, t| cosh(t[0]))
+        }
+        Op::ArcTan(op) => cx.elementwise::<Float, Float>("atan", &[&op.input], &op.out, |_, t| {
+            t[0].atan2(t[0].splat(1.0))
+        }),
+        Op::ArcTan2(op) => {
+            cx.elementwise::<Float, Float>("atan2", &[&op.lhs, &op.rhs], &op.out, |_, t| {
+                t[0].atan2(t[1])
+            })
+        }
+        Op::ArcSin(op) => {
+            cx.elementwise::<Float, Float>("asin", &[&op.input], &op.out, |_, t| arc_sin(t[0]))
+        }
+        Op::ArcCos(op) => {
+            cx.elementwise::<Float, Float>("acos", &[&op.input], &op.out, |_, t| arc_cos(t[0]))
+        }
+        Op::ArcSinh(op) => {
+            cx.elementwise::<Float, Float>("asinh", &[&op.input], &op.out, |_, t| arc_sinh(t[0]))
+        }
+        Op::ArcCosh(op) => {
+            cx.elementwise::<Float, Float>("acosh", &[&op.input], &op.out, |_, t| arc_cosh(t[0]))
+        }
+        Op::ArcTanh(op) => {
+            cx.elementwise::<Float, Float>("atanh", &[&op.input], &op.out, |_, t| arc_tanh(t[0]))
         }
         // `!=` is true for NaN alone (unordered on the TPU, as in JAX).
         Op::IsNan(op) => cx.elementwise::<Float, Int>("is_nan", &[&op.input], &op.out, |_, t| {
@@ -74,33 +127,66 @@ pub(crate) fn lower(cx: &mut Lowering, _dtype: DType, op: &Op) -> Result<(), Err
     }
 }
 
-/// `ln(1 + x)` as `ln(u) x / (u - 1)` with `u = 1 + x` (Goldberg's
-/// correction): the rounding of `1 + x` is divided out, so tiny `x` keep
-/// their digits. Where `u` is 1 the answer is `x`; `x` infinite gives `x`
-/// (the quotient would be `inf / inf`).
-fn log1p(x: Tile<'_, 2, Float>) -> Tile<'_, 2, Float> {
-    let one = x.splat(1.0);
-    let u = one + x;
-    let corrected = u.ln() * x / (u - one);
-    let keep = u.eq_tile(one) | x.eq_tile(x.splat(f64::INFINITY));
-    keep.select(x, corrected)
+/// Towards zero: the floor of a non-negative tile, the ceiling of a negative
+/// one (NaN goes through the ceiling, still NaN).
+fn trunc(x: Tile<'_, 2, Float>) -> Tile<'_, 2, Float> {
+    x.ge(x.splat(0.0)).select(x.floor(), x.ceil())
 }
 
-/// `erf(x)` by Abramowitz and Stegun 7.1.26, as `gelu` in
-/// `tpu-transformer-kernels` (absolute error below 1.5e-7).
-fn erf(x: Tile<'_, 2, Float>) -> Tile<'_, 2, Float> {
-    let z = x.abs();
-    let one = z.splat(1.0);
-    let t = one / (z.splat(0.327_591_1) * z + one);
-    let mut poly = t.splat(1.061_405_429);
-    for coefficient in [-1.453_152_027, 1.421_413_741, -0.284_496_736, 0.254_829_592] {
-        let c = t.splat(coefficient);
-        poly = poly * t + c;
-    }
-    let tail = poly * t * (-(z * z)).exp();
-    let magnitude = one - tail;
-    let negative = x.lt(x.splat(0.0));
-    negative.select(-magnitude, magnitude)
+/// `sinh x = (e^x - e^-x) / 2`, which cancels near 0 in `f32`: there the
+/// series `x + x^3/6 + x^5/120 + x^7/5040` (relative error below 1e-11 for
+/// `|x| < 0.1`).
+fn sinh(x: Tile<'_, 2, Float>) -> Tile<'_, 2, Float> {
+    let sq = x * x;
+    let s = sq * x.splat(1.0 / 5040.0) + x.splat(1.0 / 120.0);
+    let s = sq * s + x.splat(1.0 / 6.0);
+    let series = x * (sq * s + x.splat(1.0));
+    let exact = (x.exp() - (-x).exp()) * x.splat(0.5);
+    x.abs().lt(x.splat(0.1)).select(series, exact)
+}
+
+/// `cosh x = (e^x + e^-x) / 2`: no cancellation, both terms are positive.
+fn cosh(x: Tile<'_, 2, Float>) -> Tile<'_, 2, Float> {
+    (x.exp() + (-x).exp()) * x.splat(0.5)
+}
+
+/// `asin x = atan2(x, sqrt(1 - x^2))`: NaN beyond `[-1, 1]`, as `sqrt` of a
+/// negative.
+fn arc_sin(x: Tile<'_, 2, Float>) -> Tile<'_, 2, Float> {
+    x.atan2((x.splat(1.0) - x * x).sqrt())
+}
+
+/// `acos x = atan2(sqrt(1 - x^2), x)`: NaN beyond `[-1, 1]`.
+fn arc_cos(x: Tile<'_, 2, Float>) -> Tile<'_, 2, Float> {
+    (x.splat(1.0) - x * x).sqrt().atan2(x)
+}
+
+/// `asinh x = sign(x) ln(|x| + sqrt(x^2 + 1))`, written as
+/// `ln_1p(|x| + x^2 / (1 + sqrt(x^2 + 1)))` (the same, since
+/// `sqrt(x^2 + 1) - 1 = x^2 / (1 + sqrt(x^2 + 1))`), which keeps the digits
+/// near 0. Overflows above about 1.3e19, as `x^2` does.
+fn arc_sinh(x: Tile<'_, 2, Float>) -> Tile<'_, 2, Float> {
+    let a = x.abs();
+    let sq = a * a;
+    let one = a.splat(1.0);
+    let magnitude = (a + sq / (one + (sq + one).sqrt())).ln_1p();
+    let infinite = a.eq_tile(a.splat(f64::INFINITY));
+    let magnitude = infinite.select(a, magnitude);
+    x.lt(x.splat(0.0)).select(-magnitude, magnitude)
+}
+
+/// `acosh x = ln(x + sqrt(x^2 - 1))`, NaN below 1 (the log of a negative is
+/// not relied on: the branch is selected away).
+fn arc_cosh(x: Tile<'_, 2, Float>) -> Tile<'_, 2, Float> {
+    let one = x.splat(1.0);
+    let value = (x + (x * x - one).sqrt()).ln();
+    x.lt(one).select(x.splat(f64::NAN), value)
+}
+
+/// `atanh x = (ln_1p(x) - ln_1p(-x)) / 2`: NaN beyond `[-1, 1]` (`ln_1p` of
+/// less than -1), infinite at +-1.
+fn arc_tanh(x: Tile<'_, 2, Float>) -> Tile<'_, 2, Float> {
+    (x.ln_1p() - (-x).ln_1p()) * x.splat(0.5)
 }
 
 /// `x^p` for a constant `p`, as `f32::powf` in burn-flex, which takes the

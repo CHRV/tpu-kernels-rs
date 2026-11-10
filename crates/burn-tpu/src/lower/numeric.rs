@@ -4,7 +4,7 @@
 use burn_backend::DType;
 use burn_ir::{NumericOperationIr as Op, PadModeIr, TensorIr};
 use tpu_hlo::Value;
-use tpu_kiln::{Arith, Float, FloatDType, Int, IntDType, Signed, Tile, UInt};
+use tpu_kiln::{Arith, Float, Int, Signed, Tile, UInt};
 
 use super::{Class, Lowering, arith, class, compare, dims, scalar, unsupported};
 use crate::Error;
@@ -337,17 +337,12 @@ impl Numeric for Float {
         sign_of(x)
     }
 
-    /// Kiln has no floor, so the quotient's floor is its truncation to `s32`
-    /// (`cast`), one less when it was negative and not whole. That is exact
-    /// while the quotient fits in `s32`. The quotient can round to a whole
-    /// number where the exact one is just below it, which leaves the
-    /// remainder just below zero or just above `b`: one step moves it back
-    /// into `[0, b)` (or `(b, 0]`).
+    /// `a - b floor(a / b)`, Python's `%` as burn-flex gives it. The quotient
+    /// can round to a whole number where the exact one is just below it (or
+    /// the reverse), which leaves the remainder just outside `[0, b)`: one
+    /// step moves it back in, below.
     fn remainder<'c>(a: Tile<'c, 2, Self>, b: Tile<'c, 2, Self>) -> Tile<'c, 2, Self> {
-        let q = a / b;
-        let trunc = q.cast(IntDType::S32).cast(FloatDType::F32);
-        let floor = q.lt(trunc).select(trunc - 1.0, trunc);
-        let r = a - b * floor;
+        let r = a - b * (a / b).floor();
         let zero = r.splat(0.0);
         let wrong_sign = (r.lt(zero) & b.gt(zero)) | (r.gt(zero) & b.lt(zero));
         let r = wrong_sign.select(r + b, r);

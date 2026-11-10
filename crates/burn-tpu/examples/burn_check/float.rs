@@ -19,6 +19,15 @@ case_list!(
     powf_tensor,
     powi_scalar,
     nan_inf,
+    rounding,
+    trig,
+    hyperbolic,
+    arc_sin_cos,
+    arc_domain,
+    arc_edges,
+    arc_tan_sinh,
+    arc_hyperbolic,
+    atan2,
 );
 
 fn exp<B: Backend>(d: &B::Device) -> Vec<TensorData> {
@@ -136,4 +145,111 @@ fn nan_inf<B: Backend>(d: &B::Device) -> Vec<TensorData> {
         boolean::<B>(B::float_is_nan(x.clone(), BoolStore::Native)),
         boolean::<B>(B::float_is_inf(x, BoolStore::Native)),
     ]
+}
+
+/// `[3, 7]` values with halves (ties to even for `round`), zeros and both
+/// signs.
+fn halves<B: Backend>(d: &B::Device) -> B::FloatTensorPrimitive {
+    let values = vec![
+        -2.5f32, -1.5, -0.5, 0.5, 1.5, 2.5, 2.7, -2.7, 0.2, -0.2, 3.0, -3.0, 0.0, -0.0, 1.0, -1.0,
+        4.5, -4.5, 5.25, -5.75, 7.0,
+    ];
+    B::float_from_data(TensorData::new(values, [3, 7]), d)
+}
+
+fn rounding<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = halves::<B>(d);
+    vec![
+        float::<B>(B::float_floor(x.clone())),
+        float::<B>(B::float_ceil(x.clone())),
+        float::<B>(B::float_round(x.clone())),
+        float::<B>(B::float_trunc(x)),
+    ]
+}
+
+/// `[3, 7]` values in `[-1.2, 1.2]`, away from the poles of `tan`.
+fn tangent_range<B: Backend>(d: &B::Device) -> B::FloatTensorPrimitive {
+    let values: Vec<f32> = (0..21).map(|i| (i as f32 - 10.0) * 0.12).collect();
+    B::float_from_data(TensorData::new(values, [3, 7]), d)
+}
+
+fn trig<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(matrix(3, 7, 30), d);
+    vec![
+        float::<B>(B::float_sin(x.clone())),
+        float::<B>(B::float_cos(x)),
+        float::<B>(B::float_tan(tangent_range::<B>(d))),
+    ]
+}
+
+/// `[3, 7]` values in `[-0.2, 0.2]` (where `sinh` is a series, and `cosh`
+/// close to 1) and in `[-2, 2]`.
+fn hyperbolic<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let small: Vec<f32> = (0..21).map(|i| (i as f32 - 10.0) * 0.02).collect();
+    let s = B::float_from_data(TensorData::new(small, [3, 7]), d);
+    let y = B::float_from_data(matrix(3, 7, 31), d);
+    vec![
+        float::<B>(B::float_sinh(s.clone())),
+        float::<B>(B::float_cosh(s)),
+        float::<B>(B::float_sinh(y.clone())),
+        float::<B>(B::float_cosh(y)),
+    ]
+}
+
+/// `[3, 7]` values in `[-0.95, 0.95]`, inside the domains of `asin` and `acos`.
+fn unit<B: Backend>(d: &B::Device) -> B::FloatTensorPrimitive {
+    let values: Vec<f32> = (0..21).map(|i| (i as f32 - 10.0) * 0.095).collect();
+    B::float_from_data(TensorData::new(values, [3, 7]), d)
+}
+
+fn arc_sin_cos<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = unit::<B>(d);
+    vec![float::<B>(B::float_asin(x.clone())), float::<B>(B::float_acos(x))]
+}
+
+/// Outside the domains, NaN: checked as booleans (NaN never equals itself).
+fn arc_domain<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let values = vec![1.5f32, -1.25, 2.0, -3.0, 1.0001, -1.0001];
+    let x = B::float_from_data(TensorData::new(values, [2, 3]), d);
+    vec![
+        boolean::<B>(B::float_is_nan(B::float_asin(x.clone()), BoolStore::Native)),
+        boolean::<B>(B::float_is_nan(B::float_acos(x.clone()), BoolStore::Native)),
+        boolean::<B>(B::float_is_nan(B::float_atanh(x.clone()), BoolStore::Native)),
+        boolean::<B>(B::float_is_nan(B::float_acosh(x), BoolStore::Native)),
+    ]
+}
+
+/// The edges of the domains: `atanh` infinite at +-1, `acosh` at 1 is 0 and
+/// NaN below it.
+fn arc_edges<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let values = vec![1.0f32, -1.0, 0.5, -0.5, 1.0, -1.0];
+    let x = B::float_from_data(TensorData::new(values, [2, 3]), d);
+    vec![
+        boolean::<B>(B::float_is_inf(B::float_atanh(x.clone()), BoolStore::Native)),
+        boolean::<B>(B::float_is_nan(B::float_acosh(x), BoolStore::Native)),
+    ]
+}
+
+fn arc_tan_sinh<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(matrix(3, 7, 32), d);
+    let small: Vec<f32> = (0..21).map(|i| (i as f32 - 10.0) * 0.01).collect();
+    let s = B::float_from_data(TensorData::new(small, [3, 7]), d);
+    vec![
+        float::<B>(B::float_atan(x.clone())),
+        float::<B>(B::float_asinh(x)),
+        float::<B>(B::float_asinh(s)),
+    ]
+}
+
+/// `[3, 5]` values from 1 up, in the domain of `acosh`.
+fn arc_hyperbolic<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let values: Vec<f32> = (0..15).map(|i| 1.0 + i as f32 * 0.37).collect();
+    let x = B::float_from_data(TensorData::new(values, [3, 5]), d);
+    vec![float::<B>(B::float_acosh(x))]
+}
+
+fn atan2<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let y = B::float_from_data(matrix(3, 7, 33), d);
+    let x = B::float_from_data(matrix(3, 7, 34), d);
+    vec![float::<B>(B::float_atan2(y, x))]
 }

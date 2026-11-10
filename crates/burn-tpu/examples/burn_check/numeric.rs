@@ -16,6 +16,7 @@ case_list!(
     int_add,
     sub_mul_div,
     rem,
+    float_rem_signs,
     signs,
     compares,
     clamps,
@@ -139,6 +140,29 @@ fn rem<B: Backend>(d: &B::Device) -> Vec<TensorData> {
         int::<B>(B::int_remainder_scalar(n, 7.into())),
     ]);
     out
+}
+
+/// Float remainders with the sign of the divisor (Python's `%`), of both
+/// signs on each side, and quotients that are whole or nearly so.
+fn float_rem_signs<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(
+        TensorData::new(
+            vec![5.5f32, -5.5, 5.5, -5.5, 0.35, -0.35, 7.0, -7.0, 2.3, -2.1, 1.0, -1.0],
+            [3, 4],
+        ),
+        d,
+    );
+    let y = B::float_from_data(
+        TensorData::new(
+            vec![2.0f32, 2.0, -2.0, -2.0, 0.1, 0.1, 3.0, 3.0, -0.75, -0.75, 4.0, -4.0],
+            [3, 4],
+        ),
+        d,
+    );
+    vec![
+        float::<B>(B::float_remainder(x.clone(), y)),
+        float::<B>(B::float_remainder_scalar(x, (-0.75).into())),
+    ]
 }
 
 fn signs<B: Backend>(d: &B::Device) -> Vec<TensorData> {
