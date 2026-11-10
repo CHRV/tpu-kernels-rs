@@ -266,7 +266,7 @@ impl Model {
                 )?,
             });
         }
-        let names = checkpoint.names()?;
+        let names = checkpoint.names();
         let mtp = if names.iter().any(|n| n == "mtp.fc.weight") && !split.is_split() {
             Some(loader.mtp(&config)?)
         } else {

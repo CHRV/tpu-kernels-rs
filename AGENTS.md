@@ -17,7 +17,7 @@ tpu-kernel ──► mosaic-ir ──► mosaic-export ──► tpu-hlo ──�
 |---|---|---|
 | `tpu-types` | `DType`, `TensorSpec`: shared vocabulary | none (leaf) |
 | `tpu-checkpoint` | indexed safetensors memory maps and selected-row reads, no TPU | tpu-types |
-| `tpu-kv-cache` | shared RAM-backed bf16/f32 or int4 KV history, bounded HBM hot pool, LRU and miss-scatter kernel | tpu-types, tpu-kernel, tpu-runtime |
+| `tpu-kv-cache` | shared RAM-backed bf16/f32 or int4 KV history, bounded HBM hot pool, LRU and miss-scatter kernel | tpu-types, tpu-kernel, tpu-kiln, tpu-runtime |
 | `tpu-pjrt-sys` | raw bindings, generated from `include/pjrt_c_api.h` | none (leaf) |
 | `tpu-hlo` | StableHLO text: a kernel in a `tpu_custom_call`, or a `Graph` chaining kernel calls into one program | tpu-types |
 | `tpu-pjrt` | safe PJRT wrapper: plugin, client, buffers, executables | tpu-pjrt-sys, tpu-types |
@@ -30,9 +30,9 @@ tpu-kernel ──► mosaic-ir ──► mosaic-export ──► tpu-hlo ──�
 | `tpu-kernel` | Kiln-shaped authoring API (`Kernel`, `Ref`, `Tile`) | mosaic-ir, tpu-types |
 | `tpu-runtime` | `lower` / `lower_call` (no TPU), `Runtime::compile` / `run`, `compile_graph` (programs), `with_cores` / `upload_shards` and `compile_replicated` / `run_replicated` for several cores, and `DeviceArray` / `run_device` for arrays that stay in TPU memory | all of the above |
 | `tpu-transformer-kernels` | shared transformer TPU primitives (qwen35 compatibility exports); Flash options preserve original quantized parameters; every kernel but the raw numerics of `delta_chunk` / `delta_step` is written with `tpu-kiln` (typed tiles, loops, DMAs and streams; `attention`, `delta_rows`, the megakernel `decode_step`), with their Mosaic unchanged | tpu-kernel, tpu-kiln, tpu-types |
-| `tpu-ops` | the ops of Qwen3.5-2B as contracts, tokamax-style: host `f64` reference, named shapes (`Spec`), fault control, TPU backend over the kernels (`examples/ops_check`; `tests/specs.rs` needs no TPU) | tpu-kernel, tpu-runtime, tpu-transformer-kernels, tpu-types |
-| `qwen35` | Qwen3.5-2B and Qwen3.8-27B: checkpoint (`bf16`, int4), tokenizer, kernels, passes (one program each), chunked prompt reading, images, generation, batching, tensor parallelism over several chips | tpu-kernel, tpu-runtime, tpu-types, tpu-checkpoint, tpu-kv-cache |
-| `qwen38-flash-next` | separate Flash-Next native text path, original AutoRound W4A16, layer model parallelism, lazy N-gram lookup and int4/bf16 QSA/RAM KV; model validation pending | tpu-types, tpu-checkpoint, tpu-kv-cache, tpu-kernel, tpu-runtime, tpu-transformer-kernels |
+| `tpu-ops` | the ops of Qwen3.5-2B as contracts, tokamax-style: host `f64` reference, named shapes (`Spec`), fault control, TPU backend over the kernels (`examples/ops_check`; `tests/specs.rs` needs no TPU) | mosaic-export, tpu-kernel, tpu-runtime, tpu-transformer-kernels, tpu-types |
+| `qwen35` | Qwen3.5-2B and Qwen3.8-27B: checkpoint (`bf16`, int4), tokenizer, kernels, passes (one program each), chunked prompt reading, images, generation, batching, tensor parallelism over several chips | tpu-kernel, tpu-runtime, tpu-types, tpu-checkpoint, tpu-kv-cache, tpu-transformer-kernels |
+| `qwen38-flash-next` | separate Flash-Next native text path, original AutoRound W4A16, layer model parallelism, lazy N-gram lookup and int4/bf16 QSA/RAM KV; model validation pending | tpu-types, tpu-checkpoint, tpu-kv-cache, tpu-kernel, tpu-kiln, tpu-runtime, tpu-transformer-kernels |
 
 Two independent stacks meet only in `tpu-runtime`: the **IR stack**
 (`mosaic-ir`, `mosaic-export`, `tpu-kernel`) and the **execution stack**

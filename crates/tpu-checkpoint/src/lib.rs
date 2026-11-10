@@ -48,11 +48,13 @@ impl Checkpoint {
     /// store the multi-token head).
     pub fn open(dir: &Path) -> Result<Self> {
         let io = |source| Error::Io { path: dir.display().to_string(), source };
-        let mut paths: Vec<_> = std::fs::read_dir(dir)
-            .map_err(io)?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|path| path.extension().is_some_and(|e| e == "safetensors"))
-            .collect();
+        let mut paths = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(io)? {
+            let path = entry.map_err(io)?.path();
+            if path.extension().is_some_and(|e| e == "safetensors") {
+                paths.push(path);
+            }
+        }
         paths.sort();
         if paths.is_empty() {
             return Err(Error::Checkpoint(format!("no safetensors file in {}", dir.display())));
@@ -114,8 +116,8 @@ impl Checkpoint {
     }
 
     /// Names of all tensors in stable lexical order.
-    pub fn names(&self) -> Result<Vec<String>> {
-        Ok(self.index.keys().cloned().collect())
+    pub fn names(&self) -> Vec<String> {
+        self.index.keys().cloned().collect()
     }
 
     /// Calls `f` with tensor `name`, using the index built once at open.
@@ -135,8 +137,8 @@ impl Checkpoint {
     }
 
     /// Whether the checkpoint has tensor `name`.
-    pub fn has(&self, name: &str) -> Result<bool> {
-        Ok(self.index.contains_key(name))
+    pub fn has(&self, name: &str) -> bool {
+        self.index.contains_key(name)
     }
 
     /// Element type and dimensions of tensor `name`.
@@ -256,9 +258,9 @@ mod tests {
         let c = Checkpoint::open(&dir.0).unwrap();
         assert_eq!(c.tensor_count(), 2);
         assert!(c.mapped_bytes() > 48);
-        assert_eq!(c.names().unwrap(), vec!["integers", "matrix"]);
-        assert!(c.has("matrix").unwrap());
-        assert!(!c.has("absent").unwrap());
+        assert_eq!(c.names(), vec!["integers", "matrix"]);
+        assert!(c.has("matrix"));
+        assert!(!c.has("absent"));
         let a = c.read_rows("matrix", &[2, 0, 2]).unwrap();
         assert_eq!(a.to_f32().unwrap(), [5., 6., 1., 2., 5., 6.]);
         assert_eq!(c.read_rows("matrix", &[]).unwrap().spec().dims, [0, 2]);

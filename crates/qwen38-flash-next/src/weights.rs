@@ -183,7 +183,7 @@ impl WeightCache {
             if z.iter().any(|&w| (0..8).any(|j| (w >> (j * 4)) & 15 != 7)) {
                 return Err(Error::Checkpoint(format!("{prefix}: non-symmetric GPTQ zeros")));
             }
-            if p.has(&format!("{prefix}.g_idx"))? {
+            if p.has(&format!("{prefix}.g_idx")) {
                 let idx = p.read(&format!("{prefix}.g_idx"))?.to_s32().map_err(array)?;
                 if idx.len() != real_k
                     || idx.iter().enumerate().any(|(i, &g)| g as usize != i / group)

@@ -202,7 +202,7 @@ impl Loader<'_> {
         let words_per_row = inputs / 8;
         let gptq = format!("{prefix}.qweight");
         let packed = format!("{prefix}.weight_packed");
-        let (weights, scales, scales_dtype) = if self.checkpoint.has(&gptq)? {
+        let (weights, scales, scales_dtype) = if self.checkpoint.has(&gptq) {
             let words = self.checkpoint.read_shaped(&gptq, &[words_per_row as i64, out as i64])?;
             let words = words.to_s32().map_err(array_error)?;
             let zeros = self.checkpoint.read(&format!("{prefix}.qzeros"))?;
@@ -227,7 +227,7 @@ impl Loader<'_> {
                 return Err(Error::Checkpoint(format!("{prefix}.scales: not [in / group, out]")));
             }
             (q, scales.to_f32().map_err(array_error)?, dtype)
-        } else if self.checkpoint.has(&packed)? {
+        } else if self.checkpoint.has(&packed) {
             let words =
                 self.checkpoint.read_shaped(&packed, &[out as i64, words_per_row as i64])?;
             let words = words.to_s32().map_err(array_error)?;

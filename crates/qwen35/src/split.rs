@@ -62,6 +62,9 @@ impl Split {
     /// `c` shared out among `cores` cores, the parts of split sums added up
     /// as `sum` says.
     pub(crate) fn new(c: &Config, cores: usize, sum: CoreSum) -> Result<Self> {
+        if cores == 0 {
+            return Err(Error::Config("a model needs at least one core".into()));
+        }
         let cores = cores as i64;
         let all = c.heads();
         let (h, m, v) = (c.hidden_size as i64, c.intermediate_size as i64, c.vocab_size as i64);
