@@ -490,17 +490,21 @@ impl<'r> TpuKvStore<'r> {
         if runtime.cores() != 1 {
             return Err(bad("KV offload currently supports one TPU core per pool"));
         }
+        let buffers = Some(Self::zeroed(&runtime, layout)?);
+        Ok(Self { runtime, layout, buffers, scatter: HashMap::new() })
+    }
+    fn zeroed(runtime: &Runtime, layout: KvLayout) -> Result<(DeviceArray, DeviceArray)> {
         let zeros = HostArray::from_bytes(
             layout.storage_spec(layout.hot_pages),
             vec![0; layout.device_bytes() / 2],
         )
         .map_err(|e| Error::Array(e.to_string()))?;
-        let buffers = Some((runtime.upload(&zeros)?, runtime.upload(&zeros)?));
-        Ok(Self { runtime, layout, buffers, scatter: HashMap::new() })
+        Ok((runtime.upload(&zeros)?, runtime.upload(&zeros)?))
     }
     /// Encoded keys and values in storage_spec(hot_pages) order. With int4,
     /// physical token rows must be decoded from pages before attention.
-    /// An earlier failed donated execution can make this store unusable.
+    /// A failed donated scatter loses the arrays; `upload` then makes zeroed
+    /// ones, and only if that fails too is the store unusable.
     pub fn buffers(&self) -> Result<(&DeviceArray, &DeviceArray)> {
         let (k, v) = self
             .buffers
@@ -565,15 +569,23 @@ impl HotKvStore for TpuKvStore<'_> {
             HostArray::s32([count as i64], &offsets).map_err(|e| Error::Array(e.to_string()))?;
         let offsets = self.runtime.upload(&offsets)?;
         let (old_k, old_v) = self.buffers.take().ok_or_else(|| bad("KV backend has no buffers"))?;
-        let mut out = self.scatter[&count]
-            .call(vec![
-                Arg::Keep(&offsets),
-                Arg::Keep(&k),
-                Arg::Keep(&v),
-                Arg::Donate(old_k),
-                Arg::Donate(old_v),
-            ])?
-            .into_iter();
+        let called = self.scatter[&count].call(vec![
+            Arg::Keep(&offsets),
+            Arg::Keep(&k),
+            Arg::Keep(&v),
+            Arg::Donate(old_k),
+            Arg::Donate(old_v),
+        ]);
+        let mut out = match called {
+            Ok(out) => out.into_iter(),
+            Err(error) => {
+                // The donated arrays are gone. The cache above forgets what was
+                // resident when an upload fails, so zeroed arrays are enough: the
+                // next selection uploads its pages again from RAM.
+                self.buffers = Self::zeroed(&self.runtime, self.layout).ok();
+                return Err(error.into());
+            }
+        };
         let keys = out.next().ok_or_else(|| bad("KV scatter missing keys"))?;
         let values = out.next().ok_or_else(|| bad("KV scatter missing values"))?;
         self.buffers = Some((keys, values));

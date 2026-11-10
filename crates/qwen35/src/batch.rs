@@ -201,7 +201,11 @@ impl<'m> Server<'m> {
         }
         // Text only: the rotary positions are the cache positions.
         let predicted =
-            model.step_batch(&self.kernels, &mut self.batch, &tokens, &positions, &positions)?;
+            match model.step_batch(&self.kernels, &mut self.batch, &tokens, &positions, &positions)
+            {
+                Ok(predicted) => predicted,
+                Err(error) => return Err(self.reset_batch(error, None)),
+            };
         let choices: Vec<Option<(Sampling, u64)>> = self
             .slots
             .iter()
@@ -243,6 +247,27 @@ impl<'m> Server<'m> {
         std::mem::take(&mut self.completed)
     }
 
+    /// Starts over after a failed pass over the batch. The pass donated the
+    /// slots' memory, so it is gone: the requests in slots (and `also`, the one
+    /// being admitted) end with the returned error, the waiting ones stay, and
+    /// the next step runs on a new, zeroed batch.
+    fn reset_batch(&mut self, error: Error, also: Option<u64>) -> Error {
+        let mut dropped: Vec<u64> = also.into_iter().collect();
+        dropped.extend(self.slots.iter().flatten().map(|active| active.id));
+        match self.model.new_batch_state(self.slots.len()) {
+            Ok(batch) => {
+                self.batch = batch;
+                self.slots.iter_mut().for_each(|slot| *slot = None);
+                Error::Request(format!(
+                    "{error}; requests {dropped:?} are dropped and the batch was rebuilt"
+                ))
+            }
+            Err(rebuild) => Error::Request(format!(
+                "{error}; the batch could not be rebuilt ({rebuild}), requests {dropped:?} are lost"
+            )),
+        }
+    }
+
     /// Reads the prompts of waiting requests into free slots.
     fn admit(&mut self, done: &mut Vec<Completion>) -> Result<()> {
         let model = self.model;
@@ -273,7 +298,10 @@ impl<'m> Server<'m> {
                 done.push(finish(active));
                 continue;
             }
-            model.admit(&self.kernels, &mut self.batch, free, state)?;
+            if let Err(error) = model.admit(&self.kernels, &mut self.batch, free, state) {
+                self.waiting.pop_front();
+                return Err(self.reset_batch(error, Some(request.id)));
+            }
             self.waiting.pop_front();
             self.slots[free] = Some(active);
         }
