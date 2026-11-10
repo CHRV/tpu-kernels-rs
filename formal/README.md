@@ -287,3 +287,39 @@ abstract one, completion is assumed, and `wait` is assumed to return only after
 completion. Addresses inside a buffer (`TPUMemory.lean`) and several buffers
 sharing one semaphore are not covered. The TLA+ instance is finite (0 to 5
 blocks, two buffers).
+
+## Kinds and static ranks of the typed frontend (`KilnTypes.lean`)
+
+The Kiln frontend plan types a tile by a static rank `D` (1 to 4) and a kind
+`K` in {Float, Int, UInt, Mask}; dimensions and dtype stay run-time values of
+the `tpu-kernel` builder. `KilnTypes.lean` (Lean 4.35.0, `Std` only, no `sorry`)
+models the static judgment (`infer`), the builder (`eval`, a partial function on
+`(dtype, dims)` with the error classes of `tpu-kernel`) and the cast table, for
+a small term language holding the operation families of the plan (unary and
+binary arithmetic, comparisons, `select`, `dot`, reductions, broadcast,
+`squeeze` / `expand` / `reshape` / `transpose` / `slice`, `take_along`, `iota`,
+`cast`, `bitcast`).
+
+| Theorem | Says |
+|---|---|
+| `static_sound` (T3) | for a well-typed term, every builder error is a build-time class (`Err.build`): never a kind error, a rank error or an unbound variable |
+| `preservation` (T4) | a tile the builder returns has the kind and the rank of the inferred type |
+| `semBin_progress` (T5) | for the binary operations, when the build-time conditions hold the builder returns the operand: no spurious diagnostic |
+| `cast_agrees` (T2) | the kind-driven cast table equals a line-by-line transcription of `tile_ops.rs::cast`, on the 9 non-`pred` dtypes |
+| `cast_total` (T1) | a cast between non-mask kinds always lowers, except `bf16` ↔ `f16` (`UnsupportedDType` in Pallas and in `tpu-kernel`) |
+| `cast_mask`, `cast_static_build` | a mask casts to `s32` / `u32` (`mask_to_tile`); other integer widths are `maskWidth`; mask to float is a type error |
+| rank table (T6) | `example`s: `squeeze` D→D−1, `expand` D→D+1, `reshape` D→E, `dot` rank 2, reductions keep D, comparisons give Mask |
+
+The same file lists the programs the type checker must reject (`exp` on Int,
+`select` on a non-mask, Float + Int, `squeeze` on rank 1, a cast to Mask or
+Mask to Float, `dot` on UInt, rank 5): they are the trybuild snapshots of the
+prototype. Four mutations of the typing rules (drop the kind equality of binary
+operations, allow comparing masks, allow Mask to Float, let `squeeze` accept rank
+1) each make the file fail to compile.
+
+**What this does not show.** The Rust trait impls and macros: this is a model of
+the rules they must follow, so the trybuild snapshots and the byte-identical
+Mosaic of the prototype stay the check of the code. Values (only types and
+shapes are modelled), memory handles (`Vmem<D, K>` etc. follow `var`), `roll` and
+`concat` (the pattern of `slice`), and the hardware limits of the v5e (a single
+class, `targetUnsupported`).

@@ -37,6 +37,9 @@ fi
 "$LEAN_BIN" -DwarningAsError=true DmaLoop.lean >>"$check_dir/lean.log" 2>&1 || {
     cat "$check_dir/lean.log"; exit 1;
 }
+"$LEAN_BIN" -DwarningAsError=true KilnTypes.lean >>"$check_dir/lean.log" 2>&1 || {
+    cat "$check_dir/lean.log"; exit 1;
+}
 if rg -q 'sorryAx' "$check_dir/lean.log"; then
     cat "$check_dir/lean.log"
     echo 'Unproved Lean declaration detected.' >&2
