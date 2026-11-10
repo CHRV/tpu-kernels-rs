@@ -42,9 +42,9 @@ fn elementwise_reductions_and_products_build_valid_programs() {
 fn unsupported_operations_fail_at_the_read() {
     let device = TpuDevice::Check;
     let x = Tpu::float_from_data(TensorData::from([1.0f32, 2.0]), &device);
-    let y = Tpu::float_sin(x);
-    let error = ready(Tpu::float_into_data(y)).expect_err("sin is not lowered yet");
-    assert!(error.to_string().contains("does not support Sin"), "{error}");
+    let y = Tpu::float_cumsum(x, 0);
+    let error = ready(Tpu::float_into_data(y)).expect_err("cumsum is not lowered yet");
+    assert!(error.to_string().contains("does not support CumSum"), "{error}");
 }
 
 #[test]
