@@ -403,6 +403,33 @@ impl Runtime {
         })
     }
 
+    /// Compiles a StableHLO module written by something else than a [`Graph`]
+    /// (`burn-tpu`'s programs), for the [`Runtime::cores`]. `inputs` and
+    /// `outputs` are the types of `@main`'s arguments and results, and
+    /// `donations` the pairs `(argument, output)` its `tf.aliasing_output`
+    /// attributes declare, which [`Arg::Donate`] may then give up.
+    pub fn compile_stablehlo(
+        &self,
+        stablehlo: String,
+        inputs: Vec<TensorSpec>,
+        outputs: Vec<TensorSpec>,
+        donations: Vec<(usize, usize)>,
+    ) -> Result<CompiledProgram> {
+        let options = CompileOptions::on_devices(&self.ids[..self.cores]);
+        let executable = self.compile_text(&stablehlo, &options)?;
+        Ok(CompiledProgram {
+            executable: Executable {
+                client: self.client.clone(),
+                devices: self.devices[..self.cores].to_vec(),
+                executable,
+                inputs,
+                outputs,
+                aliases: donations,
+            },
+            stablehlo,
+        })
+    }
+
     fn compile_on(
         &self,
         kernel: &Kernel,
