@@ -751,7 +751,7 @@ fn unit_lower_inverse<'c>(
         let joining = level.select(a, zero);
         let left = inverse.dot_with(joining, precise);
         let product = left.dot_with(inverse, precise);
-        inverse = inverse + product;
+        inverse += product;
     }
     inverse
 }

@@ -203,7 +203,7 @@ pub(super) fn attention_rows<'c>(
     {
         let c = inputs.qg.dims()[0];
         let (kept, moved) = take_parts(kx, scratch, caches)?;
-        let (qg, keys, v) = prepare(kx, &inputs, &kept, heads, eps, numerics);
+        let (qg, keys, v) = prepare(kx, inputs, &kept, heads, eps, numerics);
         let query_rows = kx.iota([c, CACHE_BLOCK], 0);
         let one = kx.constant(1);
         let Moved { mut k_tile, mut v_tile, blocks } = moved;
