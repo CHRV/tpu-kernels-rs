@@ -443,3 +443,9 @@ and an explicit `endW` for the end of a non-lexical lifetime, so `Filled` must h
 hardware (the counting semaphore of `tpu.wait_dma2` is an assumption), DMAs out of VMEM to HBM
 (`copy_out` follows the same rules as `copy_in` and is not modelled separately), remote DMAs and
 streams (`Stream` waits are its own; the `pipelined` variant is their schedule).
+
+The constraints of the sugar are implemented in `tpu-kiln` (`crates/tpu-kiln/src/dma.rs`):
+`fetch` is `copy_in` then `wait` (not `sync_copy_in`); `WaitAll` waits in tuple order;
+`Filled` borrows the buffer, is neither `Copy` nor `Clone` and has no `Drop`, and checks that
+the region of its wait is open (`tests/dma.rs`, and a `compile_fail` doctest for the stale
+witness). The Lean and TLA+ models are not linked to that code.

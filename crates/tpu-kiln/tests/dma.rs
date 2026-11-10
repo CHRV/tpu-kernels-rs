@@ -4,7 +4,7 @@
 mod uniform;
 
 use tpu_kernel::{DType, Kernel, KernelDef, OperandSpec, ScratchSpec};
-use tpu_kiln::{Dim, Float, FloatDType, KilnError, Signature, Spec, build, flow};
+use tpu_kiln::{Dim, Float, FloatDType, KilnError, Signature, Spec, WaitAll, build, flow};
 use tpu_types::spec;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -169,7 +169,9 @@ fn a_dma_started_outside_a_loop_and_waited_inside_it_is_refused() -> Result {
         let mut buffer = kx.scratch_vmem::<2, Float>(args, 0)?;
         let mut semaphore = kx.dma_semaphore(args, 1)?;
         let dma = buffer.copy_in(&input.all(), &mut semaphore);
-        kx.for_range(0, 1, (), move |_, ()| dma.wait());
+        kx.for_range(0, 1, (), move |_, ()| {
+            dma.wait();
+        });
         Ok(())
     })?;
     assert!(error.to_string().contains("DMA"), "{error}");
@@ -320,5 +322,103 @@ fn a_computed_position_needs_the_unchecked_form() -> Result {
         let _ = grid.at_computed([kx.program_id(0).into()]);
         Ok(())
     })?;
+    Ok(())
+}
+
+#[test]
+fn fetch_is_a_copy_then_a_wait() -> Result {
+    let raw = grid_def("fetch").build(|b, args| {
+        let input = args.hbm_input(0)?;
+        let (buffer, _) = (args.take_vmem(0)?, args.take_vmem(1)?);
+        let grid = args.take_dma_semaphore_grid(2)?;
+        let sem = b.dma_semaphore_grid_at(&grid, &[0.into()])?;
+        let dma = b.copy_in(input, buffer, sem)?;
+        let (buffer, _) = b.wait(dma);
+        let _ = b.load(&buffer)?;
+        Ok(())
+    })?;
+    let typed = |sugar: bool| {
+        build(grid_def("fetch"), move |kx, args| {
+            let input = kx.hbm_input::<2, Float>(args, 0)?;
+            let mut buffer = kx.scratch_vmem::<2, Float>(args, 0)?;
+            let _spare = kx.scratch_vmem::<2, Float>(args, 1)?;
+            let mut grid = kx.dma_semaphore_grid(args, 2)?;
+            let mut sem = grid.at([0.into()]);
+            let _ = if sugar {
+                buffer.fetch(&input.all(), &mut sem).load()
+            } else {
+                buffer.copy_in(&input.all(), &mut sem).wait().load()
+            };
+            Ok(())
+        })
+    };
+    assert_eq!(mosaic(&raw)?, mosaic(&typed(true)?)?);
+    assert_eq!(mosaic(&raw)?, mosaic(&typed(false)?)?);
+    Ok(())
+}
+
+#[test]
+fn a_tuple_waits_in_tuple_order_and_the_reverse_order_is_another_kernel() -> Result {
+    let pair = |reversed: bool| {
+        build(grid_def("pair"), move |kx, args| {
+            let input = kx.hbm_input::<2, Float>(args, 0)?;
+            let (mut first, mut second) =
+                (kx.scratch_vmem::<2, Float>(args, 0)?, kx.scratch_vmem::<2, Float>(args, 1)?);
+            let mut grid = kx.dma_semaphore_grid(args, 2)?;
+            let (mut s0, mut s1) = (grid.at([0.into()]), grid.at([1.into()]));
+            if reversed {
+                let a = first.copy_in(&input.all(), &mut s0);
+                let c = second.copy_in(&input.all(), &mut s1);
+                let (c, a) = (c.wait(), a.wait());
+                let _ = (a.load(), c.load());
+            } else {
+                let (a, c) =
+                    (first.copy_in(&input.all(), &mut s0), second.copy_in(&input.all(), &mut s1))
+                        .wait();
+                let _ = (a.load(), c.load());
+            }
+            Ok(())
+        })
+    };
+    let (in_order, reversed) = (mosaic(&pair(false)?)?, mosaic(&pair(true)?)?);
+    let by_hand = build(grid_def("pair"), |kx, args| {
+        let input = kx.hbm_input::<2, Float>(args, 0)?;
+        let (mut first, mut second) =
+            (kx.scratch_vmem::<2, Float>(args, 0)?, kx.scratch_vmem::<2, Float>(args, 1)?);
+        let mut grid = kx.dma_semaphore_grid(args, 2)?;
+        let (mut s0, mut s1) = (grid.at([0.into()]), grid.at([1.into()]));
+        let a = first.copy_in(&input.all(), &mut s0);
+        let c = second.copy_in(&input.all(), &mut s1);
+        let (a, c) = (a.wait(), c.wait());
+        let _ = (a.load(), c.load());
+        Ok(())
+    })?;
+    assert_eq!(in_order, mosaic(&by_hand)?);
+    assert_ne!(in_order, reversed, "the order of the waits is part of the Mosaic");
+    Ok(())
+}
+
+#[test]
+fn a_witness_read_outside_the_region_of_its_wait_is_refused() -> Result {
+    let line = std::cell::Cell::new(0);
+    let error = grid_error(|kx, args| {
+        let input = kx.hbm_input::<2, Float>(args, 0)?;
+        let mut buffer = kx.scratch_vmem::<2, Float>(args, 0)?;
+        let mut grid = kx.dma_semaphore_grid(args, 2)?;
+        let mut sem = grid.at([0.into()]);
+        let view = input.all();
+        // The witness is made inside the region and smuggled out through a `RefCell`: the
+        // borrow checker allows it, the region check does not.
+        let saved = std::cell::RefCell::new(None);
+        let (buffer_ref, sem_ref, saved_ref) = (&mut buffer, &mut sem, &saved);
+        kx.for_range(0, 1, (), move |_, ()| {
+            *saved_ref.borrow_mut() = Some(buffer_ref.fetch(&view, sem_ref));
+        });
+        line.set(line!() + 1);
+        let _ = saved.take().map(|witness| witness.load());
+        Ok(())
+    })?;
+    let KilnError::Escaped { used, .. } = &error else { return Err(format!("{error}").into()) };
+    assert_eq!(used.line(), line.get(), "{error}");
     Ok(())
 }

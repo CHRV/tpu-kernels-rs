@@ -8,6 +8,12 @@
 //! of the wait (`DmaScope`), and `tpu-kernel` refuses an unbalanced count as well
 //! (`DmaCrossesRegion`).
 //! `formal/DmaLoop.lean` and `DmaLoop.tla` model the schedule of those that overlap.
+//!
+//! `Dma::wait` gives a [`Filled`], the buffer read right after the wait (`buf.copy_in(src, sem)
+//! .wait().load()`); `VmemBuf::fetch` and `write_back` are a copy and its wait in one call, and
+//! a tuple of DMAs is waited for in tuple order ([`WaitAll`]). They record the operations the
+//! separate calls record, in the same order. `formal/DmaSugar.lean` and `DmaSugar.tla` model
+//! them.
 
 use std::marker::PhantomData;
 use std::panic::Location;
@@ -411,22 +417,22 @@ impl<'c, const D: usize, K: Data> VmemBuf<'c, D, K> {
     /// Copies `source` (HBM) into the buffer; the buffer and the semaphore are borrowed until
     /// [`Dma::wait`].
     #[track_caller]
-    pub fn copy_in<'b>(
+    pub fn copy_in<'b, 's>(
         &'b mut self,
         source: &HbmView<'c, D, K>,
-        semaphore: &'b mut DmaSem<'c>,
-    ) -> Dma<'b, 'c, D, K> {
+        semaphore: &'s mut DmaSem<'c>,
+    ) -> Dma<'b, 's, 'c, D, K> {
         self.copy_in_with(source, semaphore, DmaOptions::default())
     }
 
     /// [`Self::copy_in`] on the queue `options` name.
     #[track_caller]
-    pub fn copy_in_with<'b>(
+    pub fn copy_in_with<'b, 's>(
         &'b mut self,
         source: &HbmView<'c, D, K>,
-        semaphore: &'b mut DmaSem<'c>,
+        semaphore: &'s mut DmaSem<'c>,
         options: DmaOptions,
-    ) -> Dma<'b, 'c, D, K> {
+    ) -> Dma<'b, 's, 'c, D, K> {
         let at = Location::caller();
         let kx = self.kx;
         let started = match (self.take_held(), semaphore.take_held(), source.raw()) {
@@ -443,28 +449,28 @@ impl<'c, const D: usize, K: Data> VmemBuf<'c, D, K> {
                 None
             }
         };
-        Dma { kx, buffer: self, semaphore, started, at, scope: kx.scope() }
+        Dma { pending: Pending { kx, started, at }, buffer: self, semaphore, scope: kx.scope() }
     }
 
     /// Copies the buffer into `target` (HBM); the buffer and the semaphore are borrowed until
     /// [`Dma::wait`].
     #[track_caller]
-    pub fn copy_out<'b>(
+    pub fn copy_out<'b, 's>(
         &'b mut self,
         target: &HbmView<'c, D, K>,
-        semaphore: &'b mut DmaSem<'c>,
-    ) -> Dma<'b, 'c, D, K> {
+        semaphore: &'s mut DmaSem<'c>,
+    ) -> Dma<'b, 's, 'c, D, K> {
         self.copy_out_with(target, semaphore, DmaOptions::default())
     }
 
     /// [`Self::copy_out`] on the queue `options` name.
     #[track_caller]
-    pub fn copy_out_with<'b>(
+    pub fn copy_out_with<'b, 's>(
         &'b mut self,
         target: &HbmView<'c, D, K>,
-        semaphore: &'b mut DmaSem<'c>,
+        semaphore: &'s mut DmaSem<'c>,
         options: DmaOptions,
-    ) -> Dma<'b, 'c, D, K> {
+    ) -> Dma<'b, 's, 'c, D, K> {
         let at = Location::caller();
         let kx = self.kx;
         let started = match (self.take_held(), semaphore.take_held(), target.raw()) {
@@ -480,44 +486,232 @@ impl<'c, const D: usize, K: Data> VmemBuf<'c, D, K> {
                 None
             }
         };
-        Dma { kx, buffer: self, semaphore, started, at, scope: kx.scope() }
+        Dma { pending: Pending { kx, started, at }, buffer: self, semaphore, scope: kx.scope() }
+    }
+
+    /// Copies `source` (HBM) into the buffer and waits for the copy: [`Self::copy_in`] then
+    /// [`Dma::wait`], the same operations in the same order (not `sync_copy_in`, which scopes
+    /// a semaphore of its own). The result reads the filled buffer.
+    #[track_caller]
+    pub fn fetch<'b>(
+        &'b mut self,
+        source: &HbmView<'c, D, K>,
+        semaphore: &mut DmaSem<'c>,
+    ) -> Filled<'b, 'c, D, K> {
+        self.copy_in(source, semaphore).wait()
+    }
+
+    /// [`Self::fetch`] on the queue `options` name.
+    #[track_caller]
+    pub fn fetch_with<'b>(
+        &'b mut self,
+        source: &HbmView<'c, D, K>,
+        semaphore: &mut DmaSem<'c>,
+        options: DmaOptions,
+    ) -> Filled<'b, 'c, D, K> {
+        self.copy_in_with(source, semaphore, options).wait()
+    }
+
+    /// Copies the buffer into `target` (HBM) and waits for the copy: [`Self::copy_out`] then
+    /// [`Dma::wait`].
+    #[track_caller]
+    pub fn write_back<'b>(
+        &'b mut self,
+        target: &HbmView<'c, D, K>,
+        semaphore: &mut DmaSem<'c>,
+    ) -> Filled<'b, 'c, D, K> {
+        self.copy_out(target, semaphore).wait()
     }
 }
 
 /// A copy between HBM and a VMEM buffer in flight.
 #[must_use = "a DMA must be waited for with `Dma::wait`"]
-pub struct Dma<'b, 'c, const D: usize, K: Data> {
-    kx: Kx<'c>,
+pub struct Dma<'b, 's, 'c, const D: usize, K: Data> {
+    pending: Pending<'c>,
     buffer: &'b mut VmemBuf<'c, D, K>,
-    semaphore: &'b mut DmaSem<'c>,
-    started: Option<tpu_kernel::Dma>,
-    at: &'static Location<'static>,
+    semaphore: &'s mut DmaSem<'c>,
     /// The region that started it: `wait` must be in the same one.
     scope: u32,
 }
 
-impl<const D: usize, K: Data> Dma<'_, '_, D, K> {
-    /// Waits for the copy; the buffer and the semaphore can be used again.
+/// The copy `tpu-kernel` started, reported when dropped without a wait.
+struct Pending<'c> {
+    kx: Kx<'c>,
+    started: Option<tpu_kernel::Dma>,
+    at: &'static Location<'static>,
+}
+
+impl<'b, 's, 'c, const D: usize, K: Data> Dma<'b, 's, 'c, D, K> {
+    /// Waits for the copy; the semaphore can be used again at once, the buffer through the
+    /// result, which borrows it (starting another copy on the buffer ends the result).
     #[track_caller]
-    pub fn wait(mut self) {
-        if self.kx.scope() != self.scope {
-            self.kx.fail(KilnError::DmaScope { started: self.at, waited: Location::caller() });
-            return;
-        }
-        if let Some(dma) = self.started.take()
-            && let Some((buffer, semaphore)) = self.kx.emit(|b| Ok(b.wait(dma)))
+    pub fn wait(self) -> Filled<'b, 'c, D, K> {
+        let Dma { mut pending, buffer, semaphore, scope } = self;
+        let kx = pending.kx;
+        if kx.scope() != scope {
+            kx.fail(KilnError::DmaScope { started: pending.at, waited: Location::caller() });
+        } else if let Some(dma) = pending.started.take()
+            && let Some((raw, sem)) = kx.emit(|b| Ok(b.wait(dma)))
         {
-            self.buffer.buffer = Some(buffer);
-            self.semaphore.semaphore = Some(semaphore);
+            buffer.buffer = Some(raw);
+            semaphore.semaphore = Some(sem);
         }
+        Filled { buffer, scope: kx.scope() }
     }
 }
 
-impl<const D: usize, K: Data> Drop for Dma<'_, '_, D, K> {
+impl Drop for Pending<'_> {
     fn drop(&mut self) {
         if self.started.is_some() {
             self.kx.fail_late(KilnError::Unawaited { location: self.at });
         }
+    }
+}
+
+/// A buffer after the wait of the copy that filled it (or emptied it): the only value that
+/// reads it right after, and it borrows the buffer, so a new copy on the buffer ends it and a
+/// tile of an older fill cannot be read through it. It is not `Copy`, and its wait's region
+/// must still be open when it is read.
+///
+/// ```
+/// # use tpu_kernel::{Kernel, OperandSpec, ScratchSpec};
+/// # use tpu_kiln::{Float, build};
+/// # use tpu_types::spec;
+/// # let def = Kernel::builder("fetch")
+/// #     .input(OperandSpec::hbm(spec::f32([8, 128])))
+/// #     .scratch(ScratchSpec::Vmem(spec::f32([8, 128])))
+/// #     .scratch(ScratchSpec::DmaSemaphore);
+/// # build(def, |kx, args| {
+/// #     let input = kx.hbm_input::<2, Float>(args, 0)?;
+/// #     let mut buffer = kx.scratch_vmem::<2, Float>(args, 0)?;
+/// #     let mut sem = kx.dma_semaphore(args, 1)?;
+/// let first = buffer.fetch(&input.all(), &mut sem).load(); // the tile of the first fill
+/// let second = buffer.fetch(&input.all(), &mut sem).load();
+/// # let _ = (first, second);
+/// #     Ok(())
+/// # }).unwrap();
+/// ```
+///
+/// Reading through a witness after another copy started on the buffer does not compile:
+///
+/// ```compile_fail,E0499
+/// # use tpu_kernel::{Kernel, OperandSpec, ScratchSpec};
+/// # use tpu_kiln::{Float, build};
+/// # use tpu_types::spec;
+/// # let def = Kernel::builder("fetch")
+/// #     .input(OperandSpec::hbm(spec::f32([8, 128])))
+/// #     .scratch(ScratchSpec::Vmem(spec::f32([8, 128])))
+/// #     .scratch(ScratchSpec::DmaSemaphore);
+/// # build(def, |kx, args| {
+/// #     let input = kx.hbm_input::<2, Float>(args, 0)?;
+/// #     let mut buffer = kx.scratch_vmem::<2, Float>(args, 0)?;
+/// #     let mut sem = kx.dma_semaphore(args, 1)?;
+/// let old = buffer.fetch(&input.all(), &mut sem);
+/// let new = buffer.fetch(&input.all(), &mut sem); // the buffer is still borrowed by `old`
+/// let stale = old.load();
+/// # let _ = (new, stale);
+/// #     Ok(())
+/// # }).unwrap();
+/// ```
+pub struct Filled<'b, 'c, const D: usize, K: Data> {
+    buffer: &'b mut VmemBuf<'c, D, K>,
+    /// The region of the wait.
+    scope: u32,
+}
+
+impl<'b, 'c, const D: usize, K: Data> Filled<'b, 'c, D, K> {
+    #[track_caller]
+    fn open(&self) -> bool {
+        self.buffer.kx.check_open(self.scope)
+    }
+
+    /// The whole buffer as a tile.
+    #[track_caller]
+    pub fn load(&self) -> Tile<'c, D, K> {
+        if self.open() { self.buffer.load() } else { Tile::wrap(self.buffer.kx, None) }
+    }
+
+    /// A part of the buffer as a tile; the part keeps all `D` dimensions.
+    #[track_caller]
+    pub fn load_at<I: Into<Dim<'c>>>(&self, index: impl IntoIterator<Item = I>) -> Tile<'c, D, K> {
+        if self.open() { self.buffer.load_at(index) } else { Tile::wrap(self.buffer.kx, None) }
+    }
+
+    /// Stores `tile` into the buffer.
+    #[track_caller]
+    pub fn store(&self, tile: Tile<'c, D, K>) {
+        if self.open() {
+            self.buffer.store(tile);
+        }
+    }
+
+    /// Stores `tile` into a part of the buffer; the part keeps all `D` dimensions.
+    #[track_caller]
+    pub fn store_at<I: Into<Dim<'c>>>(
+        &self,
+        index: impl IntoIterator<Item = I>,
+        tile: Tile<'c, D, K>,
+    ) {
+        if self.open() {
+            self.buffer.store_at(index, tile);
+        }
+    }
+
+    /// Copies the buffer into `target` (HBM), like [`VmemBuf::copy_out`].
+    #[track_caller]
+    pub fn copy_out<'f, 's>(
+        &'f mut self,
+        target: &HbmView<'c, D, K>,
+        semaphore: &'s mut DmaSem<'c>,
+    ) -> Dma<'f, 's, 'c, D, K> {
+        self.open();
+        self.buffer.copy_out(target, semaphore)
+    }
+}
+
+/// Tuples of DMAs in flight, waited for in tuple order. The tuple is built in order too, so the
+/// copies start and are waited for in the order they are written, as separate calls would; the
+/// results are given after the last wait.
+pub trait WaitAll {
+    /// What the waits give.
+    type Filled;
+
+    /// Waits for each DMA in order.
+    fn wait(self) -> Self::Filled;
+}
+
+impl<'b0, 's0, 'b1, 's1, 'c, const D0: usize, K0: Data, const D1: usize, K1: Data> WaitAll
+    for (Dma<'b0, 's0, 'c, D0, K0>, Dma<'b1, 's1, 'c, D1, K1>)
+{
+    type Filled = (Filled<'b0, 'c, D0, K0>, Filled<'b1, 'c, D1, K1>);
+
+    #[track_caller]
+    fn wait(self) -> Self::Filled {
+        (self.0.wait(), self.1.wait())
+    }
+}
+
+impl<
+    'b0,
+    's0,
+    'b1,
+    's1,
+    'b2,
+    's2,
+    'c,
+    const D0: usize,
+    K0: Data,
+    const D1: usize,
+    K1: Data,
+    const D2: usize,
+    K2: Data,
+> WaitAll for (Dma<'b0, 's0, 'c, D0, K0>, Dma<'b1, 's1, 'c, D1, K1>, Dma<'b2, 's2, 'c, D2, K2>)
+{
+    type Filled = (Filled<'b0, 'c, D0, K0>, Filled<'b1, 'c, D1, K1>, Filled<'b2, 'c, D2, K2>);
+
+    #[track_caller]
+    fn wait(self) -> Self::Filled {
+        (self.0.wait(), self.1.wait(), self.2.wait())
     }
 }
 
