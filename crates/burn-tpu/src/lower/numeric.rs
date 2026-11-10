@@ -2,11 +2,13 @@
 //! (`NumericOperationIr`).
 
 use burn_backend::DType;
-use burn_ir::NumericOperationIr as Op;
+use burn_ir::{NumericOperationIr as Op, PadModeIr, TensorIr};
+use tpu_hlo::Value;
+use tpu_kiln::{Arith, Float, FloatDType, Int, IntDType, Signed, Tile, UInt};
 
-use super::{Class, Lowering, arith, class, compare, scalar, unsupported};
+use super::{Class, Lowering, arith, class, compare, dims, scalar, unsupported};
 use crate::Error;
-use crate::kernels::Combine;
+use crate::kernels::{Combine, Reducible};
 
 pub(crate) fn lower(cx: &mut Lowering, dtype: DType, op: &Op) -> Result<(), Error> {
     match op {
@@ -16,34 +18,362 @@ pub(crate) fn lower(cx: &mut Lowering, dtype: DType, op: &Op) -> Result<(), Erro
             let key = format!("add_scalar_{:x}", value.to_bits());
             arith!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0] + t[0].splat(value))
         }
+        Op::Sub(op) => arith!(cx, dtype, "sub", &[&op.lhs, &op.rhs], &op.out, |_, t| t[0] - t[1]),
+        Op::SubScalar(op) => {
+            let value = scalar(op.rhs);
+            let key = format!("sub_scalar_{:x}", value.to_bits());
+            arith!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0] - t[0].splat(value))
+        }
+        Op::Mul(op) => arith!(cx, dtype, "mul", &[&op.lhs, &op.rhs], &op.out, |_, t| t[0] * t[1]),
+        Op::MulScalar(op) => {
+            let value = scalar(op.rhs);
+            let key = format!("mul_scalar_{:x}", value.to_bits());
+            arith!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0] * t[0].splat(value))
+        }
+        // Integer division truncates toward zero, as Burn's (Rust's) does.
+        Op::Div(op) => arith!(cx, dtype, "div", &[&op.lhs, &op.rhs], &op.out, |_, t| t[0] / t[1]),
+        Op::DivScalar(op) => {
+            let value = scalar(op.rhs);
+            let key = format!("div_scalar_{:x}", value.to_bits());
+            arith!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0] / t[0].splat(value))
+        }
+        Op::Rem(op) => arith!(cx, dtype, "rem", &[&op.lhs, &op.rhs], &op.out, |_, t| {
+            Numeric::remainder(t[0], t[1])
+        }),
+        Op::RemScalar(op) => {
+            let value = scalar(op.rhs);
+            let key = format!("rem_scalar_{:x}", value.to_bits());
+            arith!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| {
+                Numeric::remainder(t[0], t[0].splat(value))
+            })
+        }
+        Op::Abs(op) => arith!(cx, dtype, "abs", &[&op.input], &op.out, |_, t| Numeric::abs(t[0])),
+        Op::Neg(op) => arith!(cx, dtype, "neg", &[&op.input], &op.out, |_, t| Numeric::neg(t[0])),
+        Op::Sign(op) => {
+            arith!(cx, dtype, "sign", &[&op.input], &op.out, |_, t| Numeric::sign(t[0]))
+        }
         Op::Lower(op) => {
             compare!(cx, dtype, "lower", &[&op.lhs, &op.rhs], &op.out, |_, t| t[0].lt(t[1]))
         }
-        Op::Sum(op) => {
-            let axes: Vec<usize> = (0..op.input.shape.rank()).collect();
-            reduce(cx, dtype, &op.input, &op.out, &axes, Combine::Sum)
+        Op::Greater(op) => {
+            compare!(cx, dtype, "greater", &[&op.lhs, &op.rhs], &op.out, |_, t| t[0].gt(t[1]))
         }
+        Op::GreaterElem(op) => {
+            let value = scalar(op.rhs);
+            let key = format!("greater_elem_{:x}", value.to_bits());
+            compare!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0].gt(t[0].splat(value)))
+        }
+        Op::GreaterEqual(op) => {
+            compare!(cx, dtype, "greater_equal", &[&op.lhs, &op.rhs], &op.out, |_, t| {
+                t[0].ge(t[1])
+            })
+        }
+        Op::GreaterEqualElem(op) => {
+            let value = scalar(op.rhs);
+            let key = format!("greater_equal_elem_{:x}", value.to_bits());
+            compare!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0].ge(t[0].splat(value)))
+        }
+        Op::LowerElem(op) => {
+            let value = scalar(op.rhs);
+            let key = format!("lower_elem_{:x}", value.to_bits());
+            compare!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0].lt(t[0].splat(value)))
+        }
+        Op::LowerEqual(op) => {
+            compare!(cx, dtype, "lower_equal", &[&op.lhs, &op.rhs], &op.out, |_, t| {
+                t[0].le(t[1])
+            })
+        }
+        Op::LowerEqualElem(op) => {
+            let value = scalar(op.rhs);
+            let key = format!("lower_equal_elem_{:x}", value.to_bits());
+            compare!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0].le(t[0].splat(value)))
+        }
+        Op::ClampMin(op) => {
+            let value = scalar(op.rhs);
+            let key = format!("clamp_min_{:x}", value.to_bits());
+            arith!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0].max(t[0].splat(value)))
+        }
+        Op::ClampMax(op) => {
+            let value = scalar(op.rhs);
+            let key = format!("clamp_max_{:x}", value.to_bits());
+            arith!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0].min(t[0].splat(value)))
+        }
+        Op::Clamp(op) => {
+            let (low, high) = (scalar(op.min), scalar(op.max));
+            let key = format!("clamp_{:x}_{:x}", low.to_bits(), high.to_bits());
+            arith!(cx, dtype, &key, &[&op.tensor], &op.out, |_, t| {
+                t[0].max(t[0].splat(low)).min(t[0].splat(high))
+            })
+        }
+        Op::Full(op) => {
+            let spec = crate::dtype::spec(&op.out.shape, op.out.dtype)?;
+            let value = cx.g.constant(spec, scalar(op.value))?;
+            cx.output(&op.out, value)
+        }
+        Op::Sum(op) => reduce(cx, dtype, &op.input, &op.out, &all_axes(&op.input), Combine::Sum),
         Op::SumDim(op) => reduce(cx, dtype, &op.input, &op.out, &[op.axis], Combine::Sum),
+        Op::SumDims(op) => reduce(cx, dtype, &op.input, &op.out, &op.axes, Combine::Sum),
+        Op::Mean(op) => mean(cx, dtype, &op.input, &op.out, &all_axes(&op.input)),
+        Op::MeanDim(op) => mean(cx, dtype, &op.input, &op.out, &[op.axis]),
+        Op::Max(op) => reduce(cx, dtype, &op.input, &op.out, &all_axes(&op.input), Combine::Max),
+        Op::Min(op) => reduce(cx, dtype, &op.input, &op.out, &all_axes(&op.input), Combine::Min),
         Op::MaxDim(op) => reduce(cx, dtype, &op.input, &op.out, &[op.axis], Combine::Max),
         Op::MinDim(op) => reduce(cx, dtype, &op.input, &op.out, &[op.axis], Combine::Min),
+        Op::MaxAbs(op) => max_abs(cx, dtype, &op.input, &op.out, &all_axes(&op.input)),
+        Op::MaxAbsDim(op) => max_abs(cx, dtype, &op.input, &op.out, &[op.axis]),
+        Op::ArgMax(op) => {
+            let (_, index) = extremes(cx, dtype, &op.input, op.axis, Combine::Max)?;
+            cx.output(&op.out, index)
+        }
+        Op::ArgMin(op) => {
+            let (_, index) = extremes(cx, dtype, &op.input, op.axis, Combine::Min)?;
+            cx.output(&op.out, index)
+        }
+        Op::MaxDimWithIndices(op) => {
+            let (best, index) = extremes(cx, dtype, &op.tensor, op.dim, Combine::Max)?;
+            cx.output(&op.out, best)?;
+            cx.output(&op.out_indices, index)
+        }
+        Op::MinDimWithIndices(op) => {
+            let (best, index) = extremes(cx, dtype, &op.tensor, op.dim, Combine::Min)?;
+            cx.output(&op.out, best)?;
+            cx.output(&op.out_indices, index)
+        }
+        Op::Pad(op) => match op.mode {
+            PadModeIr::Constant(fill) => {
+                let input = cx.input(&op.input)?;
+                let low: Vec<i64> = op.padding.iter().map(|&(before, _)| before as i64).collect();
+                let high: Vec<i64> = op.padding.iter().map(|&(_, after)| after as i64).collect();
+                let padded = cx.g.pad(input, &low, &high, scalar(fill))?;
+                cx.output(&op.out, padded)
+            }
+            mode => Err(Error::Unsupported(format!("pad with {mode:?}"))),
+        },
         _ => Err(unsupported(op)),
     }
+}
+
+/// The axes of `tensor`, all of them.
+fn all_axes(tensor: &TensorIr) -> Vec<usize> {
+    (0..tensor.shape.rank()).collect()
 }
 
 /// [`Lowering::reduce`] in the kind of `dtype`: floats and signed integers.
 fn reduce(
     cx: &mut Lowering,
     dtype: DType,
-    input: &burn_ir::TensorIr,
-    out: &burn_ir::TensorIr,
+    input: &TensorIr,
+    out: &TensorIr,
     axes: &[usize],
     combine: Combine,
 ) -> Result<(), Error> {
     match class(dtype) {
-        Class::Float => cx.reduce::<tpu_kiln::Float>(input, out, axes, combine),
-        Class::Int => cx.reduce::<tpu_kiln::Int>(input, out, axes, combine),
+        Class::Float => cx.reduce::<Float>(input, out, axes, combine),
+        Class::Int => cx.reduce::<Int>(input, out, axes, combine),
         Class::UInt | Class::Bool => {
             Err(Error::Unsupported(format!("{combine:?} of {dtype:?} tensors")))
         }
+    }
+}
+
+/// The mean of `input` over `axes`, kept with size 1: its sum divided by the
+/// number of elements, as Burn does (an integer mean truncates).
+fn mean(
+    cx: &mut Lowering,
+    dtype: DType,
+    input: &TensorIr,
+    out: &TensorIr,
+    axes: &[usize],
+) -> Result<(), Error> {
+    match class(dtype) {
+        Class::Float => mean_of::<Float>(cx, input, out, axes),
+        Class::Int => mean_of::<Int>(cx, input, out, axes),
+        Class::UInt | Class::Bool => Err(Error::Unsupported(format!("Mean of {dtype:?} tensors"))),
+    }
+}
+
+fn mean_of<K: Reducible + Arith>(
+    cx: &mut Lowering,
+    input: &TensorIr,
+    out: &TensorIr,
+    axes: &[usize],
+) -> Result<(), Error> {
+    let count: f64 = axes.iter().map(|&axis| input.shape[axis] as f64).product();
+    let x = cx.input(input)?;
+    let sum = cx.reduce_value::<K>(x, axes, Combine::Sum)?;
+    let shape = cx.g.spec(sum)?.dims.clone();
+    let key = format!("mean_of_{count}");
+    let mean = cx.map::<K, K>(&key, &[sum], &shape, |_, t| t[0] / t[0].splat(count))?;
+    cx.output(out, mean)
+}
+
+/// The largest absolute value of `input` over `axes`, kept with size 1.
+fn max_abs(
+    cx: &mut Lowering,
+    dtype: DType,
+    input: &TensorIr,
+    out: &TensorIr,
+    axes: &[usize],
+) -> Result<(), Error> {
+    match class(dtype) {
+        Class::Float => max_abs_of::<Float>(cx, input, out, axes),
+        Class::Int => max_abs_of::<Int>(cx, input, out, axes),
+        Class::UInt | Class::Bool => {
+            Err(Error::Unsupported(format!("MaxAbs of {dtype:?} tensors")))
+        }
+    }
+}
+
+fn max_abs_of<K: Reducible + Numeric>(
+    cx: &mut Lowering,
+    input: &TensorIr,
+    out: &TensorIr,
+    axes: &[usize],
+) -> Result<(), Error> {
+    let shape = dims(input);
+    let x = cx.input(input)?;
+    let magnitudes = cx.map::<K, K>("abs", &[x], &shape, |_, t| Numeric::abs(t[0]))?;
+    let largest = cx.reduce_value::<K>(magnitudes, axes, Combine::Max)?;
+    cx.output(out, largest)
+}
+
+/// The extreme of `input` along `axis` by `combine` (`Max` or `Min`), kept
+/// with size 1, and the index of the first element holding it, in the kind of
+/// `dtype`. Floats are computed in `f32`: indices are exact up to 2^24.
+fn extremes(
+    cx: &mut Lowering,
+    dtype: DType,
+    input: &TensorIr,
+    axis: usize,
+    combine: Combine,
+) -> Result<(Value, Value), Error> {
+    match class(dtype) {
+        Class::Float => extremes_of::<Float>(cx, input, axis, combine),
+        Class::Int => extremes_of::<Int>(cx, input, axis, combine),
+        Class::UInt | Class::Bool => {
+            Err(Error::Unsupported(format!("{combine:?} with indices of {dtype:?} tensors")))
+        }
+    }
+}
+
+/// [`extremes`] in the kind `K`.
+///
+/// Burn (`burn-flex`) takes the first NaN along the axis if there is one,
+/// otherwise the first element equal to the extreme. Kiln's `max` and `min`
+/// propagate NaN, so the extreme is NaN when the row has one. The candidates
+/// are then the NaNs, or else the elements equal to the extreme, and the
+/// smallest index among them is Burn's answer in both cases. Ties thus give
+/// the first index.
+fn extremes_of<K: Reducible + Arith>(
+    cx: &mut Lowering,
+    input: &TensorIr,
+    axis: usize,
+    combine: Combine,
+) -> Result<(Value, Value), Error> {
+    let shape = dims(input);
+    let x = cx.input(input)?;
+    let best = cx.reduce_value::<K>(x, &[axis], combine)?;
+    let spec = tpu_types::TensorSpec::new(tpu_types::DType::S32, shape.clone());
+    let index = cx.g.iota(spec, axis)?;
+    let candidates = cx.map::<K, K>("index_of_extreme", &[x, best, index], &shape, |_, t| {
+        let hit = t[0].eq_tile(t[1]) | t[0].ne_tile(t[0]);
+        hit.select(t[2], t[2].splat(f64::from(i32::MAX)))
+    })?;
+    let first = cx.reduce_value::<K>(candidates, &[axis], Combine::Min)?;
+    Ok((best, first))
+}
+
+/// Burn's numeric operations that compute differently by kind: `abs`, `-x`,
+/// the sign, and the remainder with the sign of the divisor (Burn's, as
+/// Python's `%`). Kiln's own `%` keeps the sign of the dividend.
+trait Numeric: Arith {
+    fn abs<'c>(x: Tile<'c, 2, Self>) -> Tile<'c, 2, Self>;
+    fn neg<'c>(x: Tile<'c, 2, Self>) -> Tile<'c, 2, Self>;
+    /// 1, -1 or 0; NaN gives 0, as in `burn-flex`.
+    fn sign<'c>(x: Tile<'c, 2, Self>) -> Tile<'c, 2, Self>;
+    /// `a` remainder `b`, zero or with the sign of `b`.
+    fn remainder<'c>(a: Tile<'c, 2, Self>, b: Tile<'c, 2, Self>) -> Tile<'c, 2, Self>;
+}
+
+/// The sign of a signed tile (see [`Numeric::sign`]).
+fn sign_of<'c, K: Signed + Arith>(x: Tile<'c, 2, K>) -> Tile<'c, 2, K> {
+    let zero = x.splat(0.0);
+    x.gt(zero).select(x.splat(1.0), x.lt(zero).select(x.splat(-1.0), zero))
+}
+
+impl Numeric for Float {
+    fn abs<'c>(x: Tile<'c, 2, Self>) -> Tile<'c, 2, Self> {
+        x.abs()
+    }
+
+    fn neg<'c>(x: Tile<'c, 2, Self>) -> Tile<'c, 2, Self> {
+        -x
+    }
+
+    fn sign<'c>(x: Tile<'c, 2, Self>) -> Tile<'c, 2, Self> {
+        sign_of(x)
+    }
+
+    /// Kiln has no floor, so the quotient's floor is its truncation to `s32`
+    /// (`cast`), one less when it was negative and not whole. That is exact
+    /// while the quotient fits in `s32`. The quotient can round to a whole
+    /// number where the exact one is just below it, which leaves the
+    /// remainder just below zero or just above `b`: one step moves it back
+    /// into `[0, b)` (or `(b, 0]`).
+    fn remainder<'c>(a: Tile<'c, 2, Self>, b: Tile<'c, 2, Self>) -> Tile<'c, 2, Self> {
+        let q = a / b;
+        let trunc = q.cast(IntDType::S32).cast(FloatDType::F32);
+        let floor = q.lt(trunc).select(trunc - 1.0, trunc);
+        let r = a - b * floor;
+        let zero = r.splat(0.0);
+        let wrong_sign = (r.lt(zero) & b.gt(zero)) | (r.gt(zero) & b.lt(zero));
+        let r = wrong_sign.select(r + b, r);
+        r.abs().ge(b.abs()).select(r - b, r)
+    }
+}
+
+impl Numeric for Int {
+    fn abs<'c>(x: Tile<'c, 2, Self>) -> Tile<'c, 2, Self> {
+        // Kiln has no `abs` on `s32`. Negating a negative value wraps at
+        // `i32::MIN`, as Burn's does.
+        let zero = x.splat(0.0);
+        x.lt(zero).select(zero - x, x)
+    }
+
+    fn neg<'c>(x: Tile<'c, 2, Self>) -> Tile<'c, 2, Self> {
+        -x
+    }
+
+    fn sign<'c>(x: Tile<'c, 2, Self>) -> Tile<'c, 2, Self> {
+        sign_of(x)
+    }
+
+    fn remainder<'c>(a: Tile<'c, 2, Self>, b: Tile<'c, 2, Self>) -> Tile<'c, 2, Self> {
+        // Kiln's `%` has the sign of `a`; a nonzero remainder of the other
+        // sign than `b` moves by `b`.
+        let r = a % b;
+        let zero = r.splat(0.0);
+        let wrong_sign = (r.lt(zero) & b.gt(zero)) | (r.gt(zero) & b.lt(zero));
+        wrong_sign.select(r + b, r)
+    }
+}
+
+impl Numeric for UInt {
+    fn abs<'c>(x: Tile<'c, 2, Self>) -> Tile<'c, 2, Self> {
+        x
+    }
+
+    fn neg<'c>(x: Tile<'c, 2, Self>) -> Tile<'c, 2, Self> {
+        // Wrapping, as Burn's `-1 * x` is.
+        x.splat(0.0) - x
+    }
+
+    fn sign<'c>(x: Tile<'c, 2, Self>) -> Tile<'c, 2, Self> {
+        let zero = x.splat(0.0);
+        x.gt(zero).select(x.splat(1.0), zero)
+    }
+
+    fn remainder<'c>(a: Tile<'c, 2, Self>, b: Tile<'c, 2, Self>) -> Tile<'c, 2, Self> {
+        a % b
     }
 }
