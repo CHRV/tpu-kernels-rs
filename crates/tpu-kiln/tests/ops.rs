@@ -157,3 +157,28 @@ fn the_v5e_limits_of_the_model_are_refused_when_the_kernel_is_built() -> Result 
     assert!(error.to_string().contains("max"), "{error}");
     Ok(())
 }
+
+#[test]
+fn the_dims_of_a_refused_tile_are_safe_divisors() -> Result {
+    let def = Kernel::builder("poisoned")
+        .input(OperandSpec::vmem(spec::f32([16, 128])))
+        .input(OperandSpec::vmem(spec::bf16([16, 128])))
+        .output(OperandSpec::vmem(spec::f32([16, 128])));
+    let error = build(def, |kx, args| {
+        let a = kx.input::<2, Float>(args, 0)?.load();
+        let b = kx.input::<2, Float>(args, 1)?.load();
+        // Mixed dtypes: refused, and the sum is a poisoned tile.
+        let bad = a + b;
+        let [rows, columns] = bad.dims();
+        let blocks = 1024 / (rows * columns);
+        kx.output::<2, Float>(args, 0)?.store(a * blocks as f32);
+        Ok(())
+    })
+    .err()
+    .ok_or("the kernel should not build")?;
+    assert!(
+        matches!(error, tpu_kiln::KilnError::Kernel(_)) || error.to_string().contains("bf16"),
+        "{error}"
+    );
+    Ok(())
+}

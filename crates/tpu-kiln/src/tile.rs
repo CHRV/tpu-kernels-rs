@@ -150,10 +150,12 @@ impl<'c, const D: usize, K: Kind> Tile<'c, D, K> {
 }
 
 impl<'c, const D: usize, K: Data> Tile<'c, D, K> {
-    /// The dimensions the builder gave this tile (zeros when poisoned).
+    /// The dimensions the builder gave this tile (ones when poisoned: host code that divides by a
+    /// dimension or loops over it then goes on to the error that poisoned the tile, instead of
+    /// panicking on a zero).
     #[track_caller]
     pub fn dims(self) -> [i64; D] {
-        let mut out = [0; D];
+        let mut out = [1; D];
         if let Some(a) = self.live() {
             // `emit` cannot fail here: `dims` is infallible, and a poisoned context is
             // reported by the next recorded operation.

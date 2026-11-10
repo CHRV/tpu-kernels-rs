@@ -10,6 +10,17 @@
 //! This crate depends on `tpu-kernel` and `tpu-types` and on nothing above them; it
 //! adds no operation of its own, it types the ones `tpu-kernel` has.
 //!
+//! # What the types do not say
+//!
+//! * Both arms of an `if` on a device mask run while the kernel is built, so an effect on a
+//!   Rust value in an arm (`self.count += 1`, a push, a print) happens for both. `#[flow]`
+//!   carries the *local* variables an arm assigns and leaves anything else to Rust; a `bool`
+//!   condition runs one arm only.
+//! * An input operand is a [`Vmem`] like an output: it can be stored to. The Mosaic is the
+//!   same, and the hardware allows it; write to scratch or to an output instead.
+//! * Initialization and bounds are checked only when asked for (`Signature::checked_memory`,
+//!   `Signature::checked_initialization`), on the final IR, without the line of the kernel.
+//!
 //! ```
 //! use tpu_kernel::{Kernel, OperandSpec};
 //! use tpu_kiln::{Float, FloatDType, build};

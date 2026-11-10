@@ -367,6 +367,10 @@ buffer or a DMA token carried out of its region.
   (`tpu-kiln/tests/bounds.rs`: `oob` over `0..5`, `0..4` accepted, `dynBound`). `tpu_kiln::build`
   does not turn it on by itself, since it also refuses what it cannot prove (remote DMAs need an
   authorization, aliases must be declared); without it the device is the only check.
+* Both arms of an `if` on a device mask run while the kernel is built, so effects on Rust
+  values that are not locals (a field, a push) happen for both arms: the model has no such
+  effects, and the macro cannot tell a device mask from a `bool` before types are known. An
+  input operand can be stored to (the model has no read-only operands).
 * `while` has two regions in Rust and one in the model; the loop index is not a value; known
   conditions and scalars, the priority of errors, and panics are not modelled.
 
