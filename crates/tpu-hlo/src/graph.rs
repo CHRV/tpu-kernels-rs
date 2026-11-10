@@ -1,7 +1,9 @@
 //! Several kernel calls in one StableHLO module, with the XLA operations
 //! that join them: collectives over the replicas of a program (all-reduce,
 //! all-gather, reduce-scatter, all-to-all and its ragged form, permutes,
-//! broadcasts), conversions, constants and elementwise arithmetic.
+//! broadcasts), conversions, constants, elementwise arithmetic, and the
+//! operations that only move elements (slices, padding, broadcasts,
+//! concatenation, reversal, iota).
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -243,6 +245,18 @@ enum Op {
     /// `stablehlo.transpose`: dimension `i` of the result is dimension
     /// `permutation[i]` of the operand.
     Transpose { operand: Value, permutation: Vec<usize> },
+    /// `stablehlo.slice`.
+    Slice { operand: Value, start: Vec<i64>, limit: Vec<i64>, strides: Vec<i64> },
+    /// `stablehlo.pad` with `literal` as the padding value.
+    Pad { operand: Value, low: Vec<i64>, high: Vec<i64>, literal: String },
+    /// `stablehlo.broadcast_in_dim`.
+    BroadcastInDim { operand: Value, map: Vec<usize> },
+    /// `stablehlo.concatenate`.
+    Concatenate { operands: Vec<Value>, dim: usize },
+    /// `stablehlo.reverse`.
+    Reverse { operand: Value, dims: Vec<usize> },
+    /// `stablehlo.iota`.
+    Iota { dim: usize },
 }
 
 /// A program that chains Mosaic kernels: its arguments feed calls, whose
@@ -603,6 +617,145 @@ impl Graph {
         Ok(self.push(Op::Constant { literal }, spec))
     }
 
+    /// The elements `start[i] .. limit[i]` of each dimension `i`, by steps of
+    /// `strides[i]` (`stablehlo.slice`).
+    pub fn slice(
+        &mut self,
+        value: Value,
+        start: &[i64],
+        limit: &[i64],
+        strides: &[i64],
+    ) -> Result<Value, GraphError> {
+        let from = self.collective_operand("stablehlo.slice", value, &[])?;
+        let rank = from.dims.len();
+        let fits = start.len() == rank
+            && limit.len() == rank
+            && strides.len() == rank
+            && (0..rank).all(|i| {
+                0 <= start[i] && start[i] <= limit[i] && limit[i] <= from.dims[i] && strides[i] > 0
+            });
+        if !fits {
+            return Err(GraphError::Operand {
+                op: "stablehlo.slice".to_owned(),
+                reason: format!(
+                    "{start:?}..{limit:?} by {strides:?} is not inside {}",
+                    tensor_type(&from)
+                ),
+            });
+        }
+        let dims: Vec<i64> =
+            (0..rank).map(|i| (limit[i] - start[i] + strides[i] - 1) / strides[i]).collect();
+        let spec = TensorSpec::new(from.dtype, dims);
+        let op = Op::Slice {
+            operand: value,
+            start: start.to_vec(),
+            limit: limit.to_vec(),
+            strides: strides.to_vec(),
+        };
+        Ok(self.push(op, spec))
+    }
+
+    /// `value` with `low[i]` elements of value `fill` before dimension `i` and
+    /// `high[i]` after it (`stablehlo.pad`, without interior padding).
+    pub fn pad(
+        &mut self,
+        value: Value,
+        low: &[i64],
+        high: &[i64],
+        fill: f64,
+    ) -> Result<Value, GraphError> {
+        let refuse =
+            |reason: String| GraphError::Operand { op: "stablehlo.pad".to_owned(), reason };
+        let from = self.collective_operand("stablehlo.pad", value, &[])?;
+        let rank = from.dims.len();
+        if low.len() != rank || high.len() != rank || low.iter().chain(high).any(|&p| p < 0) {
+            return Err(refuse(format!("{low:?} / {high:?} do not pad {}", tensor_type(&from))));
+        }
+        let literal = literal(from.dtype, fill)
+            .ok_or_else(|| refuse(format!("{fill} is not a value of {}", from.dtype)))?;
+        let dims: Vec<i64> = (0..rank).map(|i| low[i] + from.dims[i] + high[i]).collect();
+        let spec = TensorSpec::new(from.dtype, dims);
+        Ok(self.push(
+            Op::Pad { operand: value, low: low.to_vec(), high: high.to_vec(), literal },
+            spec,
+        ))
+    }
+
+    /// `value` broadcast to dimensions `dims`: dimension `i` of `value`
+    /// becomes dimension `map[i]` of the result, which it must equal or be 1
+    /// (`stablehlo.broadcast_in_dim`).
+    pub fn broadcast_in_dim(
+        &mut self,
+        value: Value,
+        map: &[usize],
+        dims: &[i64],
+    ) -> Result<Value, GraphError> {
+        let from = self.collective_operand("stablehlo.broadcast_in_dim", value, &[])?;
+        let mut targets = map.to_vec();
+        targets.sort_unstable();
+        targets.dedup();
+        let fits = map.len() == from.dims.len()
+            && targets.len() == map.len()
+            && dims.iter().all(|&d| d >= 0)
+            && map
+                .iter()
+                .zip(&from.dims)
+                .all(|(&m, &d)| m < dims.len() && (d == 1 || d == dims[m]));
+        if !fits {
+            return Err(GraphError::Operand {
+                op: "stablehlo.broadcast_in_dim".to_owned(),
+                reason: format!("{} cannot go to {dims:?} through {map:?}", tensor_type(&from)),
+            });
+        }
+        let spec = TensorSpec::new(from.dtype, dims.to_vec());
+        Ok(self.push(Op::BroadcastInDim { operand: value, map: map.to_vec() }, spec))
+    }
+
+    /// The values one after the other along dimension `dim`; they must agree
+    /// in type and in every other dimension (`stablehlo.concatenate`).
+    pub fn concatenate(&mut self, values: &[Value], dim: usize) -> Result<Value, GraphError> {
+        let refuse =
+            |reason: String| GraphError::Operand { op: "stablehlo.concatenate".to_owned(), reason };
+        let Some(&first) = values.first() else {
+            return Err(refuse("nothing to concatenate".to_owned()));
+        };
+        let mut spec = self.collective_operand("stablehlo.concatenate", first, &[dim])?;
+        spec.dims[dim] = 0;
+        for &value in values {
+            let given = self.collective_operand("stablehlo.concatenate", value, &[dim])?;
+            let fits = given.dtype == spec.dtype
+                && given.dims.len() == spec.dims.len()
+                && (0..spec.dims.len()).all(|i| i == dim || given.dims[i] == spec.dims[i]);
+            if !fits {
+                return Err(refuse(format!(
+                    "{} does not fit along dimension {dim}",
+                    tensor_type(&given)
+                )));
+            }
+            spec.dims[dim] += given.dims[dim];
+        }
+        Ok(self.push(Op::Concatenate { operands: values.to_vec(), dim }, spec))
+    }
+
+    /// `value` with the order of the elements along each of `dims` reversed
+    /// (`stablehlo.reverse`).
+    pub fn reverse(&mut self, value: Value, dims: &[usize]) -> Result<Value, GraphError> {
+        let spec = self.collective_operand("stablehlo.reverse", value, dims)?;
+        Ok(self.push(Op::Reverse { operand: value, dims: dims.to_vec() }, spec))
+    }
+
+    /// An array of type `spec` whose elements are their index along `dim`
+    /// (`stablehlo.iota`).
+    pub fn iota(&mut self, spec: TensorSpec, dim: usize) -> Result<Value, GraphError> {
+        if !spec.is_static() || dim >= spec.dims.len() {
+            return Err(GraphError::Operand {
+                op: "stablehlo.iota".to_owned(),
+                reason: format!("{} has no static dimension {dim}", tensor_type(&spec)),
+            });
+        }
+        Ok(self.push(Op::Iota { dim }, spec))
+    }
+
     fn binary(&mut self, name: &'static str, lhs: Value, rhs: Value) -> Result<Value, GraphError> {
         let spec = self.spec(lhs)?.clone();
         let given = self.spec(rhs)?;
@@ -932,6 +1085,53 @@ impl Graph {
                     self.type_of(*operand)
                 )
             }
+            Op::Slice { operand, start, limit, strides } => {
+                let ranges: Vec<String> = (0..start.len())
+                    .map(|d| format!("{}:{}:{}", start[d], limit[d], strides[d]))
+                    .collect();
+                format!(
+                    "%{i} = stablehlo.slice {} [{}] : ({}) -> {ty}",
+                    self.name(*operand),
+                    ranges.join(", "),
+                    self.type_of(*operand)
+                )
+            }
+            Op::Pad { operand, low, high, literal } => {
+                let scalar = format!("tensor<{}>", spec.dtype.stablehlo_name());
+                format!(
+                    "%pad{i} = stablehlo.constant dense<{literal}> : {scalar}\n    \
+                     %{i} = stablehlo.pad {}, %pad{i}, low = {}, high = {}, interior = {} : \
+                     ({}, {scalar}) -> {ty}",
+                    self.name(*operand),
+                    list(low),
+                    list(high),
+                    list(&vec![0; low.len()]),
+                    self.type_of(*operand)
+                )
+            }
+            Op::BroadcastInDim { operand, map } => format!(
+                "%{i} = stablehlo.broadcast_in_dim {}, dims = {} : ({}) -> {ty}",
+                self.name(*operand),
+                list(map),
+                self.type_of(*operand)
+            ),
+            Op::Concatenate { operands, dim } => {
+                let names: Vec<String> = operands.iter().map(|&v| self.name(v)).collect();
+                let types: Vec<String> = operands.iter().map(|&v| self.type_of(v)).collect();
+                format!(
+                    "%{i} = stablehlo.concatenate {}, dim = {dim} : ({}) -> {ty}",
+                    names.join(", "),
+                    types.join(", ")
+                )
+            }
+            Op::Reverse { operand, dims } => {
+                format!(
+                    "%{i} = stablehlo.reverse {}, dims = {} : {ty}",
+                    self.name(*operand),
+                    list(dims)
+                )
+            }
+            Op::Iota { dim } => format!("%{i} = stablehlo.iota dim = {dim} : {ty}"),
         }
     }
 
@@ -981,6 +1181,12 @@ fn divide(name: &str, spec: &TensorSpec, dim: usize, parts: usize) -> Result<i64
             ),
         })
     }
+}
+
+/// `[a, b, c]`, the list of an attribute such as `dims` or `low`.
+fn list<T: std::fmt::Display>(values: &[T]) -> String {
+    let values: Vec<String> = values.iter().map(T::to_string).collect();
+    format!("[{}]", values.join(", "))
 }
 
 /// Size of each group (checked groups have one).
@@ -1324,5 +1530,41 @@ mod tests {
         g.donate(x, 0).unwrap();
         assert!(matches!(g.donate(x, 0), Err(GraphError::Donation { .. })));
         assert_eq!(g.output_specs(), vec![spec::f32([8, 128])]);
+    }
+
+    #[test]
+    fn layout_operations_print_as_stablehlo() {
+        let mut g = Graph::new();
+        let x = g.argument(spec::f32([3, 5]));
+        let padded = g.pad(x, &[0, 1], &[5, 2], -1.0).unwrap();
+        let window = g.slice(padded, &[1, 0], &[7, 8], &[2, 1]).unwrap();
+        let row = g.argument(spec::s32([8]));
+        let wide = g.broadcast_in_dim(row, &[1], &[3, 8]).unwrap();
+        let flipped = g.reverse(wide, &[0, 1]).unwrap();
+        let index = g.iota(spec::s32([3, 8]), 1).unwrap();
+        let both = g.concatenate(&[flipped, index], 0).unwrap();
+        assert_eq!(g.spec(padded).unwrap(), &spec::f32([8, 8]));
+        assert_eq!(g.spec(window).unwrap(), &spec::f32([3, 8]));
+        assert_eq!(g.spec(both).unwrap(), &spec::s32([6, 8]));
+        assert!(g.slice(x, &[0, 0], &[4, 5], &[1, 1]).is_err());
+        assert!(g.broadcast_in_dim(row, &[0], &[3, 8]).is_err());
+        assert!(g.concatenate(&[x, index], 0).is_err());
+        g.output(window).unwrap();
+        g.output(both).unwrap();
+        let text = g.to_stablehlo("m");
+        for line in [
+            "    %pad0 = stablehlo.constant dense<0xBF800000> : tensor<f32>\n    %0 = \
+             stablehlo.pad %arg0, %pad0, low = [0, 1], high = [5, 2], interior = [0, 0] : \
+             (tensor<3x5xf32>, tensor<f32>) -> tensor<8x8xf32>\n",
+            "    %1 = stablehlo.slice %0 [1:7:2, 0:8:1] : (tensor<8x8xf32>) -> tensor<3x8xf32>\n",
+            "    %2 = stablehlo.broadcast_in_dim %arg1, dims = [1] : (tensor<8xi32>) -> \
+             tensor<3x8xi32>\n",
+            "    %3 = stablehlo.reverse %2, dims = [0, 1] : tensor<3x8xi32>\n",
+            "    %4 = stablehlo.iota dim = 1 : tensor<3x8xi32>\n",
+            "    %5 = stablehlo.concatenate %3, %4, dim = 0 : (tensor<3x8xi32>, tensor<3x8xi32>) \
+             -> tensor<6x8xi32>\n",
+        ] {
+            assert!(text.contains(line), "{line} not in\n{text}");
+        }
     }
 }
