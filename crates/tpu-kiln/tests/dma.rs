@@ -422,3 +422,44 @@ fn a_witness_read_outside_the_region_of_its_wait_is_refused() -> Result {
     assert_eq!(used.line(), line.get(), "{error}");
     Ok(())
 }
+
+#[test]
+fn a_buffer_with_its_semaphore_records_what_the_two_record() -> Result {
+    let apart = build(raw_def("bundle"), |kx, args| {
+        let input = kx.hbm_input::<2, Float>(args, 0)?;
+        let output = kx.hbm_output::<2, Float>(args, 0)?;
+        let mut buffer = kx.scratch_vmem::<2, Float>(args, 0)?;
+        let mut semaphore = kx.dma_semaphore(args, 1)?;
+        let doubled = buffer.fetch(&input.all(), &mut semaphore).load() * 2.0;
+        buffer.store(doubled);
+        buffer.write_back(&output.all(), &mut semaphore);
+        Ok(())
+    })?;
+    let together = build(raw_def("bundle"), |kx, args| {
+        let input = kx.hbm_input::<2, Float>(args, 0)?;
+        let output = kx.hbm_output::<2, Float>(args, 0)?;
+        let mut buffer = kx.dma_buf::<2, Float>(args, 0, 1)?;
+        let doubled = buffer.fetch(&input.all()).load() * 2.0;
+        buffer.store(doubled); // `Deref` to the buffer
+        let _ = buffer.copy_out(&output.all()).wait();
+        Ok(())
+    })?;
+    assert_eq!(mosaic(&apart)?, mosaic(&together)?);
+    Ok(())
+}
+
+#[test]
+fn a_bundle_is_in_flight_as_a_whole() -> Result {
+    let line = std::cell::Cell::new(0);
+    let error = error_of(|kx, args| {
+        let input = kx.hbm_input::<2, Float>(args, 0)?;
+        let mut buffer = kx.dma_buf::<2, Float>(args, 0, 1)?;
+        let _ = buffer.copy_in(&input.all()); // never waited for
+        line.set(line!() + 1);
+        let _ = buffer.load();
+        Ok(())
+    })?;
+    let KilnError::InFlight { location } = &error else { return Err(format!("{error}").into()) };
+    assert_eq!(location.line(), line.get(), "{error}");
+    Ok(())
+}

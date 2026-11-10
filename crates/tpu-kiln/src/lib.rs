@@ -140,7 +140,8 @@ mod tile;
 
 pub use cx::{KilnError, Kx, build, with_builder};
 pub use dma::{
-    Dma, DmaSem, DmaSemGrid, Filled, Hbm, HbmCopy, HbmView, SmemCopy, VmemBuf, VmemCopy, WaitAll,
+    Dma, DmaBuf, DmaSem, DmaSemGrid, Filled, Hbm, HbmCopy, HbmView, SmemCopy, VmemBuf, VmemCopy,
+    WaitAll,
 };
 pub use kind::{
     Arith, CastTo, Data, Dotted, Float, FloatDType, Int, IntDType, Kind, Mask, Signed, Summable,

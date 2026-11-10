@@ -410,6 +410,21 @@ impl<'c> Kx<'c> {
         self.dma_semaphore(args, scratch.index)
     }
 
+    /// Takes a declared scratch buffer and the declared DMA semaphore of its copies, as one
+    /// value.
+    #[track_caller]
+    pub fn open_dma_buf<const D: usize, K: Data>(
+        self,
+        args: &mut Args,
+        buffer: ScratchVmem<D, K>,
+        semaphore: ScratchSem,
+    ) -> Result<crate::DmaBuf<'c, D, K>, KilnError> {
+        Ok(crate::DmaBuf::new(
+            self.open_scratch_vmem(args, buffer)?,
+            self.open_scratch_semaphore(args, semaphore)?,
+        ))
+    }
+
     /// Takes declared slots.
     #[track_caller]
     pub fn open_slots<const D: usize, K: Data>(

@@ -3,8 +3,8 @@
 
 use tpu_kernel::{ContractPrecision, DotOptions, Kernel, KernelError, OperandSpec};
 use tpu_kiln::{
-    Dim, DmaSem, Float, FloatDType, Hbm, Int, IntDType, KilnError, Kx, Mask, Scalar, Tile, VmemBuf,
-    WaitAll, with_builder,
+    Dim, DmaBuf, Float, FloatDType, Hbm, Int, IntDType, KilnError, Kx, Mask, Scalar, Tile, WaitAll,
+    with_builder,
 };
 use tpu_types::spec;
 
@@ -220,10 +220,8 @@ pub(super) struct RowInputs<'c> {
 /// convolution state (`[ROWS, conv_width]` of the activations' type) and
 /// one memory (`f32[memory_rows, 128]`).
 pub(super) struct RowScratch<'c> {
-    pub(super) conv: VmemBuf<'c, 2, Float>,
-    pub(super) memory: VmemBuf<'c, 2, Float>,
-    pub(super) conv_semaphore: DmaSem<'c>,
-    pub(super) memory_semaphore: DmaSem<'c>,
+    pub(super) conv: DmaBuf<'c, 2, Float>,
+    pub(super) memory: DmaBuf<'c, 2, Float>,
 }
 
 /// The scratch of [`RowScratch`], in its order, for `run_scoped`.
@@ -241,10 +239,14 @@ impl<'c> RowScratch<'c> {
     /// The buffers of [`row_scratch`].
     pub(super) fn take(kx: Kx<'c>, scratch: &mut impl TakeScratch) -> Result<Self, KernelError> {
         Ok(Self {
-            conv: kx.wrap_buffer(scratch.vmem(0)?),
-            memory: kx.wrap_buffer(scratch.vmem(1)?),
-            conv_semaphore: kx.wrap_semaphore(scratch.semaphore(2)?),
-            memory_semaphore: kx.wrap_semaphore(scratch.semaphore(3)?),
+            conv: DmaBuf::new(
+                kx.wrap_buffer(scratch.vmem(0)?),
+                kx.wrap_semaphore(scratch.semaphore(2)?),
+            ),
+            memory: DmaBuf::new(
+                kx.wrap_buffer(scratch.vmem(1)?),
+                kx.wrap_semaphore(scratch.semaphore(3)?),
+            ),
         })
     }
 }
@@ -271,12 +273,7 @@ pub(super) fn delta_rows<'c>(
     let rows = loaded[0].dims()[0];
     let (conv_weight, norm) = (inputs.conv_weight, inputs.norm);
     let (a_log, dt_bias) = (inputs.a_log, inputs.dt_bias);
-    let RowScratch {
-        conv: mut conv_buffer,
-        memory: mut memory_buffer,
-        conv_semaphore: mut conv_sem,
-        memory_semaphore: mut memory_sem,
-    } = scratch;
+    let RowScratch { conv: mut conv_buffer, memory: mut memory_buffer } = scratch;
     let out_rows = kx.iota([rows, section], 0);
     let zero = kx.full([rows, section], FloatDType::F32, 0.0);
     kx.for_range(0, slots as i32, zero, |r, out| {
@@ -285,8 +282,8 @@ pub(super) fn delta_rows<'c>(
         let memory_first = (r * memory_rows as i32).multiple_of(ROWS as i32);
         let memory_window = [Dim::ds(memory_first, memory_rows), Dim::All];
         (
-            conv_buffer.copy_in(&conv_hbm.view::<2, _>(conv_window), &mut conv_sem),
-            memory_buffer.copy_in(&memory_hbm.view::<2, _>(memory_window), &mut memory_sem),
+            conv_buffer.copy_in(&conv_hbm.view::<2, _>(conv_window)),
+            memory_buffer.copy_in(&memory_hbm.view::<2, _>(memory_window)),
         )
             .wait();
         let conv_state = conv_buffer.load().cast(FloatDType::F32);
@@ -311,8 +308,8 @@ pub(super) fn delta_rows<'c>(
         let (next, gated) = step_token(
             kx,
             &token,
-            &memory_buffer,
-            &memory_buffer,
+            &*memory_buffer,
+            &*memory_buffer,
             eps,
             heads,
             numerics,
@@ -320,8 +317,8 @@ pub(super) fn delta_rows<'c>(
         );
         conv_buffer.store(next.cast(dtype));
         (
-            conv_buffer.copy_out(&conv_hbm.view::<2, _>(conv_window), &mut conv_sem),
-            memory_buffer.copy_out(&memory_hbm.view::<2, _>(memory_window), &mut memory_sem),
+            conv_buffer.copy_out(&conv_hbm.view::<2, _>(conv_window)),
+            memory_buffer.copy_out(&memory_hbm.view::<2, _>(memory_window)),
         )
             .wait();
         let gated = gated.slice([0, 0], [1, section]).broadcast_to([rows, section]);

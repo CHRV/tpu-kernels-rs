@@ -669,6 +669,93 @@ impl<'b, 'c, const D: usize, K: Data> Filled<'b, 'c, D, K> {
     }
 }
 
+/// A scratch buffer with the semaphore of its DMAs: the copies take no semaphore argument, and
+/// the semaphore cannot serve another buffer. The two are opened as they were apart, from the
+/// same scratch indices, so the kernel records the same operations.
+pub struct DmaBuf<'c, const D: usize, K: Data> {
+    buffer: VmemBuf<'c, D, K>,
+    semaphore: DmaSem<'c>,
+}
+
+impl<'c> Kx<'c> {
+    /// Scratch VMEM buffer `buffer` and scratch DMA semaphore `semaphore`, as one value.
+    #[track_caller]
+    pub fn dma_buf<const D: usize, K: Data>(
+        self,
+        args: &mut Args,
+        buffer: usize,
+        semaphore: usize,
+    ) -> Result<DmaBuf<'c, D, K>, KilnError> {
+        Ok(DmaBuf::new(self.scratch_vmem(args, buffer)?, self.dma_semaphore(args, semaphore)?))
+    }
+}
+
+impl<'c, const D: usize, K: Data> DmaBuf<'c, D, K> {
+    /// Pairs a buffer with the semaphore of its DMAs.
+    pub fn new(buffer: VmemBuf<'c, D, K>, semaphore: DmaSem<'c>) -> Self {
+        DmaBuf { buffer, semaphore }
+    }
+
+    /// The buffer and the semaphore, for a call that takes both.
+    pub fn parts(&mut self) -> (&mut VmemBuf<'c, D, K>, &mut DmaSem<'c>) {
+        (&mut self.buffer, &mut self.semaphore)
+    }
+
+    /// Copies `source` (HBM) into the buffer; both are borrowed until [`Dma::wait`].
+    #[track_caller]
+    pub fn copy_in<'b>(&'b mut self, source: &HbmView<'c, D, K>) -> Dma<'b, 'b, 'c, D, K> {
+        self.buffer.copy_in(source, &mut self.semaphore)
+    }
+
+    /// [`Self::copy_in`] on the queue `options` name.
+    #[track_caller]
+    pub fn copy_in_with<'b>(
+        &'b mut self,
+        source: &HbmView<'c, D, K>,
+        options: DmaOptions,
+    ) -> Dma<'b, 'b, 'c, D, K> {
+        self.buffer.copy_in_with(source, &mut self.semaphore, options)
+    }
+
+    /// Copies the buffer into `target` (HBM); both are borrowed until [`Dma::wait`].
+    #[track_caller]
+    pub fn copy_out<'b>(&'b mut self, target: &HbmView<'c, D, K>) -> Dma<'b, 'b, 'c, D, K> {
+        self.buffer.copy_out(target, &mut self.semaphore)
+    }
+
+    /// [`Self::copy_out`] on the queue `options` name.
+    #[track_caller]
+    pub fn copy_out_with<'b>(
+        &'b mut self,
+        target: &HbmView<'c, D, K>,
+        options: DmaOptions,
+    ) -> Dma<'b, 'b, 'c, D, K> {
+        self.buffer.copy_out_with(target, &mut self.semaphore, options)
+    }
+
+    /// [`VmemBuf::fetch`]: a copy into the buffer and its wait.
+    #[track_caller]
+    pub fn fetch<'b>(&'b mut self, source: &HbmView<'c, D, K>) -> Filled<'b, 'c, D, K> {
+        self.buffer.fetch(source, &mut self.semaphore)
+    }
+
+    /// [`VmemBuf::write_back`]: a copy out of the buffer and its wait.
+    #[track_caller]
+    pub fn write_back<'b>(&'b mut self, target: &HbmView<'c, D, K>) -> Filled<'b, 'c, D, K> {
+        self.buffer.write_back(target, &mut self.semaphore)
+    }
+}
+
+/// Reads and writes of the buffer (`load`, `store`, `load_at`...); the copies are the methods
+/// of [`DmaBuf`] itself.
+impl<'c, const D: usize, K: Data> std::ops::Deref for DmaBuf<'c, D, K> {
+    type Target = VmemBuf<'c, D, K>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.buffer
+    }
+}
+
 /// Tuples of DMAs in flight, waited for in tuple order. The tuple is built in order too, so the
 /// copies start and are waited for in the order they are written, as separate calls would; the
 /// results are given after the last wait.

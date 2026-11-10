@@ -2,7 +2,7 @@
 
 use tpu_kernel::{DotOptions, Kernel, KernelError, OperandSpec, ScratchSpec, VmemBuffer};
 use tpu_kiln::{
-    Dim, DmaSem, Float, FloatDType, Hbm, Int, KilnError, Kx, Mask, Scalar, Smem, Tile as TypedTile,
+    Dim, DmaBuf, Float, FloatDType, Hbm, Int, KilnError, Kx, Mask, Scalar, Smem, Tile as TypedTile,
     VmemBuf, WaitAll, with_builder,
 };
 use tpu_types::spec;
@@ -308,13 +308,13 @@ struct Kept<'c> {
 /// The buffers and semaphores of the DMAs of an attention kernel, which its
 /// loops own: a tile on its way to each cache, and a block of each.
 struct Moved<'c> {
-    k_tile: (VmemBuf<'c, 2, Float>, DmaSem<'c>),
-    v_tile: (VmemBuf<'c, 2, Float>, DmaSem<'c>),
+    k_tile: DmaBuf<'c, 2, Float>,
+    v_tile: DmaBuf<'c, 2, Float>,
     blocks: Blocks<'c>,
 }
 
 /// A block of each cache and the semaphores of their DMAs.
-type Blocks<'c> = (VmemBuf<'c, 2, Float>, DmaSem<'c>, VmemBuf<'c, 2, Float>, DmaSem<'c>);
+type Blocks<'c> = (DmaBuf<'c, 2, Float>, DmaBuf<'c, 2, Float>);
 
 fn take_parts<'c>(
     kx: Kx<'c>,
@@ -338,9 +338,9 @@ fn take_parts<'c>(
     let v_block = buffer(&mut vmem, 3)?;
     let mut semaphore = |i: usize| scratch.semaphore(i).map(|s| kx.wrap_semaphore(s));
     let moved = Moved {
-        k_tile: (k_tile, semaphore(8)?),
-        v_tile: (v_tile, semaphore(9)?),
-        blocks: (k_block, semaphore(10)?, v_block, semaphore(11)?),
+        k_tile: DmaBuf::new(k_tile, semaphore(8)?),
+        v_tile: DmaBuf::new(v_tile, semaphore(9)?),
+        blocks: (DmaBuf::new(k_block, semaphore(10)?), DmaBuf::new(v_block, semaphore(11)?)),
     };
     Ok((kept, moved))
 }
@@ -432,15 +432,15 @@ fn attend_blocks<'c>(
 ) {
     let dtype = numerics.float_dtype();
     let block = CACHE_BLOCK;
-    let (mut k_block, mut k_sem, mut v_block, mut v_sem) = blocks;
+    let (mut k_block, mut v_block) = blocks;
     let (k_cache, v_cache) = &kept.caches;
     let key_columns = kx.iota([c, block], 1);
     kx.for_range(first, last, (), |i, ()| {
         let first = (i * block as i32).multiple_of(block as i32);
         let rows = [Dim::ds(first, block), Dim::All];
         (
-            k_block.copy_in(&k_cache.view::<2, _>(rows), &mut k_sem),
-            v_block.copy_in(&v_cache.view::<2, _>(rows), &mut v_sem),
+            k_block.copy_in(&k_cache.view::<2, _>(rows)),
+            v_block.copy_in(&v_cache.view::<2, _>(rows)),
         )
             .wait();
         let key_block = k_block.load();
@@ -547,7 +547,7 @@ fn write_rows<'c>(
     kx: Kx<'c>,
     cache: &Hbm<'c, 2, Float>,
     rows: TypedTile<'c, 2, Float>,
-    (tile, semaphore): &mut (VmemBuf<'c, 2, Float>, DmaSem<'c>),
+    tile: &mut DmaBuf<'c, 2, Float>,
     (start, count): (Scalar<'c, Int>, Scalar<'c, Int>),
     first_row: Scalar<'c, Int>,
     c: i64,
@@ -572,7 +572,7 @@ fn write_rows<'c>(
     kx.for_range(first, last, (), |i, ()| {
         let block_start = (i * WRITE_BLOCK as i32).multiple_of(WRITE_BLOCK as i32);
         let window = [Dim::ds(block_start, WRITE_BLOCK), Dim::All];
-        tile.fetch(&cache.view::<2, _>(window), semaphore);
+        tile.fetch(&cache.view::<2, _>(window));
         let old = tile.load().cast(FloatDType::F32);
         // Row i of the block is row block_start + i - start + first_row of
         // `rows`.
@@ -590,7 +590,7 @@ fn write_rows<'c>(
         let written = from_start & before_end;
         let updated = written.select(new, old).cast(dtype);
         tile.store(updated);
-        tile.write_back(&cache.view::<2, _>(window), semaphore);
+        tile.write_back(&cache.view::<2, _>(window));
     });
 }
 
