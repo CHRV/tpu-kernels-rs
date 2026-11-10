@@ -47,14 +47,20 @@
 
 use tpu_kernel::DimensionSemantics::{Arbitrary, Parallel};
 use tpu_kernel::{
-    CmpIPredicate, Comparison, ContractPrecision, DType, DotOptions, Grid, IndexMap, Ix, Kernel,
-    KernelBuilder, KernelError, OperandSpec, Pred, Ref, ScratchSpec, SmemRef, Tile,
+    ContractPrecision, DType, DotOptions, Grid, IndexMap, Kernel, KernelError, OperandSpec,
+    ScratchSpec,
 };
 use tpu_types::{TensorSpec, spec};
 
-use tpu_kiln::{Int, KilnError, Kx, Scalar as Sc, Smem, with_builder};
+use tpu_kiln::{
+    Dim, Float, FloatDType, Int, IntDType, KilnError, Kx, Mask, Scalar as Sc, Smem, Tile, Vmem,
+    with_builder,
+};
 
-use super::linear::{INT4_OUTPUT_BLOCK, INT4_PER_WORD, project, sigmoid, silu};
+use super::linear::{
+    INT4_OUTPUT_BLOCK, INT4_PER_WORD, int4_window, nibble, project_tiles, scaled_product,
+    sigmoid_tile, silu_tile,
+};
 use super::{CHUNK_VMEM_LIMIT, Numerics};
 
 /// Rows of a row tile of the dispatch buffer: one `bf16` tile. Each expert's
@@ -223,156 +229,153 @@ pub fn router(routing: Routing) -> Result<Kernel, KernelError> {
         .output(OperandSpec::vmem(spec::s32([2, plan_lanes(routing.tiles())])))
         .output(OperandSpec::vmem(spec::s32([1, lanes])))
         .build(move |b, args| {
-            let logits = b.load(&args.input(0)?)?;
-            let (choices, masked) = choose(b, logits, experts, top_k)?;
-            let weights = choice_weights(b, &choices, masked, normalize)?;
-            let places = place(b, routing, &choices, &weights)?;
+            Ok(with_builder(b, |kx| -> Result<(), KilnError> {
+                let logits = kx.input::<2, Float>(args, 0)?.load();
+                let (choices, masked) = choose(kx, logits, experts, top_k);
+                let weights = choice_weights(&choices, masked, normalize);
+                let places = place(kx, routing, &choices, &weights);
 
-            // Choice `j` in lane `j` of whole lane tiles: narrower `[tokens,
-            // top_k]` tiles came out wrong on a v5e (libtpu 0.0.50).
-            let column = b.iota(&[tokens, LANES], 1)?;
-            let mut ids = b.full(&[tokens, LANES], DType::S32, -1.0)?;
-            let mut picked = b.full(&[tokens, LANES], DType::F32, 0.0)?;
-            for (j, (choice, weight)) in choices.iter().zip(&weights).enumerate() {
-                let wanted = b.splat(j as f64, column)?;
-                let here = b.compare_tiles(column, Comparison::Eq, wanted)?;
-                let index = b.broadcast_to(choice.index, &[tokens, LANES])?;
-                ids = b.select_tiles(here, index, ids)?;
-                let weight = b.broadcast_to(*weight, &[tokens, LANES])?;
-                picked = b.select_tiles(here, weight, picked)?;
-            }
-            b.store(&args.output(0)?, ids)?;
-            b.store(&args.output(1)?, picked)?;
+                // Choice `j` in lane `j` of whole lane tiles: narrower `[tokens, top_k]` tiles
+                // came out wrong on a v5e (libtpu 0.0.50).
+                let column = kx.iota([tokens, LANES], 1);
+                let mut ids = kx.full([tokens, LANES], IntDType::S32, -1.0);
+                let mut picked = kx.full([tokens, LANES], FloatDType::F32, 0.0);
+                for (j, (choice, weight)) in choices.iter().zip(&weights).enumerate() {
+                    let wanted = column.splat(j as f64);
+                    let here = column.eq_tile(wanted);
+                    let index = choice.index.broadcast_to([tokens, LANES]);
+                    ids = here.select(index, ids);
+                    let weight = weight.broadcast_to([tokens, LANES]);
+                    picked = here.select(weight, picked);
+                }
+                kx.output::<2, Int>(args, 0)?.store(ids);
+                kx.output::<2, Float>(args, 1)?.store(picked);
 
-            let (slots, slot_weights) = (args.output(2)?, args.output(3)?);
-            for (j, (slot, weight)) in places.slots.iter().zip(&places.weights).enumerate() {
-                let rows = [Ix::ds((j as i64 * tokens) as i32, tokens), Ix::All];
-                let slot = b.broadcast_to(*slot, &[tokens, LANES])?;
-                b.store(&slots.at(rows), slot)?;
-                let weight = b.broadcast_to(*weight, &[tokens, LANES])?;
-                b.store(&slot_weights.at(rows), weight)?;
-            }
-            b.store(&args.output(4)?, places.plan)?;
-            let counts = b.cast(places.counts, DType::S32)?;
-            b.store(&args.output(5)?, counts)
+                let slots = kx.output::<2, Int>(args, 2)?;
+                let slot_weights = kx.output::<2, Float>(args, 3)?;
+                for (j, (slot, weight)) in places.slots.iter().zip(&places.weights).enumerate() {
+                    let rows = [Dim::ds((j as i64 * tokens) as i32, tokens), Dim::All];
+                    slots.store_at(rows, slot.broadcast_to([tokens, LANES]));
+                    slot_weights.store_at(rows, weight.broadcast_to([tokens, LANES]));
+                }
+                kx.output::<2, Int>(args, 4)?.store(places.plan);
+                kx.output::<2, Int>(args, 5)?.store(places.counts.cast(IntDType::S32));
+                Ok(())
+            })??)
         })
 }
 
 /// One of a token's experts, for every token.
-struct Choice {
+struct Choice<'c> {
     /// Its logit, `f32[tokens, 1]`.
-    logit: Tile,
+    logit: Tile<'c, 2, Float>,
     /// Its index, `s32[tokens, 1]`.
-    index: Tile,
+    index: Tile<'c, 2, Int>,
     /// 1 in its lane, `f32[tokens, lanes]`.
-    onehot: Tile,
+    onehot: Tile<'c, 2, Float>,
 }
 
 /// The `top_k` largest logits of each row of `logits` (`f32[tokens, lanes]`,
 /// lanes from `experts` on ignored), the first lane winning ties, as the
 /// argmax of `pick` does; and the logits with the ignored lanes at `-inf`.
-fn choose(
-    b: &mut KernelBuilder<'_>,
-    logits: Tile,
+fn choose<'c>(
+    kx: Kx<'c>,
+    logits: Tile<'c, 2, Float>,
     experts: i64,
     top_k: i64,
-) -> Result<(Vec<Choice>, Tile), KernelError> {
-    let dims = b.dims(logits);
-    let lane = b.iota(&dims, 1)?;
-    let count = b.splat(experts as f64, lane)?;
-    let real = b.compare_tiles(lane, Comparison::Lt, count)?;
-    let lowest = b.neg_inf(&dims, DType::F32)?;
-    let masked = b.select_tiles(real, logits, lowest)?;
-    let past_end = b.splat(f64::from(i32::MAX), lane)?;
-    let one = b.full(&dims, DType::F32, 1.0)?;
-    let zero = b.full(&dims, DType::F32, 0.0)?;
+) -> (Vec<Choice<'c>>, Tile<'c, 2, Float>) {
+    let dims = logits.dims();
+    let lane = kx.iota(dims, 1);
+    let count = lane.splat(experts as f64);
+    let real = lane.lt(count);
+    let lowest = kx.neg_inf(dims, FloatDType::F32);
+    let masked = real.select(logits, lowest);
+    let past_end = lane.splat(f64::from(i32::MAX));
+    let one = kx.full(dims, FloatDType::F32, 1.0);
+    let zero = kx.full(dims, FloatDType::F32, 0.0);
     let mut left = masked;
     let mut choices = Vec::new();
     for _ in 0..top_k {
-        let logit = b.reduce_max(left, 1)?;
-        let spread = b.broadcast_to(logit, &dims)?;
-        let is_best = b.compare_tiles(left, Comparison::Eq, spread)?;
-        let candidates = b.select_tiles(is_best, lane, past_end)?;
-        let index = b.reduce_min(candidates, 1)?;
-        let spread = b.broadcast_to(index, &dims)?;
-        let chosen = b.compare_tiles(lane, Comparison::Eq, spread)?;
-        left = b.select_tiles(chosen, lowest, left)?;
-        let onehot = b.select_tiles(chosen, one, zero)?;
+        let logit = left.reduce_max(1);
+        let spread = logit.broadcast_to(dims);
+        let is_best = left.eq_tile(spread);
+        let candidates = is_best.select(lane, past_end);
+        let index = candidates.reduce_min(1);
+        let spread = index.broadcast_to(dims);
+        let chosen = lane.eq_tile(spread);
+        left = chosen.select(lowest, left);
+        let onehot = chosen.select(one, zero);
         choices.push(Choice { logit, index, onehot });
     }
-    Ok((choices, masked))
+    (choices, masked)
 }
 
 /// The weight of each choice, `f32[tokens, 1]`: `exp(l_j - l_0)` over the sum
 /// of those of the choices (`normalize`) or of every expert (`masked`, the
 /// logits with `-inf` past the experts).
-fn choice_weights(
-    b: &mut KernelBuilder<'_>,
-    choices: &[Choice],
-    masked: Tile,
+fn choice_weights<'c>(
+    choices: &[Choice<'c>],
+    masked: Tile<'c, 2, Float>,
     normalize: bool,
-) -> Result<Vec<Tile>, KernelError> {
-    let top = choices.first().ok_or_else(|| KernelError::Shape("no expert chosen".into()))?.logit;
-    let mut exps = Vec::with_capacity(choices.len());
-    for choice in choices {
-        let difference = b.sub(choice.logit, top)?;
-        exps.push(b.exp(difference)?);
-    }
+) -> Vec<Tile<'c, 2, Float>> {
+    let Some(first) = choices.first() else {
+        masked.kx().raw::<()>(|_| Err(KernelError::Shape("no expert chosen".into())));
+        return Vec::new();
+    };
+    let top = first.logit;
+    let exps: Vec<_> = choices.iter().map(|choice| (choice.logit - top).exp()).collect();
     let total = if normalize {
         let mut sum = exps[0];
         for &e in &exps[1..] {
-            sum = b.add(sum, e)?;
+            sum += e;
         }
         sum
     } else {
-        let dims = b.dims(masked);
-        let top = b.broadcast_to(top, &dims)?;
-        let difference = b.sub(masked, top)?;
-        let all = b.exp(difference)?;
-        b.reduce_sum(all, 1)?
+        let top = top.broadcast_to(masked.dims());
+        (masked - top).exp().sum(1)
     };
-    exps.iter().map(|&e| b.div(e, total)).collect()
+    exps.iter().map(|&e| e / total).collect()
 }
 
 /// Where the assignments go.
-struct Places {
+struct Places<'c> {
     /// The dispatch row of each choice, `s32[tokens, 1]`, `-1` if dropped.
-    slots: Vec<Tile>,
+    slots: Vec<Tile<'c, 2, Int>>,
     /// Its weight, 0 if dropped.
-    weights: Vec<Tile>,
+    weights: Vec<Tile<'c, 2, Float>>,
     /// The plan, `s32[2, plan_lanes(tiles)]`.
-    plan: Tile,
+    plan: Tile<'c, 2, Int>,
     /// The assignments of each expert, `f32[1, lanes]`.
-    counts: Tile,
+    counts: Tile<'c, 2, Float>,
 }
 
 /// Places the assignments of `choices` in the dispatch buffer of `routing`.
-fn place(
-    b: &mut KernelBuilder<'_>,
+fn place<'c>(
+    kx: Kx<'c>,
     routing: Routing,
-    choices: &[Choice],
-    weights: &[Tile],
-) -> Result<Places, KernelError> {
+    choices: &[Choice<'c>],
+    weights: &[Tile<'c, 2, Float>],
+) -> Places<'c> {
     let (t, lanes) = (routing.tokens, routing.lanes());
     // lower[r, c] = 1 for c < r: the tokens before token r.
-    let rows = b.iota(&[t, t], 0)?;
-    let columns = b.iota(&[t, t], 1)?;
-    let earlier = b.compare_tiles(columns, Comparison::Lt, rows)?;
-    let one = b.full(&[t, t], DType::BF16, 1.0)?;
-    let zero = b.full(&[t, t], DType::BF16, 0.0)?;
-    let lower = b.select_tiles(earlier, one, zero)?;
+    let rows = kx.iota([t, t], 0);
+    let columns = kx.iota([t, t], 1);
+    let earlier = columns.lt(rows);
+    let one = kx.full([t, t], FloatDType::BF16, 1.0);
+    let zero = kx.full([t, t], FloatDType::BF16, 0.0);
+    let lower = earlier.select(one, zero);
     // Assignments of the earlier choices, per expert.
-    let mut before = b.full(&[1, lanes], DType::F32, 0.0)?;
+    let mut before = kx.full([1, lanes], FloatDType::F32, 0.0);
     let mut ranks = Vec::with_capacity(choices.len());
     for choice in choices {
-        let onehot = b.cast(choice.onehot, DType::BF16)?;
-        let within = b.dot(lower, onehot)?;
-        let earlier = b.broadcast_to(before, &[t, lanes])?;
-        let rank = b.add(within, earlier)?;
-        let rank = b.mul(rank, choice.onehot)?;
-        ranks.push(b.reduce_sum(rank, 1)?);
-        let count = b.reduce_sum(choice.onehot, 0)?;
-        before = b.add(before, count)?;
+        let onehot = choice.onehot.cast(FloatDType::BF16);
+        let within = lower.dot(onehot);
+        let earlier = before.broadcast_to([t, lanes]);
+        let rank = within + earlier;
+        let rank = rank * choice.onehot;
+        ranks.push(rank.sum(1));
+        let count = choice.onehot.sum(0);
+        before += count;
     }
     let counts = before;
 
@@ -381,59 +384,59 @@ fn place(
     let tile = MOE_TILE as f64;
     let (starts, ends, used) = match routing.dispatch {
         Dispatch::Sorted => {
-            let up = b.splat(tile - 1.0, counts)?;
-            let tiles = b.add(counts, up)?;
-            let inverse = b.splat(1.0 / tile, tiles)?;
-            let tiles = b.mul(tiles, inverse)?;
+            let up = counts.splat(tile - 1.0);
+            let tiles = counts + up;
+            let inverse = tiles.splat(1.0 / tile);
+            let tiles = tiles * inverse;
             // Truncated: whole tiles, `ceil(count / tile)`.
-            let tiles = b.cast(tiles, DType::S32)?;
-            let tiles = b.cast(tiles, DType::F32)?;
-            let size = b.splat(tile, tiles)?;
-            let padded = b.mul(tiles, size)?;
-            let starts = exclusive_sum(b, padded)?;
-            let ends = b.add(starts, padded)?;
-            let inverse = b.splat(1.0 / tile, ends)?;
-            let ends = b.mul(ends, inverse)?;
+            let tiles = tiles.cast(IntDType::S32);
+            let tiles = tiles.cast(FloatDType::F32);
+            let size = tiles.splat(tile);
+            let padded = tiles * size;
+            let starts = exclusive_sum(kx, padded);
+            let ends = starts + padded;
+            let inverse = ends.splat(1.0 / tile);
+            let ends = ends * inverse;
             (starts, ends, Used::Sum(tiles))
         }
         Dispatch::Capacity(capacity) => {
-            let lane = b.iota(&[1, lanes], 1)?;
-            let lane = b.cast(lane, DType::F32)?;
-            let size = b.splat(capacity as f64, lane)?;
-            let starts = b.mul(lane, size)?;
-            let ends = b.add(starts, size)?;
-            let inverse = b.splat(1.0 / tile, ends)?;
-            let ends = b.mul(ends, inverse)?;
+            let lane = kx.iota([1, lanes], 1);
+            let lane = lane.cast(FloatDType::F32);
+            let size = lane.splat(capacity as f64);
+            let starts = lane * size;
+            let ends = starts + size;
+            let inverse = ends.splat(1.0 / tile);
+            let ends = ends * inverse;
             (starts, ends, Used::Constant(routing.tiles()))
         }
     };
 
-    let starts = b.broadcast_to(starts, &[t, lanes])?;
+    let starts = starts.broadcast_to([t, lanes]);
     let mut slots = Vec::with_capacity(choices.len());
     let mut kept = Vec::with_capacity(choices.len());
     for ((choice, &rank), &weight) in choices.iter().zip(&ranks).zip(weights) {
-        let start = b.mul(choice.onehot, starts)?;
-        let start = b.reduce_sum(start, 1)?;
-        let slot = b.add(start, rank)?;
+        let start = choice.onehot * starts;
+        let start = start.sum(1);
+        let slot = start + rank;
         let (slot, weight) = match routing.dispatch {
             Dispatch::Sorted => (slot, weight),
             Dispatch::Capacity(capacity) => {
-                let limit = b.splat(capacity as f64, rank)?;
-                let fits = b.compare_tiles(rank, Comparison::Lt, limit)?;
-                (b.select_or_literal(fits, slot, -1.0)?, b.select_or_literal(fits, weight, 0.0)?)
+                let limit = rank.splat(capacity as f64);
+                let fits = rank.lt(limit);
+                (fits.select(slot, slot.splat(-1.0)), fits.select(weight, weight.splat(0.0)))
             }
         };
-        slots.push(b.cast(slot, DType::S32)?);
+        slots.push(slot.cast(IntDType::S32));
         kept.push(weight);
     }
-    let plan = plan_tile(b, routing, ends, used)?;
-    Ok(Places { slots, weights: kept, plan, counts })
+    let plan = plan_tile(kx, routing, ends, used);
+    Places { slots, weights: kept, plan, counts }
 }
 
 /// The number of row tiles in use.
-enum Used {
+enum Used<'c> {
     /// The sum of the tiles of each expert (`f32[1, lanes]`).
-    Sum(Tile),
+    Sum(Tile<'c, 2, Float>),
     /// Every tile of the buffer.
     Constant(i64),
 }
@@ -446,119 +449,113 @@ enum Used {
 /// the one-row tile into a `[1, 1]` tile, broadcast to the plan, and the
 /// capacity plan, whose `[1, 1]` tile was a constant, was right
 /// (`moe_check`'s `probe_row_sum` checks that reduction alone).
-fn used_tile(
-    b: &mut KernelBuilder<'_>,
-    used: &Used,
-    rows: i64,
-    width: i64,
-) -> Result<Tile, KernelError> {
+fn used_tile<'c>(kx: Kx<'c>, used: &Used<'c>, rows: i64, width: i64) -> Tile<'c, 2, Float> {
     match *used {
-        Used::Constant(tiles) => b.full(&[rows, width], DType::F32, tiles as f64),
+        Used::Constant(tiles) => kx.full([rows, width], FloatDType::F32, tiles as f64),
         Used::Sum(tiles) => {
-            let lanes = b.dims(tiles)[1];
-            let spread = b.broadcast_to(tiles, &[rows, lanes])?;
-            let ones = b.full(&[lanes, width], DType::F32, 1.0)?;
-            let exact =
-                DotOptions { precision: Some(ContractPrecision::Fp32), ..DotOptions::default() };
-            b.dot_with(spread, ones, exact)
+            let lanes = tiles.dims()[1];
+            let spread = tiles.broadcast_to([rows, lanes]);
+            let ones = kx.full([lanes, width], FloatDType::F32, 1.0);
+            spread.dot_with(ones, exact_product())
         }
     }
 }
 
+/// A product at `f32` precision, exact for the 0/1 and small-integer operands of this module.
+fn exact_product() -> DotOptions {
+    DotOptions { precision: Some(ContractPrecision::Fp32), ..DotOptions::default() }
+}
+
 /// `out[e] = sum of row[e'] for e' < e` for a `f32[1, lanes]` row of
 /// integers, exactly (a product at `f32` precision).
-fn exclusive_sum(b: &mut KernelBuilder<'_>, row: Tile) -> Result<Tile, KernelError> {
-    let lanes = b.dims(row)[1];
-    let from = b.iota(&[lanes, lanes], 0)?;
-    let to = b.iota(&[lanes, lanes], 1)?;
-    let before = b.compare_tiles(from, Comparison::Lt, to)?;
-    let one = b.full(&[lanes, lanes], DType::F32, 1.0)?;
-    let zero = b.full(&[lanes, lanes], DType::F32, 0.0)?;
-    let upper = b.select_tiles(before, one, zero)?;
+fn exclusive_sum<'c>(kx: Kx<'c>, row: Tile<'c, 2, Float>) -> Tile<'c, 2, Float> {
+    let lanes = row.dims()[1];
+    let from = kx.iota([lanes, lanes], 0);
+    let to = kx.iota([lanes, lanes], 1);
+    let before = from.lt(to);
+    let one = kx.full([lanes, lanes], FloatDType::F32, 1.0);
+    let zero = kx.full([lanes, lanes], FloatDType::F32, 0.0);
+    let upper = before.select(one, zero);
     // Eight rows: a whole sublane tile for the MXU.
-    let rows = b.broadcast_to(row, &[8, lanes])?;
-    let exact = DotOptions { precision: Some(ContractPrecision::Fp32), ..DotOptions::default() };
-    let sums = b.dot_with(rows, upper, exact)?;
-    b.slice(sums, &[0, 0], &[1, lanes])
+    let rows = row.broadcast_to([8, lanes]);
+    let sums = rows.dot_with(upper, exact_product());
+    sums.slice([0, 0], [1, lanes])
 }
 
 /// The plan of the router's buffer: step `i` is tile `i`, whose expert is
 /// the number of experts whose tiles end at or before it (`ends`,
 /// `f32[1, lanes]`), counted at the last tile in use for the steps after it
 /// (so that they keep its weights); the tiles in use in the last lane.
-fn plan_tile(
-    b: &mut KernelBuilder<'_>,
+fn plan_tile<'c>(
+    kx: Kx<'c>,
     routing: Routing,
-    ends: Tile,
-    used: Used,
-) -> Result<Tile, KernelError> {
+    ends: Tile<'c, 2, Float>,
+    used: Used<'c>,
+) -> Tile<'c, 2, Int> {
     let (lanes, width) = (routing.lanes(), plan_lanes(routing.tiles()));
-    let ends = b.cast(ends, DType::S32)?;
+    let ends = ends.cast(IntDType::S32);
     // Steps on the sublanes, experts on the lanes.
-    let total = used_tile(b, &used, width, lanes)?;
-    let one = b.full(&[width, lanes], DType::F32, 1.0)?;
-    let last = b.sub(total, one)?;
-    let last = b.cast(last, DType::S32)?;
-    let step = b.iota(&[width, lanes], 0)?;
-    let step = b.min(step, last)?;
-    let ends = b.broadcast_to(ends, &[width, lanes])?;
-    let done = b.compare_tiles(ends, Comparison::Le, step)?;
-    let lane = b.iota(&[width, lanes], 1)?;
-    let count = b.splat(routing.experts as f64, lane)?;
-    let real = b.compare_tiles(lane, Comparison::Lt, count)?;
-    let done = b.mask_and(done, real)?;
-    let one = b.full(&[width, lanes], DType::BF16, 1.0)?;
-    let zero = b.full(&[width, lanes], DType::BF16, 0.0)?;
-    let done = b.select_tiles(done, one, zero)?;
+    let total = used_tile(kx, &used, width, lanes);
+    let one = kx.full([width, lanes], FloatDType::F32, 1.0);
+    let last = (total - one).cast(IntDType::S32);
+    let step = kx.iota([width, lanes], 0);
+    let step = step.min(last);
+    let ends = ends.broadcast_to([width, lanes]);
+    let done = ends.le(step);
+    let lane = kx.iota([width, lanes], 1);
+    let count = lane.splat(routing.experts as f64);
+    let real = lane.lt(count);
+    let done = done & real;
+    let one = kx.full([width, lanes], FloatDType::BF16, 1.0);
+    let zero = kx.full([width, lanes], FloatDType::BF16, 0.0);
+    let done = done.select(one, zero);
     // Summed over the lanes into a row, steps on the lanes: `ones @ done.T`.
-    let ones = b.full(&[8, lanes], DType::BF16, 1.0)?;
+    let ones = kx.full([8, lanes], FloatDType::BF16, 1.0);
     let by_rows = DotOptions { transpose_rhs: true, ..DotOptions::default() };
-    let experts = b.dot_with(ones, done, by_rows)?;
-    let experts = b.cast(experts, DType::S32)?;
-    let lane = b.iota(&[8, width], 1)?;
-    let last_lane = b.splat((width - 1) as f64, lane)?;
-    let is_count = b.compare_tiles(lane, Comparison::Eq, last_lane)?;
-    let used = used_tile(b, &used, 8, width)?;
-    let used = b.cast(used, DType::S32)?;
-    let tiles = b.select_tiles(is_count, used, lane)?;
-    let row = b.iota(&[8, width], 0)?;
-    let first_row = b.full(&[8, width], DType::S32, 0.0)?;
-    let first = b.compare_tiles(row, Comparison::Eq, first_row)?;
-    let plan = b.select_tiles(first, tiles, experts)?;
-    b.slice(plan, &[0, 0], &[2, width])
+    let experts = ones.dot_with(done, by_rows).cast(IntDType::S32);
+    let lane = kx.iota([8, width], 1);
+    let last_lane = lane.splat((width - 1) as f64);
+    let is_count = lane.eq_tile(last_lane);
+    let used = used_tile(kx, &used, 8, width).cast(IntDType::S32);
+    let tiles = is_count.select(used, lane);
+    let row = kx.iota([8, width], 0);
+    let first_row = kx.full([8, width], IntDType::S32, 0.0);
+    let first = row.eq_tile(first_row);
+    let plan = first.select(tiles, experts);
+    plan.slice([0, 0], [2, width])
 }
 
 /// For the [`BLOCK_ROWS`] dispatch rows of the current grid step,
 /// `f32[tokens, 128]`: lane `c` of row `t` is 1 (or the assignment's weight,
 /// with `weights`) when one of token `t`'s assignments goes to row `c` of the
 /// block. `slots` and `weights` are the router's outputs 2 and 3.
-fn selection(
-    b: &mut KernelBuilder<'_>,
-    slots: &Ref,
-    weights: Option<&Ref>,
+fn selection<'c>(
+    kx: Kx<'c>,
+    slots: &Vmem<'c, 2, Int>,
+    weights: Option<&Vmem<'c, 2, Float>>,
     tokens: i64,
     top_k: i64,
-) -> Result<Tile, KernelError> {
-    let block = b.program_id(0)?;
-    let first = b.imul(block, BLOCK_ROWS as i32);
-    let lane = b.iota(&[tokens, LANES], 1)?;
-    let first = b.broadcast(first, lane)?;
-    let row = b.add(lane, first)?;
-    let one = b.full(&[tokens, LANES], DType::F32, 1.0)?;
-    let zero = b.full(&[tokens, LANES], DType::F32, 0.0)?;
+) -> Tile<'c, 2, Float> {
+    let block = kx.program_id(0);
+    let first = block * BLOCK_ROWS as i32;
+    let lane = kx.iota([tokens, LANES], 1);
+    let first = first.broadcast_like(lane);
+    let row = lane + first;
+    let one = kx.full([tokens, LANES], FloatDType::F32, 1.0);
+    let zero = kx.full([tokens, LANES], FloatDType::F32, 0.0);
     let mut sum = zero;
     for j in 0..top_k {
-        let window = [Ix::ds((j * tokens) as i32, tokens), Ix::All];
-        let slot = b.load(&slots.at(window))?;
-        let hit = b.compare_tiles(slot, Comparison::Eq, row)?;
+        let window = [Dim::ds((j * tokens) as i32, tokens), Dim::All];
+        let slot = slots.load_at(window);
+        let hit = slot.eq_tile(row);
         let value = match weights {
-            Some(weights) => b.load(&weights.at(window))?,
+            Some(weights) => weights.load_at(window),
             None => one,
         };
-        let picked = b.select_tiles(hit, value, zero)?;
-        sum = b.add(sum, picked)?;
+        let picked = hit.select(value, zero);
+        sum += picked;
     }
-    Ok(sum)
+    sum
 }
 
 fn row_blocks() -> IndexMap {
@@ -586,17 +583,15 @@ pub fn dispatch(routing: Routing, hidden: i64, numerics: Numerics) -> Result<Ker
         ))
         .vmem_limit(CHUNK_VMEM_LIMIT)
         .build(move |b, args| {
-            let picks = selection(b, &args.input(1)?, None, tokens, top_k)?;
-            let x = b.load(&args.input(0)?)?;
-            let x = b.cast(x, DType::F32)?;
-            let gather = DotOptions {
-                transpose_lhs: true,
-                precision: Some(ContractPrecision::Fp32),
-                ..DotOptions::default()
-            };
-            let rows = b.dot_with(picks, x, gather)?;
-            let rows = b.cast(rows, numerics.dtype())?;
-            b.store(&args.output(0)?, rows)
+            Ok(with_builder(b, |kx| -> Result<(), KilnError> {
+                let slots = kx.input::<2, Int>(args, 1)?;
+                let picks = selection(kx, &slots, None, tokens, top_k);
+                let x = kx.input::<2, Float>(args, 0)?.load().cast(FloatDType::F32);
+                let gather = DotOptions { transpose_lhs: true, ..exact_product() };
+                let rows = picks.dot_with(x, gather).cast(numerics.float_dtype());
+                kx.output::<2, Float>(args, 0)?.store(rows);
+                Ok(())
+            })??)
         })
 }
 
@@ -649,55 +644,51 @@ pub fn combine(
         .scratch(ScratchSpec::Vmem(spec::f32([tokens, hidden])))
         .vmem_limit(CHUNK_VMEM_LIMIT)
         .build(move |b, args| {
-            let step = b.program_id(0)?;
-            let total = args.take_vmem(0)?;
-            let is_first = b.eq(step, 0);
-            b.when(is_first, |b| {
-                let zero = b.zeros_like(&total)?;
-                b.store(&total, zero)
-            })?;
-            let slot_weights = args.input(2)?;
-            let weights = selection(b, &args.input(1)?, Some(&slot_weights), tokens, top_k)?;
-            let y = b.load(&args.input(0)?)?;
-            let exact =
-                DotOptions { precision: Some(ContractPrecision::Fp32), ..DotOptions::default() };
-            let part = b.dot_with(weights, y, exact)?;
-            let sum = b.load(&total)?;
-            let sum = b.add(sum, part)?;
-            b.store(&total, sum)?;
+            Ok(with_builder(b, |kx| -> Result<(), KilnError> {
+                let step = kx.program_id(0);
+                let total = kx.scratch_vmem::<2, Float>(args, 0)?;
+                let is_first = step.eq_scalar(kx.int(0));
+                kx.when(is_first, || total.store(total.zeros()));
+                let slots = kx.input::<2, Int>(args, 1)?;
+                let slot_weights = kx.input::<2, Float>(args, 2)?;
+                let weights = selection(kx, &slots, Some(&slot_weights), tokens, top_k);
+                let y = kx.input::<2, Float>(args, 0)?.load();
+                let part = weights.dot_with(y, exact_product());
+                let sum = total.load() + part;
+                total.store(sum);
 
-            let shared = if options.shared { Some((args.input(3)?, args.input(4)?)) } else { None };
-            let residual = match (options.residual, options.shared) {
-                (true, true) => Some(args.input(5)?),
-                (true, false) => Some(args.input(3)?),
-                (false, _) => None,
-            };
-            let out = args.output(0)?;
-            let is_last = b.eq(step, (steps - 1) as i32);
-            b.when(is_last, |b| {
-                let mut y = sum;
-                if let Some((shared, gate)) = shared {
-                    let gate = b.load(&gate)?;
-                    let lane = b.iota(&[tokens, LANES], 1)?;
-                    let first = b.full(&[tokens, LANES], DType::S32, 0.0)?;
-                    let is_logit = b.compare_tiles(lane, Comparison::Eq, first)?;
-                    let gate = b.select_or_literal(is_logit, gate, 0.0)?;
-                    let gate = b.reduce_sum(gate, 1)?;
-                    let gate = sigmoid(b, gate)?;
-                    let gate = b.broadcast_to(gate, &[tokens, hidden])?;
-                    let shared = b.load(&shared)?;
-                    let shared = b.cast(shared, DType::F32)?;
-                    let shared = b.mul(shared, gate)?;
-                    y = b.add(y, shared)?;
-                }
-                if let Some(residual) = residual {
-                    let residual = b.load(&residual)?;
-                    let residual = b.cast(residual, DType::F32)?;
-                    y = b.add(y, residual)?;
-                }
-                let y = b.cast(y, numerics.dtype())?;
-                b.store(&out, y)
-            })
+                let shared = if options.shared {
+                    Some((kx.input::<2, Float>(args, 3)?, kx.input::<2, Float>(args, 4)?))
+                } else {
+                    None
+                };
+                let residual = match (options.residual, options.shared) {
+                    (true, true) => Some(kx.input::<2, Float>(args, 5)?),
+                    (true, false) => Some(kx.input::<2, Float>(args, 3)?),
+                    (false, _) => None,
+                };
+                let out = kx.output::<2, Float>(args, 0)?;
+                let is_last = step.eq_scalar(kx.int((steps - 1) as i32));
+                kx.when(is_last, || {
+                    let mut y = sum;
+                    if let Some((shared, gate)) = shared {
+                        let gate = gate.load();
+                        let lane = kx.iota([tokens, LANES], 1);
+                        let first = kx.full([tokens, LANES], IntDType::S32, 0.0);
+                        let is_logit = lane.eq_tile(first);
+                        let gate = is_logit.select(gate, gate.splat(0.0));
+                        let gate = sigmoid_tile(gate.sum(1));
+                        let gate = gate.broadcast_to([tokens, hidden]);
+                        let shared = shared.load().cast(FloatDType::F32);
+                        y += shared * gate;
+                    }
+                    if let Some(residual) = residual {
+                        y += residual.load().cast(FloatDType::F32);
+                    }
+                    out.store(y.cast(numerics.float_dtype()));
+                });
+                Ok(())
+            })??)
         })
 }
 
@@ -751,10 +742,10 @@ fn tile_block(columns: bool) -> IndexMap {
 }
 
 /// Whether the current step computes (`step < plan[0, width - 1]`).
-fn in_use(b: &mut KernelBuilder<'_>, plan: &SmemRef, width: i64) -> Result<Pred, KernelError> {
-    let step = b.program_id(1)?;
-    let used = b.smem_load(plan, &[0.into(), ((width - 1) as i32).into()])?;
-    Ok(b.compare(step, CmpIPredicate::Slt, used))
+fn in_use<'c>(kx: Kx<'c>, plan: &Smem<'c, 2, Int>, width: i64) -> Sc<'c, Mask> {
+    let step = kx.program_id(1);
+    let used = plan.load([0.into(), ((width - 1) as i32).into()]);
+    step.lt(used)
 }
 
 fn check_rows(rows: i64, experts: i64) -> Result<(), KernelError> {
@@ -827,7 +818,6 @@ pub fn ragged_dot(
             (INT4_OUTPUT_BLOCK, vec![packed, scales])
         }
     };
-    let count = weights.len();
     let mut builder = Kernel::builder("moe_ragged_dot")
         .grid(Grid::new([n / bn, tiles]).semantics([Parallel, Arbitrary]))
         .scalar_prefetch(spec::s32([2, width]))
@@ -838,31 +828,27 @@ pub fn ragged_dot(
     builder
         .output(OperandSpec::blocked(spec::f32([rows, n]), [MOE_TILE, bn], tile_block(true)))
         .build(move |b, args| {
-            let x = args.input(0)?;
-            let operands = (1..=count).map(|i| args.input(i)).collect::<Result<Vec<Ref>, _>>()?;
-            let out = args.output(0)?;
-            let active = in_use(b, &args.prefetch(0)?, width)?;
-            b.when_else(
-                active,
-                |b| {
-                    let x = b.load(&x)?;
-                    let y = match (format, operands.as_slice()) {
-                        (ExpertFormat::Bf16, [w]) => {
-                            let w = b.load(&w.at([Ix::at(0)]))?;
-                            project(b, x, w)?
-                        }
-                        (ExpertFormat::Int4 { group, .. }, [packed, scales]) => {
-                            project_int4_outputs(b, x, packed, scales, group)?
-                        }
-                        _ => return Err(KernelError::Operand("weights of another format".into())),
-                    };
-                    b.store(&out, y)
-                },
-                |b| {
-                    let zero = b.full(&[MOE_TILE, bn], DType::F32, 0.0)?;
-                    b.store(&out, zero)
-                },
-            )
+            Ok(with_builder(b, |kx| -> Result<(), KilnError> {
+                let x = kx.input::<2, Float>(args, 0)?;
+                let matrix = Matrix::open(kx, args, 1, format)?;
+                let out = kx.output::<2, Float>(args, 0)?;
+                let active = in_use(kx, &kx.prefetch::<2, Int>(args, 0)?, width);
+                kx.when_else(
+                    active,
+                    || {
+                        let x = x.load();
+                        let y = match matrix {
+                            Matrix::Dense(w) => project_tiles(x, w.load_at([Dim::at(0)])),
+                            Matrix::Int4 { packed, scales, group } => {
+                                project_int4_outputs(kx, x, &packed, &scales, group)
+                            }
+                        };
+                        out.store(y);
+                    },
+                    || out.store(kx.full([MOE_TILE, bn], FloatDType::F32, 0.0)),
+                );
+                Ok(())
+            })??)
         })
 }
 
@@ -919,55 +905,65 @@ pub fn ragged_swiglu(
     builder
         .output(OperandSpec::blocked(numerics.spec([rows, n]), [MOE_TILE, bn], tile_block(true)))
         .build(move |b, args| {
-            let x = args.input(0)?;
-            let operands =
-                (1..=2 * per_matrix).map(|i| args.input(i)).collect::<Result<Vec<Ref>, _>>()?;
-            let (gate, up) = operands.split_at(per_matrix);
-            let out = args.output(0)?;
-            let active = in_use(b, &args.prefetch(0)?, width)?;
-            b.when_else(
-                active,
-                |b| {
-                    let x = b.load(&x)?;
-                    let gate = project_expert(b, x, format, gate)?;
-                    let up = project_expert(b, x, format, up)?;
-                    let gate = silu(b, gate)?;
-                    let y = b.mul(gate, up)?;
-                    let y = b.cast(y, numerics.dtype())?;
-                    b.store(&out, y)
-                },
-                |b| {
-                    let zero = b.full(&[MOE_TILE, bn], numerics.dtype(), 0.0)?;
-                    b.store(&out, zero)
-                },
-            )
+            Ok(with_builder(b, |kx| -> Result<(), KilnError> {
+                let x = kx.input::<2, Float>(args, 0)?;
+                let gate = Matrix::open(kx, args, 1, format)?;
+                let up = Matrix::open(kx, args, 1 + per_matrix, format)?;
+                let out = kx.output::<2, Float>(args, 0)?;
+                let active = in_use(kx, &kx.prefetch::<2, Int>(args, 0)?, width);
+                kx.when_else(
+                    active,
+                    || {
+                        let x = x.load();
+                        let gate = gate.project_inputs(kx, x);
+                        let up = up.project_inputs(kx, x);
+                        let y = silu_tile(gate) * up;
+                        out.store(y.cast(numerics.float_dtype()));
+                    },
+                    || out.store(kx.full([MOE_TILE, bn], numerics.float_dtype(), 0.0)),
+                );
+                Ok(())
+            })??)
         })
 }
 
-/// `x @ w.T` for the block of one expert's matrix in `operands` (`bf16`, or
-/// int4 packed by inputs), in `f32`.
-fn project_expert(
-    b: &mut KernelBuilder<'_>,
-    x: Tile,
-    format: ExpertFormat,
-    operands: &[Ref],
-) -> Result<Tile, KernelError> {
-    match (format, operands) {
-        (ExpertFormat::Bf16, [w]) => {
-            let w = b.load(&w.at([Ix::at(0)]))?;
-            project(b, x, w)
-        }
-        (ExpertFormat::Int4 { group, .. }, [packed, scales]) => {
-            project_int4_inputs(b, x, packed, scales, group)
-        }
-        _ => Err(KernelError::Operand("weights of another format".into())),
-    }
+/// The block of one expert's matrix, as the operands of a grouped product hold it.
+#[derive(Clone, Copy)]
+enum Matrix<'c> {
+    /// `bf16[1, n, k]` weights.
+    Dense(Vmem<'c, 2, Float>),
+    /// Int4 weights: `packed` `s32[1, ..]` and `scales` `[1, k / group, ..]`.
+    Int4 { packed: Vmem<'c, 2, Int>, scales: Vmem<'c, 2, Float>, group: i64 },
 }
 
-/// Rows of `k` an int4 product unpacks at a time: a lane tile, or a group
-/// when groups are larger (as in `linear.rs`).
-fn int4_window(group: i64) -> i64 {
-    group.max(128)
+impl<'c> Matrix<'c> {
+    /// The matrix whose operands start at input `first`. The blocks keep the expert's dimension
+    /// (size 1), which loads drop: the operands are typed by what a load gives.
+    fn open(
+        kx: Kx<'c>,
+        args: &tpu_kernel::Args,
+        first: usize,
+        format: ExpertFormat,
+    ) -> Result<Self, KilnError> {
+        Ok(match format {
+            ExpertFormat::Bf16 => Matrix::Dense(kx.input(args, first)?),
+            ExpertFormat::Int4 { group, .. } => Matrix::Int4 {
+                packed: kx.input(args, first)?,
+                scales: kx.input(args, first + 1)?,
+                group,
+            },
+        })
+    }
+
+    /// `x @ w.T` for a matrix packed by inputs (or dense), in `f32`.
+    fn project_inputs(self, kx: Kx<'c>, x: Tile<'c, 2, Float>) -> Tile<'c, 2, Float> {
+        match self {
+            Matrix::Dense(w) => project_tiles(x, w.load_at([Dim::at(0)])),
+            Matrix::Int4 { packed, scales, group } => {
+                project_int4_inputs(kx, x, &packed, &scales, group)
+            }
+        }
+    }
 }
 
 fn check_int4_inputs(k: i64, group: i64) -> Result<(), KernelError> {
@@ -1006,121 +1002,85 @@ fn int4_block_width(n: i64, k: i64) -> Result<i64, KernelError> {
         .ok_or_else(|| KernelError::Shape(format!("no int4 block for {n} outputs of {k} inputs")))
 }
 
-/// The signed 4-bit value in bits `4j..4j + 4` of each word, as `f32`: a
-/// shift left, then an arithmetic shift right.
-fn nibble(b: &mut KernelBuilder<'_>, words: Tile, j: i64) -> Result<Tile, KernelError> {
-    let up = b.splat((28 - 4 * j) as f64, words)?;
-    let down = b.splat(28.0, words)?;
-    let raised = b.shift_left(words, up)?;
-    let weights = b.shift_right(raised, down)?;
-    b.cast(weights, DType::F32)
-}
-
 /// `x @ w` for the block of an expert's int4 matrix packed by inputs
 /// (`packed` `s32[1, k / 8, block]`, `scales` `[1, k / group, block]`), a
 /// window of inputs at a time, as `linear_int4` does it.
-fn project_int4_inputs(
-    b: &mut KernelBuilder<'_>,
-    x: Tile,
-    packed: &Ref,
-    scales: &Ref,
+fn project_int4_inputs<'c>(
+    kx: Kx<'c>,
+    x: Tile<'c, 2, Float>,
+    packed: &Vmem<'c, 2, Int>,
+    scales: &Vmem<'c, 2, Float>,
     group: i64,
-) -> Result<Tile, KernelError> {
-    let x = b.cast(x, DType::BF16)?;
-    let (rows, k) = (b.dims(x)[0], b.dims(x)[1]);
+) -> Tile<'c, 2, Float> {
+    let x = x.cast(FloatDType::BF16);
+    let [rows, k] = x.dims();
     let slice = k / INT4_PER_WORD;
     let window = int4_window(group);
     let groups = window / group;
     let mut acc = None;
     for t in 0..slice / window {
-        let rows_of_words = [Ix::at(0), Ix::ds((t * window) as i32, window), Ix::All];
-        let words = b.load(&packed.at(rows_of_words))?;
+        let rows_of_words = [Dim::at(0), Dim::ds((t * window) as i32, window), Dim::All];
+        let words = packed.load_at(rows_of_words);
         for j in 0..INT4_PER_WORD {
-            let weights = nibble(b, words, j)?;
+            let weights = nibble(words, j);
             let first = j * slice + t * window;
-            let rows_of_scales = [Ix::at(0), Ix::ds((first / group) as i32, groups), Ix::All];
-            let window_scales = b.load(&scales.at(rows_of_scales))?;
-            let window_scales = b.cast(window_scales, DType::F32)?;
-            let part = b.slice(x, &[0, first], &[rows, window])?;
-            let product = scaled_product(b, part, weights, window_scales, group)?;
+            let rows_of_scales = [Dim::at(0), Dim::ds((first / group) as i32, groups), Dim::All];
+            let window_scales = scales.load_at(rows_of_scales).cast(FloatDType::F32);
+            let part = x.slice([0, first], [rows, window]);
+            let product = scaled_product(kx, part, weights, window_scales, group);
             acc = Some(match acc {
-                Some(acc) => b.add(acc, product)?,
+                Some(acc) => acc + product,
                 None => product,
             });
         }
     }
-    acc.ok_or_else(|| KernelError::Shape("an int4 product with no inputs".to_owned()))
+    acc.unwrap_or_else(|| {
+        kx.raw::<()>(|_| Err(KernelError::Shape("an int4 product with no inputs".to_owned())));
+        x
+    })
 }
 
 /// `x @ w` for the [`INT4_OUTPUT_BLOCK`] outputs of an expert's int4 matrix
 /// packed by outputs (`packed` `s32[1, k, 128]`, `scales` `[1, k / group,
 /// 1024]`), eight accumulators of 128 outputs, as `linear_int4_partial`
 /// does it.
-fn project_int4_outputs(
-    b: &mut KernelBuilder<'_>,
-    x: Tile,
-    packed: &Ref,
-    scales: &Ref,
+fn project_int4_outputs<'c>(
+    kx: Kx<'c>,
+    x: Tile<'c, 2, Float>,
+    packed: &Vmem<'c, 2, Int>,
+    scales: &Vmem<'c, 2, Float>,
     group: i64,
-) -> Result<Tile, KernelError> {
-    let x = b.cast(x, DType::BF16)?;
-    let (rows, k) = (b.dims(x)[0], b.dims(x)[1]);
+) -> Tile<'c, 2, Float> {
+    let x = x.cast(FloatDType::BF16);
+    let [rows, k] = x.dims();
     let window = int4_window(group);
     let groups = window / group;
-    let mut acc: Vec<Option<Tile>> = vec![None; INT4_PER_WORD as usize];
+    let mut acc: Vec<Option<Tile<'c, 2, Float>>> = vec![None; INT4_PER_WORD as usize];
     for t in 0..k / window {
-        let rows_of_words = [Ix::at(0), Ix::ds((t * window) as i32, window), Ix::All];
-        let words = b.load(&packed.at(rows_of_words))?;
-        let rows_of_scales = [Ix::at(0), Ix::ds((t * window / group) as i32, groups), Ix::All];
-        let window_scales = b.load(&scales.at(rows_of_scales))?;
-        let window_scales = b.cast(window_scales, DType::F32)?;
-        let part = b.slice(x, &[0, t * window], &[rows, window])?;
+        let rows_of_words = [Dim::at(0), Dim::ds((t * window) as i32, window), Dim::All];
+        let words = packed.load_at(rows_of_words);
+        let rows_of_scales = [Dim::at(0), Dim::ds((t * window / group) as i32, groups), Dim::All];
+        let window_scales = scales.load_at(rows_of_scales).cast(FloatDType::F32);
+        let part = x.slice([0, t * window], [rows, window]);
         for (j, acc) in acc.iter_mut().enumerate() {
             let j = j as i64;
-            let weights = nibble(b, words, j)?;
-            let these = b.slice(window_scales, &[0, j * LANES], &[groups, LANES])?;
-            let product = scaled_product(b, part, weights, these, group)?;
+            let weights = nibble(words, j);
+            let these = window_scales.slice([0, j * LANES], [groups, LANES]);
+            let product = scaled_product(kx, part, weights, these, group);
             *acc = Some(match *acc {
-                Some(sum) => b.add(sum, product)?,
+                Some(sum) => sum + product,
                 None => product,
             });
         }
     }
-    let parts = acc
-        .into_iter()
-        .collect::<Option<Vec<Tile>>>()
-        .ok_or_else(|| KernelError::Shape("an int4 product with no inputs".to_owned()))?;
-    b.concatenate(&parts, 1)
-}
-
-/// `part @ (weights * scales)` for one window of int4 `weights` (as in
-/// `linear.rs`): with one group per window the integers go to the MXU as
-/// they are and the scales multiply the product; smaller groups scale each
-/// weight, rounded to `bf16`.
-fn scaled_product(
-    b: &mut KernelBuilder<'_>,
-    part: Tile,
-    weights: Tile,
-    scales: Tile,
-    group: i64,
-) -> Result<Tile, KernelError> {
-    let (rows, width) = (b.dims(part)[0], b.dims(weights)[1]);
-    let groups = b.dims(scales)[0];
-    if groups == 1 {
-        let weights = b.cast(weights, DType::BF16)?;
-        let product = b.dot(part, weights)?;
-        let scales = b.broadcast_to(scales, &[rows, width])?;
-        return b.mul(product, scales);
+    let parts: Option<Vec<Tile<'c, 2, Float>>> = acc.into_iter().collect();
+    match parts {
+        Some(parts) => kx.concat(&parts, 1),
+        None => {
+            kx.raw::<()>(|_| Err(KernelError::Shape("an int4 product with no inputs".to_owned())));
+            x
+        }
     }
-    let mut spread = Vec::new();
-    for g in 0..groups {
-        let row = b.slice(scales, &[g, 0], &[1, width])?;
-        spread.push(b.broadcast_to(row, &[group, width])?);
-    }
-    let spread = b.concatenate(&spread, 0)?;
-    let weights = b.mul(weights, spread)?;
-    let weights = b.cast(weights, DType::BF16)?;
-    b.dot(part, weights)
 }
 
 /// The plan of the buffer a core receives from a dense all-to-all of

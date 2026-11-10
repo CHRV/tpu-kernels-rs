@@ -1,13 +1,8 @@
 //! Matrix products with a weight matrix in `[out, in]` layout.
 
 use tpu_kernel::DimensionSemantics::Parallel;
-use tpu_kernel::{
-    ContractPrecision, DType, DotOptions, Grid, IndexMap, Ix, Kernel, KernelBuilder, KernelError,
-    Tile as RawTile,
-};
-use tpu_kiln::{
-    Float, FloatDType, In, Int, IntDType, Kx, Signature, Spec, Tile, Vmem, lift1, lift2,
-};
+use tpu_kernel::{ContractPrecision, DType, DotOptions, Grid, IndexMap, Ix, Kernel, KernelError};
+use tpu_kiln::{Float, FloatDType, In, Int, IntDType, Kx, Signature, Spec, Tile, Vmem};
 
 use super::Numerics;
 
@@ -326,7 +321,7 @@ fn int4_block_width(n: i64, k: i64) -> Result<i64, KernelError> {
 
 /// Rows of `k` an int4 product unpacks at a time: a lane tile, or a group
 /// when groups are larger.
-fn int4_window(group: i64) -> i64 {
+pub(super) fn int4_window(group: i64) -> i64 {
     group.max(128)
 }
 
@@ -435,7 +430,7 @@ fn project_int4_with<'c>(
 
 /// The signed 4-bit value in bits `4j..4j + 4` of each word, as `f32`: a shift left, then
 /// an arithmetic shift right.
-fn nibble<'c>(words: Tile<'c, 2, Int>, j: i64) -> Tile<'c, 2, Float> {
+pub(super) fn nibble<'c>(words: Tile<'c, 2, Int>, j: i64) -> Tile<'c, 2, Float> {
     let up = words.splat((28 - 4 * j) as f64);
     let down = words.splat(28.0);
     ((words << up) >> down).cast(FloatDType::F32)
@@ -447,7 +442,7 @@ fn nibble<'c>(words: Tile<'c, 2, Int>, j: i64) -> Tile<'c, 2, Float> {
 /// (groups of 128 or more), the integers go to the MXU as they are (exact in
 /// `bf16`) and the scales multiply the product, `rows` values per column
 /// instead of `window`; smaller groups scale each weight, rounded to `bf16`.
-fn scaled_product<'c>(
+pub(super) fn scaled_product<'c>(
     kx: Kx<'c>,
     part: Tile<'c, 2, Float>,
     weights: Tile<'c, 2, Float>,
@@ -699,25 +694,6 @@ pub(super) fn sigmoid_tile<const D: usize>(x: Tile<'_, D, Float>) -> Tile<'_, D,
     let one = x.splat(1.0);
     let denominator = one + exp;
     one / denominator
-}
-
-/// [`project_tiles`] for code that holds `tpu-kernel` tiles.
-pub(super) fn project(
-    b: &mut KernelBuilder<'_>,
-    x: RawTile,
-    w: RawTile,
-) -> Result<RawTile, KernelError> {
-    lift2::<2, Float>(b, x, w, project_tiles)
-}
-
-/// `x * sigmoid(x)`.
-pub(crate) fn silu(b: &mut KernelBuilder<'_>, x: RawTile) -> Result<RawTile, KernelError> {
-    lift1::<2, Float>(b, x, silu_tile)
-}
-
-/// `1 / (1 + exp(-x))`.
-pub(crate) fn sigmoid(b: &mut KernelBuilder<'_>, x: RawTile) -> Result<RawTile, KernelError> {
-    lift1::<2, Float>(b, x, sigmoid_tile)
 }
 
 /// The float dtype `dtype`, for scales.
