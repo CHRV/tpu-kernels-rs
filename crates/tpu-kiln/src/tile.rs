@@ -395,6 +395,67 @@ impl<'c, const D: usize> Tile<'c, D, Float> {
     pub fn ln(self) -> Self {
         self.map(|b, raw| b.log(raw))
     }
+
+    /// Sine.
+    #[track_caller]
+    pub fn sin(self) -> Self {
+        self.map(|b, raw| b.sin(raw))
+    }
+
+    /// Cosine.
+    #[track_caller]
+    pub fn cos(self) -> Self {
+        self.map(|b, raw| b.cos(raw))
+    }
+
+    /// Tangent.
+    #[track_caller]
+    pub fn tan(self) -> Self {
+        self.map(|b, raw| b.tan(raw))
+    }
+
+    /// The largest integer not above `x`.
+    #[track_caller]
+    pub fn floor(self) -> Self {
+        self.map(|b, raw| b.floor(raw))
+    }
+
+    /// The smallest integer not below `x`.
+    #[track_caller]
+    pub fn ceil(self) -> Self {
+        self.map(|b, raw| b.ceil(raw))
+    }
+
+    /// The nearest integer, halves to even (`jnp.round`).
+    #[track_caller]
+    pub fn round_even(self) -> Self {
+        self.map(|b, raw| b.round_even(raw))
+    }
+
+    /// The error function.
+    #[track_caller]
+    pub fn erf(self) -> Self {
+        self.map(|b, raw| b.erf(raw))
+    }
+
+    /// `ln(1 + x)`, exact near 0.
+    #[track_caller]
+    pub fn ln_1p(self) -> Self {
+        self.map(|b, raw| b.log1p(raw))
+    }
+
+    /// `self` to the power `exponent`.
+    #[track_caller]
+    pub fn powf(self, exponent: Self) -> Self {
+        self.zip(exponent, |b, x, y| b.powf(x, y))
+    }
+
+    /// The angle of the point `(x, self)`: `atan(self / x)` in the right
+    /// quadrant, as `f32::atan2`.
+    #[track_caller]
+    pub fn atan2(self, x: Self) -> Self {
+        self.zip(x, |b, y, x| b.atan2(y, x))
+    }
 }
 
 impl<'c, K: Data> Tile<'c, 2, K> {

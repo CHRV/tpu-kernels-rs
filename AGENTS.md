@@ -368,7 +368,9 @@ ms and each new token 37 ms.
     a `VmemSlice` that `load` / `store` / `zeros_like` accept (`Ix::at`
     drops the dimension); dynamic offsets on the last two dimensions go
     through `multiple_of` (`pl.multiple_of`);
-  - math: `exp`, `log`, `sqrt`, `rsqrt`, `tanh`, `abs`, `neg`;
+  - math: `exp`, `log`, `sqrt`, `rsqrt`, `tanh`, `abs`, `neg`, and `sin`, `cos`,
+    `tan`, `floor`, `ceil`, `round_even`, `erf`, `log1p`, `powf`, `atan2` (golden
+    `more_math`, `examples/more_math`; not run on a TPU yet);
   - masks: `compare_tiles` -> `Mask`, `select_tiles` (also
     `select_or_literal`, `select_literal_or`, `select_scalars`),
     `mask_and`/`mask_or`;

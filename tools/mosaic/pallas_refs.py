@@ -254,6 +254,33 @@ def unary_math():
     return fn, (f32(8, 128),)
 
 
+def more_math():
+    """sin, cos, tan, floor, ceil, round (half to even), erf, log1p, pow and atan2."""
+
+    def more_math_kernel(x_ref, y_ref, *o_refs):
+        x = x_ref[...]
+        y = y_ref[...]
+        results = [
+            jnp.sin(x),
+            jnp.cos(x),
+            jnp.tan(x),
+            jnp.floor(x),
+            jnp.ceil(x),
+            jnp.round(x),
+            jax.lax.erf(x),
+            jnp.log1p(x),
+            jnp.power(x, y),
+            jnp.arctan2(x, y),
+        ]
+        for o_ref, result in zip(o_refs, results):
+            o_ref[...] = result
+
+    def fn(x, y):
+        return pl.pallas_call(more_math_kernel, out_shape=[f32(8, 128)] * 10)(x, y)
+
+    return fn, (f32(8, 128), f32(8, 128))
+
+
 def casts():
     """Tile type conversions: f32 -> bf16 (truncf), f32 -> s32 (fptosi), s32 -> f32 (sitofp)."""
 
@@ -964,6 +991,7 @@ KERNELS = {
     "layernorm": layernorm,
     "causal_mask": causal_mask,
     "unary_math": unary_math,
+    "more_math": more_math,
     "casts": casts,
     "reductions": reductions,
     "ref_slices": ref_slices,

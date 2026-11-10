@@ -6,7 +6,10 @@ use mosaic_ir::dialects::arith::{
     AndIOp, CmpFOp, CmpFPredicate, CmpIOp, CmpIPredicate, ConstantOp, ExtFOp, ExtSIOp, ExtUIOp,
     FPToSIOp, FPToUIOp, OrIOp, SIToFPOp, SelectOp, TruncFOp, TruncIOp, UIToFPOp,
 };
-use mosaic_ir::dialects::math::{AbsFOp, ExpOp, LogOp, RsqrtOp, SqrtOp, TanhOp};
+use mosaic_ir::dialects::math::{
+    AbsFOp, Atan2Op, CeilOp, CosOp, ErfOp, ExpOp, FloorOp, Log1pOp, LogOp, PowFOp, RoundEvenOp,
+    RsqrtOp, SinOp, SqrtOp, TanOp, TanhOp,
+};
 use mosaic_ir::dialects::tpu::IotaOp;
 use mosaic_ir::dialects::vector::{BroadcastOp, MultiReductionOp, ShapeCastOp};
 use mosaic_ir::pliron::context::Context;
@@ -167,6 +170,34 @@ impl KernelBuilder<'_> {
         let op = self.push(op);
         let value = op.get_operation().deref(self.ctx).get_result(0);
         Ok(Tile { value, ..tile })
+    }
+
+    fn float_binary<T: Op>(
+        &mut self,
+        name: &'static str,
+        lhs: Tile,
+        rhs: Tile,
+        make: fn(&mut Context, Value, Value) -> T,
+    ) -> Result<Tile, KernelError> {
+        self.check_same(name, lhs, rhs)?;
+        if !lhs.dtype.is_float() {
+            return Err(KernelError::UnsupportedDType { op: name, dtype: lhs.dtype });
+        }
+        let op = make(self.ctx, lhs.value, rhs.value);
+        let op = self.push(op);
+        let value = op.get_operation().deref(self.ctx).get_result(0);
+        Ok(Tile { value, ..lhs })
+    }
+
+    /// `base` to the power `exponent`, elementwise (`math.powf`).
+    pub fn powf(&mut self, base: Tile, exponent: Tile) -> Result<Tile, KernelError> {
+        self.float_binary("powf", base, exponent, PowFOp::new)
+    }
+
+    /// The angle of `(x, y)`, elementwise: `atan(y / x)` in the right
+    /// quadrant (`math.atan2`, `jnp.arctan2(y, x)`).
+    pub fn atan2(&mut self, y: Tile, x: Tile) -> Result<Tile, KernelError> {
+        self.float_binary("atan2", y, x, Atan2Op::new)
     }
 
     /// Elementwise negation.
@@ -458,4 +489,36 @@ tile_unary_float!(
 tile_unary_float!(
     /// Elementwise absolute value.
     abs, AbsFOp
+);
+tile_unary_float!(
+    /// Elementwise sine.
+    sin, SinOp
+);
+tile_unary_float!(
+    /// Elementwise cosine.
+    cos, CosOp
+);
+tile_unary_float!(
+    /// Elementwise tangent.
+    tan, TanOp
+);
+tile_unary_float!(
+    /// Elementwise rounding down to an integer.
+    floor, FloorOp
+);
+tile_unary_float!(
+    /// Elementwise rounding up to an integer.
+    ceil, CeilOp
+);
+tile_unary_float!(
+    /// Elementwise rounding to the nearest integer, halves to even.
+    round_even, RoundEvenOp
+);
+tile_unary_float!(
+    /// Elementwise error function.
+    erf, ErfOp
+);
+tile_unary_float!(
+    /// Elementwise `ln(1 + x)`.
+    log1p, Log1pOp
 );

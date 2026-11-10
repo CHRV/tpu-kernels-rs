@@ -15,7 +15,10 @@ use mosaic_ir::dialects::arith::{
     SelectOp, SubFOp, SubIOp, TruncFOp, XOrIOp,
 };
 use mosaic_ir::dialects::func::{FuncOp, ReturnOp};
-use mosaic_ir::dialects::math::{AbsFOp, ExpOp, LogOp, RsqrtOp, SqrtOp, TanhOp};
+use mosaic_ir::dialects::math::{
+    AbsFOp, Atan2Op, CeilOp, CosOp, ErfOp, ExpOp, FloorOp, Log1pOp, LogOp, PowFOp, RoundEvenOp,
+    RsqrtOp, SinOp, SqrtOp, TanOp, TanhOp,
+};
 use mosaic_ir::dialects::scf::{ForOp, IfOp, YieldOp};
 use mosaic_ir::dialects::set_attr;
 use mosaic_ir::dialects::tpu::{EnqueueDmaOp, IotaOp, MatmulOp, WaitDma2Op};
@@ -577,6 +580,47 @@ fn pallas_unary_math_module(ctx: &mut Context) -> ModuleOp {
     module
 }
 
+/// sin, cos, tan, floor, ceil, roundeven, erf and log1p of `x`, and `x ** y`
+/// and `atan2(x, y)`, of `f32[8, 128]`, one output each.
+fn pallas_more_math_module(ctx: &mut Context) -> ModuleOp {
+    let f32_ty: TypeHandle = FP32Type::get(ctx).into();
+    let vmem = vmem_ty(ctx, &[8, 128], f32_ty);
+    let vector = vector_ty(ctx, &[8, 128], f32_ty);
+    let module = ModuleOp::new(ctx, mosaic_ir::pliron::ident!("kernel"));
+    let (func, at) = kernel_fn(ctx, &module, "more_math_kernel", vec![vmem; 12], vec![]);
+    let x = func.argument(ctx, 0);
+    let x = load(ctx, at, x, vector);
+    let y = func.argument(ctx, 1);
+    let y = load(ctx, at, y, vector);
+    let mut results = Vec::new();
+    let op = SinOp::new(ctx, x);
+    results.push(put(ctx, at, op).result(ctx));
+    let op = CosOp::new(ctx, x);
+    results.push(put(ctx, at, op).result(ctx));
+    let op = TanOp::new(ctx, x);
+    results.push(put(ctx, at, op).result(ctx));
+    let op = FloorOp::new(ctx, x);
+    results.push(put(ctx, at, op).result(ctx));
+    let op = CeilOp::new(ctx, x);
+    results.push(put(ctx, at, op).result(ctx));
+    let op = RoundEvenOp::new(ctx, x);
+    results.push(put(ctx, at, op).result(ctx));
+    let op = ErfOp::new(ctx, x);
+    results.push(put(ctx, at, op).result(ctx));
+    let op = Log1pOp::new(ctx, x);
+    results.push(put(ctx, at, op).result(ctx));
+    let pow = PowFOp::new(ctx, x, y);
+    results.push(put(ctx, at, pow).result(ctx));
+    let atan2 = Atan2Op::new(ctx, x, y);
+    results.push(put(ctx, at, atan2).result(ctx));
+    for (i, result) in results.into_iter().enumerate() {
+        let o = func.argument(ctx, i + 2);
+        store(ctx, at, o, result, vector);
+    }
+    finish(ctx, at);
+    module
+}
+
 /// `f32 -> bf16`, `f32 -> s32` and `s32 -> f32` conversions of `[8, 128]`.
 fn pallas_casts_module(ctx: &mut Context) -> ModuleOp {
     let f32_ty: TypeHandle = FP32Type::get(ctx).into();
@@ -1023,6 +1067,13 @@ fn pallas_unary_math_matches_jax_output() {
     let mut ctx = Context::new();
     let module = pallas_unary_math_module(&mut ctx);
     assert_matches_reference(&ctx, &module, "unary_math.body.generic.mlir");
+}
+
+#[test]
+fn pallas_more_math_matches_jax_output() {
+    let mut ctx = Context::new();
+    let module = pallas_more_math_module(&mut ctx);
+    assert_matches_reference(&ctx, &module, "more_math.body.generic.mlir");
 }
 
 #[test]
