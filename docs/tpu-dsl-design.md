@@ -154,5 +154,6 @@ exclusive HBM borrows. The emitted examples are also checked by the real local
 Mosaic dialect verifier. On a TPU (Colab v5e, libtpu 0.0.50, 2026-11-09) the examples of the former `tpu_dsl::kiln`
 (`kiln --run`, `kiln_tour --run`) passed against Rust references: `scf.for`, `scf.while`,
 `scf.if`, `match` chains and DMAs in a device loop. Their `tpu-kiln` ports emit the same Mosaic,
-byte for byte, but their `--run` has not been repeated on a TPU. The `#[module]` paths of this
+byte for byte, and their `--run` passes on a v5e too (Colab, 2026-11-10), as do `kernel_check run`,
+`moe_check run` and `ops_check run`, which exercise the ported kernels. The `#[module]` paths of this
 document's earlier sections have not been run on a TPU either.
