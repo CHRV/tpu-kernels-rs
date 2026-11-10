@@ -92,11 +92,84 @@ fn lookup(views: &HashMap<Value, Region>, value: Value) -> Result<Region> {
     views.get(&value).cloned().ok_or_else(|| fail("untracked memory view"))
 }
 
+/// The written parts of each allocation, as half-open boxes in its coordinates.
+type Written = HashMap<Value, Vec<Vec<(i64, i64)>>>;
+
+/// Most cells of the compressed grid a coverage test visits.
+const COVERAGE_CELLS: usize = 1 << 20;
+
+/// Whether `bounds` lies inside the union of `boxes`: the grid cut at every edge of every box has
+/// each of its cells inside the region either in some box or outside the region.
+fn covered(bounds: &[(i64, i64)], boxes: &[Vec<(i64, i64)>]) -> Result<bool> {
+    let cuts: Vec<Vec<i64>> = (0..bounds.len())
+        .map(|axis| {
+            let (low, high) = bounds[axis];
+            let mut edges = vec![low, high];
+            for b in boxes {
+                edges.extend(
+                    [b[axis].0, b[axis].1].into_iter().filter(|e| (low..=high).contains(e)),
+                );
+            }
+            edges.sort_unstable();
+            edges.dedup();
+            edges
+        })
+        .collect();
+    let cells = cuts.iter().try_fold(1usize, |n, c| n.checked_mul(c.len() - 1));
+    if cells.is_none_or(|n| n > COVERAGE_CELLS) {
+        return Err(fail("initialization check exceeds its budget"));
+    }
+    let mut index = vec![0usize; cuts.len()];
+    loop {
+        let inside = boxes.iter().any(|b| {
+            index
+                .iter()
+                .enumerate()
+                .all(|(axis, &i)| b[axis].0 <= cuts[axis][i] && cuts[axis][i + 1] <= b[axis].1)
+        });
+        if !inside {
+            return Ok(false);
+        }
+        let mut axis = 0;
+        loop {
+            if axis == index.len() {
+                return Ok(true);
+            }
+            index[axis] += 1;
+            if index[axis] + 1 < cuts[axis].len() {
+                break;
+            }
+            index[axis] = 0;
+            axis += 1;
+        }
+    }
+}
+
+/// What both of two sets of boxes cover.
+fn intersect(a: &[Vec<(i64, i64)>], b: &[Vec<(i64, i64)>]) -> Vec<Vec<(i64, i64)>> {
+    let mut out: Vec<Vec<(i64, i64)>> = Vec::new();
+    for x in a {
+        for y in b {
+            let both: Vec<(i64, i64)> =
+                x.iter().zip(y).map(|(&(a, b), &(c, d))| (a.max(c), b.min(d))).collect();
+            if both.iter().all(|&(low, high)| low < high) && !out.contains(&both) {
+                out.push(both);
+            }
+        }
+    }
+    out
+}
+
+/// Interprets the final IR of a kernel whose roots are `roots` (the function's arguments, in the
+/// order prefetch, inputs, outputs, scratch). With `initialization` (the range of the outputs
+/// among the roots), also checks that every read finds written memory and every output is written
+/// whole.
 pub(crate) fn verify(
     ctx: &Context,
     block: Ptr<BasicBlock>,
     roots: &[Value],
     aliases: &[(usize, usize)],
+    initialization: Option<(usize, usize)>,
 ) -> Result<()> {
     let mut views = HashMap::new();
     for &value in roots {
@@ -120,11 +193,34 @@ pub(crate) fn verify(
         }
         dst.root = src.root;
     }
-    let mut state = State { views, known: HashMap::new(), active: Vec::new() };
+    // Inputs and prefetch arrays are written already, and so is an output aliased to one: the
+    // alias shares the input's root.
+    let written = initialization.map(|(first_output, _)| {
+        let mut written = Written::new();
+        for (index, &value) in roots.iter().enumerate() {
+            if let Some(view) = views.get(&value)
+                && (index < first_output || view.root != value)
+            {
+                written.entry(view.root).or_insert_with(|| vec![view.bounds.clone()]);
+            }
+        }
+        written
+    });
+    let mut state = State { views, known: HashMap::new(), active: Vec::new(), written };
     let mut budget = 100_000;
     execute(ctx, block, &mut state, &mut budget, 0)?;
     if !state.active.is_empty() {
         return Err(fail("DMA lease remains outstanding"));
+    }
+    if let (Some((first, end)), Some(written)) = (initialization, &state.written) {
+        for &output in &roots[first..end] {
+            let Some(view) = state.views.get(&output) else { continue };
+            let boxes = written.get(&view.root).map(Vec::as_slice).unwrap_or_default();
+            let whole: Vec<(i64, i64)> = view.bounds.clone();
+            if !covered(&whole, boxes)? {
+                return Err(fail("an output is not written whole on every path"));
+            }
+        }
     }
     Ok(())
 }
@@ -134,6 +230,30 @@ struct State {
     views: HashMap<Value, Region>,
     known: HashMap<Value, i64>,
     active: Vec<Transfer>,
+    /// With the initialization check: what has been written, per allocation.
+    written: Option<Written>,
+}
+impl State {
+    fn read(&self, region: &Region) -> Result<()> {
+        let Some(written) = &self.written else { return Ok(()) };
+        let boxes = written.get(&region.root).map(Vec::as_slice).unwrap_or_default();
+        if covered(&region.bounds, boxes)? {
+            Ok(())
+        } else {
+            Err(fail("a read finds memory that was not written on every path"))
+        }
+    }
+    fn write(&mut self, region: &Region) {
+        if let Some(written) = &mut self.written {
+            let boxes = written.entry(region.root).or_default();
+            let inside = |b: &Vec<(i64, i64)>| {
+                b.iter().zip(&region.bounds).all(|(&(a, c), &(d, e))| a <= d && e <= c)
+            };
+            if !boxes.iter().any(inside) {
+                boxes.push(region.bounds.clone());
+            }
+        }
+    }
 }
 fn assign(state: &mut State, value: Value, constant: Option<i64>) {
     state.known.remove(&value);
@@ -280,6 +400,14 @@ fn execute(
                     return Err(fail("conditional branches leave different DMA leases"));
                 }
                 state.active = then_state.active;
+                if let (Some(mine), Some(a), Some(b)) =
+                    (&mut state.written, &then_state.written, &else_state.written)
+                {
+                    for (root, boxes) in a {
+                        let other = b.get(root).map(Vec::as_slice).unwrap_or_default();
+                        mine.insert(*root, intersect(boxes, other));
+                    }
+                }
                 lhs.iter().zip(rhs).map(|(&a, b)| if a == b { a } else { None }).collect()
             };
             if values.len() != results.len() {
@@ -293,7 +421,8 @@ fn execute(
         if operation.regions().next().is_some() {
             return Err(fail(format!("nested operation {name} requires a control-flow proof")));
         }
-        let State { views, known, active } = state;
+        let (mut reads, mut writes): (Vec<Region>, Vec<Region>) = (Vec::new(), Vec::new());
+        let State { views, known, active, .. } = &mut *state;
         match name.as_str() {
             "arith.constant" => {
                 if let Some(attr) = operation
@@ -436,6 +565,7 @@ fn execute(
                 if active.iter().any(|t| t.semaphore.overlaps(&semaphore)) {
                     return Err(fail("DMA semaphore reused before wait"));
                 }
+                reads.push(read.clone());
                 active.push(Transfer { semaphore, read, write });
             }
             "tpu.wait_dma2" => {
@@ -449,7 +579,8 @@ fn execute(
                     .iter()
                     .position(|t| t.semaphore == semaphore && t.read == read && t.write == write)
                     .ok_or_else(|| fail("wait does not match an outstanding DMA"))?;
-                active.remove(index);
+                // The destination holds the data from the wait on.
+                writes.push(active.remove(index).write);
             }
             "vector.load" | "tpu.vector_store" | "memref.load" | "memref.store" => {
                 let write = matches!(name.as_str(), "tpu.vector_store" | "memref.store");
@@ -467,7 +598,15 @@ fn execute(
                         .shape()
                         .to_vec()
                 };
-                access(&parent.cut(&offsets, &dims)?, write, active)?;
+                let region = parent.cut(&offsets, &dims)?;
+                access(&region, write, active)?;
+                // A masked vector store (an operand past the indices) writes some elements only.
+                let masked = name == "tpu.vector_store" && args.len() > mem + 1 + rank;
+                if !write {
+                    reads.push(region);
+                } else if !masked {
+                    writes.push(region);
+                }
             }
             _ => {
                 // Register-only computations cannot touch allocations. Fail closed
@@ -486,6 +625,12 @@ fn execute(
                     return Err(fail(format!("operation {name} is outside the checked subset")));
                 }
             }
+        }
+        for region in &reads {
+            state.read(region)?;
+        }
+        for region in &writes {
+            state.write(region);
         }
     }
     Ok(Vec::new())

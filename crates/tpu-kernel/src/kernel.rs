@@ -61,6 +61,7 @@ pub struct KernelDef {
     vmem_limit: Option<u64>,
     needs_hlo_passes: bool,
     checked_memory: bool,
+    checked_initialization: bool,
 }
 
 /// What the body receives: one handle per operand and scratch buffer.
@@ -220,6 +221,7 @@ impl Kernel {
             vmem_limit: None,
             needs_hlo_passes: false,
             checked_memory: false,
+            checked_initialization: false,
         }
     }
 
@@ -310,6 +312,23 @@ impl KernelDef {
     /// ```
     pub fn checked_memory(mut self) -> Self {
         self.checked_memory = true;
+        self
+    }
+
+    /// [`KernelDef::checked_memory`] plus a check of initialization, in the same final-IR
+    /// interpretation: a load (or the source of a DMA) must read only elements that something
+    /// wrote before, on every path, and every output that is not an alias must be written whole
+    /// when the kernel ends. Inputs, scalar-prefetch arrays and aliased outputs start written;
+    /// scratch and the other outputs start unwritten.
+    ///
+    /// A store counts for the window it covers (a masked store counts for nothing, a DMA at
+    /// its wait); after a conditional on a value the check cannot compute, only what both arms
+    /// wrote counts. A loop is followed iteration by iteration, so a loop that runs zero times
+    /// writes nothing. This is an extra opt-in, since it also refuses kernels that leave an
+    /// output untouched on purpose (a test of the bounds, say).
+    pub fn checked_initialization(mut self) -> Self {
+        self.checked_memory = true;
+        self.checked_initialization = true;
         self
     }
 
@@ -488,7 +507,11 @@ impl KernelDef {
                     (self.prefetch.len() + i, self.prefetch.len() + self.inputs.len() + o)
                 })
                 .collect();
-            crate::memory_check::verify(&ctx, block, &roots, &aliases)?;
+            let initialization = self.checked_initialization.then(|| {
+                let first_output = self.prefetch.len() + self.inputs.len();
+                (first_output, first_output + self.outputs.len())
+            });
+            crate::memory_check::verify(&ctx, block, &roots, &aliases, initialization)?;
         }
         let ret = ReturnOp::new(&mut ctx, vec![]);
         ret.get_operation().insert_at_back(block, &ctx);
