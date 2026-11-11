@@ -10,14 +10,17 @@ use tpu_types::HostArray;
 use super::{BufferId, Engine, Program};
 use crate::Error;
 
-/// Programs given to every [`Check`] engine since the last
-/// [`take_checked_programs`].
-static PROGRAMS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+thread_local! {
+    /// Programs this thread had a [`Check`] engine run since the last
+    /// [`take_checked_programs`]: the engine runs on the thread that reads or
+    /// syncs, so tests running side by side keep their own.
+    static PROGRAMS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// The StableHLO modules the [`crate::TpuDevice::Check`] device was asked
-/// to run since the last call, in order (for every thread of the process).
+/// to run, on this thread, since the last call, in order.
 pub fn take_checked_programs() -> Vec<String> {
-    std::mem::take(&mut *lock(&PROGRAMS))
+    PROGRAMS.with(|programs| std::mem::take(&mut *programs.borrow_mut()))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -69,7 +72,7 @@ impl Engine for Check {
                 }
             }
         }
-        lock(&PROGRAMS).push(program.text.clone());
+        PROGRAMS.with(|programs| programs.borrow_mut().push(program.text.clone()));
         program
             .outputs
             .iter()

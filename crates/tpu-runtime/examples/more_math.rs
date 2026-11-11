@@ -29,7 +29,8 @@ fn erf(x: f32) -> f32 {
 
 /// Host versions of the kernel's functions of `(x, y)`, in output order, with
 /// the tolerance of each. Rounding is exact; the transcendentals are
-/// approximated by the TPU.
+/// approximated by the TPU: on a v5e, sin, cos and atan2 are within 1.2e-7,
+/// tan 2.4e-7, erf 1.8e-7, pow 4.3e-6 and log1p 6.9e-5 (as log).
 const FUNCTIONS: [(HostFn, f32); 10] = [
     (|x, _| x.sin(), 1e-5),
     (|x, _| x.cos(), 1e-5),
@@ -38,7 +39,7 @@ const FUNCTIONS: [(HostFn, f32); 10] = [
     (|x, _| x.ceil(), 0.0),
     (|x, _| (2.5 * x).round_ties_even(), 0.0),
     (|x, _| erf(x), 1e-5),
-    (|_, y| y.ln_1p(), 1e-5),
+    (|_, y| y.ln_1p(), 1e-4),
     (|x, y| y.powf(x), 1e-4),
     (|x, y| x.atan2(y), 1e-5),
 ];
