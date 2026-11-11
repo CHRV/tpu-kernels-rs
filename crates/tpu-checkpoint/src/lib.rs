@@ -62,14 +62,13 @@ impl Checkpoint {
         let mut files = Vec::new();
         let mut index = BTreeMap::new();
         for path in paths {
-            let file = File::open(&path)
-                .map_err(|source| Error::Io { path: path.display().to_string(), source })?;
+            let io = |source| Error::Io { path: path.display().to_string(), source };
+            let file = File::open(&path).map_err(io)?;
             // SAFETY: the file is opened read-only and the map is only read
             // through `SafeTensors`, which bounds-checks every access. A
             // concurrent truncation by another process could fault, which is
             // the usual contract of a memory-mapped model file.
-            let map = unsafe { Mmap::map(&file) }
-                .map_err(|source| Error::Io { path: path.display().to_string(), source })?;
+            let map = unsafe { Mmap::map(&file) }.map_err(io)?;
             {
                 let tensors = SafeTensors::deserialize(&map)
                     .map_err(|e| Error::Checkpoint(format!("{}: {e}", path.display())))?;
@@ -143,16 +142,13 @@ impl Checkpoint {
 
     /// Element type and dimensions of tensor `name`.
     pub fn spec(&self, name: &str) -> Result<TensorSpec> {
-        self.with_tensor(name, |view| {
-            Ok(TensorSpec::new(dtype(view.dtype(), name)?, dims(view.shape())))
-        })
+        self.with_tensor(name, |view| view_spec(view, name))
     }
 
     /// Copies tensor `name` out of the file.
     pub fn read(&self, name: &str) -> Result<HostArray> {
         self.with_tensor(name, |view| {
-            let spec = TensorSpec::new(dtype(view.dtype(), name)?, dims(view.shape()));
-            HostArray::from_bytes(spec, view.data().to_vec())
+            HostArray::from_bytes(view_spec(view, name)?, view.data().to_vec())
                 .map_err(|e| Error::Checkpoint(format!("{name}: {}", e.0)))
         })
     }
@@ -197,6 +193,11 @@ impl Checkpoint {
         }
         Ok(array)
     }
+}
+
+/// Element type and dimensions of the tensor `view` holds (`name`).
+fn view_spec(view: &safetensors::tensor::TensorView<'_>, name: &str) -> Result<TensorSpec> {
+    Ok(TensorSpec::new(dtype(view.dtype(), name)?, dims(view.shape())))
 }
 
 fn dims(shape: &[usize]) -> Vec<i64> {
