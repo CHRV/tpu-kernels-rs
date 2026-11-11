@@ -72,12 +72,8 @@ impl Compute for Int {
         IntDType::S32
     }
     fn storage(dtype: DType) -> Option<IntDType> {
-        match dtype {
-            DType::S8 => Some(IntDType::S8),
-            DType::S16 => Some(IntDType::S16),
-            DType::S32 => Some(IntDType::S32),
-            _ => None,
-        }
+        // Every signed integer dtype of Kiln.
+        IntDType::new(dtype)
     }
     fn cast_tile<'c>(tile: Tile<'c, 2, Int>, to: IntDType) -> Tile<'c, 2, Int> {
         tile.cast(to)
@@ -91,12 +87,8 @@ impl Compute for UInt {
         UIntDType::U32
     }
     fn storage(dtype: DType) -> Option<UIntDType> {
-        match dtype {
-            DType::U8 => Some(UIntDType::U8),
-            DType::U16 => Some(UIntDType::U16),
-            DType::U32 => Some(UIntDType::U32),
-            _ => None,
-        }
+        // Every unsigned integer dtype of Kiln.
+        UIntDType::new(dtype)
     }
     fn cast_tile<'c>(tile: Tile<'c, 2, UInt>, to: UIntDType) -> Tile<'c, 2, UInt> {
         tile.cast(to)

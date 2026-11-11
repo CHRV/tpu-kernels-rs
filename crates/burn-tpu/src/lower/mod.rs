@@ -326,11 +326,8 @@ pub(crate) fn lower(cx: &mut Lowering, op: &OperationIr) -> Result<(), Error> {
 /// hexadecimal): every constant a body uses must be in its key, since two
 /// bodies with one key are taken for one kernel.
 pub(crate) fn key(name: &str, constants: &[f64]) -> String {
-    let mut key = name.to_owned();
-    for constant in constants {
-        key.push_str(&format!("_{:x}", constant.to_bits()));
-    }
-    key
+    let bits: String = constants.iter().map(|c| format!("_{:x}", c.to_bits())).collect();
+    format!("{name}{bits}")
 }
 
 /// A scalar of Burn's IR as the `f64` Kiln's `splat` and the graph's
