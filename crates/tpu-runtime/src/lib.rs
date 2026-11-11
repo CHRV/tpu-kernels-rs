@@ -75,8 +75,7 @@ pub struct Lowered {
 /// Lowers `kernel` without touching any device. A kernel with dynamic
 /// dimensions needs [`lower_for`].
 pub fn lower(kernel: &Kernel, options: ExportOptions) -> Result<Lowered> {
-    let inputs: Vec<TensorSpec> = kernel.inputs().iter().map(|s| s.array.clone()).collect();
-    let outputs: Vec<TensorSpec> = kernel.outputs().iter().map(|s| s.array.clone()).collect();
+    let (inputs, outputs) = declared_specs(kernel);
     lower_for(kernel, options, &inputs, &outputs)
 }
 
@@ -97,9 +96,14 @@ pub fn lower_for(
 /// Lowers `kernel` (static shapes only) to the call a [`Graph`] takes,
 /// without touching any device.
 pub fn lower_call(kernel: &Kernel, options: ExportOptions) -> Result<MosaicCall> {
-    let inputs: Vec<TensorSpec> = kernel.inputs().iter().map(|s| s.array.clone()).collect();
-    let outputs: Vec<TensorSpec> = kernel.outputs().iter().map(|s| s.array.clone()).collect();
+    let (inputs, outputs) = declared_specs(kernel);
     Ok(kernel_call(kernel, options, &inputs, &outputs)?.1)
+}
+
+/// The types of `kernel`'s inputs and outputs, as it declares them.
+fn declared_specs(kernel: &Kernel) -> (Vec<TensorSpec>, Vec<TensorSpec>) {
+    let arrays = |specs: &[OperandSpec]| specs.iter().map(|s| s.array.clone()).collect();
+    (arrays(kernel.inputs()), arrays(kernel.outputs()))
 }
 
 /// The Mosaic text of `kernel` and its `tpu_custom_call`.
@@ -342,8 +346,7 @@ impl Runtime {
     /// Lowers and compiles `kernel`. A kernel with dynamic dimensions needs
     /// [`Runtime::compile_for`].
     pub fn compile(&self, kernel: &Kernel) -> Result<CompiledKernel> {
-        let inputs: Vec<TensorSpec> = kernel.inputs().iter().map(|s| s.array.clone()).collect();
-        let outputs: Vec<TensorSpec> = kernel.outputs().iter().map(|s| s.array.clone()).collect();
+        let (inputs, outputs) = declared_specs(kernel);
         self.compile_for(kernel, &inputs, &outputs)
     }
 
@@ -364,8 +367,7 @@ impl Runtime {
     /// addresses its peers by index among these cores. Run it with
     /// [`CompiledKernel::run_replicated`].
     pub fn compile_replicated(&self, kernel: &Kernel, devices: usize) -> Result<CompiledKernel> {
-        let inputs: Vec<TensorSpec> = kernel.inputs().iter().map(|s| s.array.clone()).collect();
-        let outputs: Vec<TensorSpec> = kernel.outputs().iter().map(|s| s.array.clone()).collect();
+        let (inputs, outputs) = declared_specs(kernel);
         self.compile_on(kernel, devices, &inputs, &outputs)
     }
 
@@ -421,18 +423,29 @@ impl Runtime {
         outputs: Vec<TensorSpec>,
         donations: Vec<(usize, usize)>,
     ) -> Result<CompiledProgram> {
+        let executable = self.executable(&stablehlo, devices, inputs, outputs, donations)?;
+        Ok(CompiledProgram { executable, stablehlo })
+    }
+
+    /// Compiles `stablehlo` for the first `devices` cores, with the
+    /// signature it was printed for.
+    fn executable(
+        &self,
+        stablehlo: &str,
+        devices: usize,
+        inputs: Vec<TensorSpec>,
+        outputs: Vec<TensorSpec>,
+        aliases: Vec<(usize, usize)>,
+    ) -> Result<Executable> {
         let options = CompileOptions::on_devices(&self.ids[..devices]);
-        let executable = self.compile_text(&stablehlo, &options)?;
-        Ok(CompiledProgram {
-            executable: Executable {
-                client: self.client.clone(),
-                devices: self.devices[..devices].to_vec(),
-                executable,
-                inputs,
-                outputs,
-                aliases: donations,
-            },
-            stablehlo,
+        let executable = self.compile_text(stablehlo, &options)?;
+        Ok(Executable {
+            client: self.client.clone(),
+            devices: self.devices[..devices].to_vec(),
+            executable,
+            inputs,
+            outputs,
+            aliases,
         })
     }
 
@@ -450,19 +463,14 @@ impl Runtime {
             )));
         }
         let lowered = lower_for(kernel, self.export_options, inputs, outputs)?;
-        let options = CompileOptions::on_devices(&self.ids[..devices]);
-        let executable = self.compile_text(&lowered.stablehlo, &options)?;
-        Ok(CompiledKernel {
-            executable: Executable {
-                client: self.client.clone(),
-                devices: self.devices[..devices].to_vec(),
-                executable,
-                inputs: inputs.to_vec(),
-                outputs: outputs.to_vec(),
-                aliases: kernel.aliases().to_vec(),
-            },
-            lowered,
-        })
+        let executable = self.executable(
+            &lowered.stablehlo,
+            devices,
+            inputs.to_vec(),
+            outputs.to_vec(),
+            kernel.aliases().to_vec(),
+        )?;
+        Ok(CompiledKernel { executable, lowered })
     }
 }
 
@@ -474,19 +482,9 @@ impl Runtime {
     /// Ordinary compilation remains available and is not gated by this API.
     pub fn compile_validated(&self, kernel: ValidatedKernel) -> Result<CompiledKernel> {
         let PreparedKernel { lowered, inputs, outputs, aliases } = kernel.into_prepared();
-        let options = CompileOptions::on_devices(&self.ids[..self.cores]);
-        let executable = self.compile_text(&lowered.stablehlo, &options)?;
-        Ok(CompiledKernel {
-            executable: Executable {
-                client: self.client.clone(),
-                devices: self.devices[..self.cores].to_vec(),
-                executable,
-                inputs,
-                outputs,
-                aliases,
-            },
-            lowered,
-        })
+        let executable =
+            self.executable(&lowered.stablehlo, self.cores, inputs, outputs, aliases)?;
+        Ok(CompiledKernel { executable, lowered })
     }
 
     /// Compiles `stablehlo`, or loads it from the compilation cache.
@@ -792,9 +790,7 @@ impl Executable {
 }
 
 fn upload(client: &Client, device: &Device, array: &HostArray) -> Result<DeviceArray> {
-    let spec = array.spec();
-    let buffer = client.buffer_from_bytes(spec.dtype, array.bytes(), &spec.dims, device)?;
-    Ok(DeviceArray { buffers: vec![buffer], spec: spec.clone() })
+    replicate(client, std::slice::from_ref(device), array)
 }
 
 /// `array` on each of `devices`.

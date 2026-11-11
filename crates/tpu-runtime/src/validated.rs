@@ -1,7 +1,7 @@
 use tpu_kernel::Kernel;
 use tpu_types::TensorSpec;
 
-use crate::{ExportOptions, Lowered, Result, lower};
+use crate::{ExportOptions, Lowered, Result, declared_specs, lower};
 
 /// A single static lowering, prepared without opening a TPU client.
 ///
@@ -25,12 +25,8 @@ impl PreparedKernel {
                 "prepared validation does not support input/output aliases".into(),
             ));
         }
-        Ok(Self {
-            lowered: lower(kernel, options)?,
-            inputs: kernel.inputs().iter().map(|s| s.array.clone()).collect(),
-            outputs: kernel.outputs().iter().map(|s| s.array.clone()).collect(),
-            aliases: kernel.aliases().to_vec(),
-        })
+        let (inputs, outputs) = declared_specs(kernel);
+        Ok(Self { lowered: lower(kernel, options)?, inputs, outputs, aliases: Vec::new() })
     }
 
     /// Read-only access to the prepared texts, for inspection or logging.
