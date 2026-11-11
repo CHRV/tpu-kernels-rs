@@ -3,12 +3,11 @@
 //! embeddings and the rest stay unsupported.
 
 use burn_ir::{AttentionOpIr, LayerNormOpIr, ModuleOperationIr as Op, TensorIr};
-use tpu_hlo::{Graph, Value};
 use tpu_kiln::{Float, FloatDType, Tile};
 use tpu_types::{DType, TensorSpec};
 
 use super::activation::softmax;
-use super::{Lowering, dims, scalar, unsupported};
+use super::{Lowering, dims, key, scalar, unsupported};
 use crate::Error;
 use crate::kernels::{self, Combine};
 
@@ -33,20 +32,6 @@ fn rows_and_last(dims: &[i64]) -> Result<(i64, i64), Error> {
     Ok((leading.iter().product(), last))
 }
 
-/// `lhs @ rhs` for two matrices of `f32` values, `[m, k]` and `[k, n]`, as
-/// one batch of [`kernels::matmul`]; the result is `[m, n]`.
-fn matrix_product(g: &mut Graph, lhs: Value, rhs: Value) -> Result<Value, Error> {
-    let (m, k) = {
-        let shape = &g.spec(lhs)?.dims;
-        (shape[0], shape[1])
-    };
-    let n = g.spec(rhs)?.dims[1];
-    let lhs = g.reshape(lhs, &[1, m, k])?;
-    let rhs = g.reshape(rhs, &[1, k, n])?;
-    let product = kernels::matmul(g, lhs, rhs)?;
-    Ok(g.reshape(product, &[m, n])?)
-}
-
 /// `x @ weight + bias`, where `weight` is `[d_input, d_output]`, as Burn
 /// stores it, and `out` has the leading dimensions of `x`.
 fn linear(
@@ -62,7 +47,7 @@ fn linear(
     let x = cx.input_as(x, DType::F32)?;
     let x = cx.g.reshape(x, &[rows, k])?;
     let w = cx.input_as(weight, DType::F32)?;
-    let product = matrix_product(&mut cx.g, x, w)?;
+    let product = cx.matmul_values(x, w)?;
     let product = cx.g.reshape(product, &out_dims)?;
     let value = match bias {
         Some(bias) => {
@@ -88,7 +73,7 @@ fn linear_x_backward(
     let grad = cx.g.reshape(grad, &[rows, n])?;
     let w = cx.input_as(weight, DType::F32)?;
     let w = cx.g.transpose(w, &[1, 0])?;
-    let product = matrix_product(&mut cx.g, grad, w)?;
+    let product = cx.matmul_values(grad, w)?;
     let value = cx.g.reshape(product, &out_dims)?;
     cx.output(out, value)
 }
@@ -108,7 +93,7 @@ fn linear_weight_backward(
     let x = cx.g.transpose(x, &[1, 0])?;
     let grad = cx.input_as(output_grad, DType::F32)?;
     let grad = cx.g.reshape(grad, &[rows, n])?;
-    let product = matrix_product(&mut cx.g, x, grad)?;
+    let product = cx.matmul_values(x, grad)?;
     cx.output(out, product)
 }
 
@@ -136,15 +121,18 @@ fn layer_norm(cx: &mut Lowering, op: &LayerNormOpIr) -> Result<(), Error> {
     let d = dims[axis] as f64;
     let x = cx.input(&op.input)?;
     let sum = cx.reduce_value::<Float>(x, &[axis], Combine::Sum)?;
-    let mean = cx.map::<Float, Float>(&div_key(d), &[sum], &dims, |_, t| t[0] / t[0].splat(d))?;
+    let mean = cx.map::<Float, Float>(&key("div_scalar", &[d]), &[sum], &dims, |_, t| {
+        t[0] / t[0].splat(d)
+    })?;
     let centered = cx.map::<Float, Float>("sub", &[x, mean], &dims, |_, t| t[0] - t[1])?;
     let squares = cx.map::<Float, Float>("square", &[centered], &dims, |_, t| t[0] * t[0])?;
     let squares_sum = cx.reduce_value::<Float>(squares, &[axis], Combine::Sum)?;
-    let var =
-        cx.map::<Float, Float>(&div_key(d), &[squares_sum], &dims, |_, t| t[0] / t[0].splat(d))?;
+    let var = cx.map::<Float, Float>(&key("div_scalar", &[d]), &[squares_sum], &dims, |_, t| {
+        t[0] / t[0].splat(d)
+    })?;
     let gamma = cx.input(&op.gamma)?;
     let eps = scalar(op.epsilon);
-    let key = format!("layer_norm_{:x}", eps.to_bits());
+    let key = key("layer_norm", &[eps]);
     let value = match &op.beta {
         Some(beta) => {
             let beta = cx.input(beta)?;
@@ -160,11 +148,6 @@ fn layer_norm(cx: &mut Lowering, op: &LayerNormOpIr) -> Result<(), Error> {
         })?,
     };
     cx.output(&op.out, value)
-}
-
-/// The key of the kernel dividing by `d`.
-fn div_key(d: f64) -> String {
-    format!("div_scalar_{:x}", d.to_bits())
 }
 
 /// `-inf` of the shape of the 2-D tile `x`.
@@ -209,12 +192,12 @@ fn attention(cx: &mut Lowering, op: &AttentionOpIr) -> Result<(), Error> {
     let mut scores = cx.g.reshape(scores, &score_dims)?;
 
     let scale = op.options.scale.map(scalar).unwrap_or_else(|| 1.0 / (d as f64).sqrt());
-    let key = format!("attn_scale_{:x}", scale.to_bits());
+    let scaled = key("attn_scale", &[scale]);
     scores =
-        cx.map::<Float, Float>(&key, &[scores], &score_dims, |_, t| t[0] * t[0].splat(scale))?;
+        cx.map::<Float, Float>(&scaled, &[scores], &score_dims, |_, t| t[0] * t[0].splat(scale))?;
     if let Some(cap) = op.options.softcap.map(scalar) {
-        let key = format!("attn_softcap_{:x}", cap.to_bits());
-        scores = cx.map::<Float, Float>(&key, &[scores], &score_dims, |_, t| {
+        let capped = key("attn_softcap", &[cap]);
+        scores = cx.map::<Float, Float>(&capped, &[scores], &score_dims, |_, t| {
             let c = t[0].splat(cap);
             c * (t[0] / c).tanh()
         })?;

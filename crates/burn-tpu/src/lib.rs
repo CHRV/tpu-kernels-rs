@@ -39,6 +39,13 @@ pub use client::{TpuBridge, TpuChannel, TpuClient};
 pub use device::TpuDevice;
 pub use engine::take_checked_programs;
 
+/// Locks `mutex`, poisoned or not: a panic while holding it leaves the data
+/// as the panicking operation left it, and later operations report their
+/// own errors.
+pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The backend: Burn's router over [`TpuChannel`].
 pub type Tpu = burn_router::BackendRouter<TpuChannel>;
 

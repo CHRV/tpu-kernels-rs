@@ -1,10 +1,8 @@
 //! Cases of `src/lower/float.rs`.
 
-#[allow(unused_imports)]
 use burn_backend::{Backend, BoolStore, IntDType, TensorData};
 
-#[allow(unused_imports)]
-use crate::{boolean, case_list, float, int, matrix};
+use crate::{boolean, float, int, matrix};
 
 case_list!(
     exp,

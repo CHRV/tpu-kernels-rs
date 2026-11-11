@@ -6,7 +6,7 @@ use burn_ir::{NumericOperationIr as Op, PadModeIr, TensorIr};
 use tpu_hlo::Value;
 use tpu_kiln::{Arith, Float, Int, Signed, Tile, UInt};
 
-use super::{Class, Lowering, arith, class, compare, dims, scalar, unsupported};
+use super::{Class, Lowering, all_axes, arith, class, compare, dims, key, scalar, unsupported};
 use crate::Error;
 use crate::kernels::{Combine, Reducible};
 
@@ -15,26 +15,26 @@ pub(crate) fn lower(cx: &mut Lowering, dtype: DType, op: &Op) -> Result<(), Erro
         Op::Add(op) => arith!(cx, dtype, "add", &[&op.lhs, &op.rhs], &op.out, |_, t| t[0] + t[1]),
         Op::AddScalar(op) => {
             let value = scalar(op.rhs);
-            let key = format!("add_scalar_{:x}", value.to_bits());
+            let key = key("add_scalar", &[value]);
             arith!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0] + t[0].splat(value))
         }
         Op::Sub(op) => arith!(cx, dtype, "sub", &[&op.lhs, &op.rhs], &op.out, |_, t| t[0] - t[1]),
         Op::SubScalar(op) => {
             let value = scalar(op.rhs);
-            let key = format!("sub_scalar_{:x}", value.to_bits());
+            let key = key("sub_scalar", &[value]);
             arith!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0] - t[0].splat(value))
         }
         Op::Mul(op) => arith!(cx, dtype, "mul", &[&op.lhs, &op.rhs], &op.out, |_, t| t[0] * t[1]),
         Op::MulScalar(op) => {
             let value = scalar(op.rhs);
-            let key = format!("mul_scalar_{:x}", value.to_bits());
+            let key = key("mul_scalar", &[value]);
             arith!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0] * t[0].splat(value))
         }
         // Integer division truncates toward zero, as Burn's (Rust's) does.
         Op::Div(op) => arith!(cx, dtype, "div", &[&op.lhs, &op.rhs], &op.out, |_, t| t[0] / t[1]),
         Op::DivScalar(op) => {
             let value = scalar(op.rhs);
-            let key = format!("div_scalar_{:x}", value.to_bits());
+            let key = key("div_scalar", &[value]);
             arith!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0] / t[0].splat(value))
         }
         Op::Rem(op) => arith!(cx, dtype, "rem", &[&op.lhs, &op.rhs], &op.out, |_, t| {
@@ -42,7 +42,7 @@ pub(crate) fn lower(cx: &mut Lowering, dtype: DType, op: &Op) -> Result<(), Erro
         }),
         Op::RemScalar(op) => {
             let value = scalar(op.rhs);
-            let key = format!("rem_scalar_{:x}", value.to_bits());
+            let key = key("rem_scalar", &[value]);
             arith!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| {
                 Numeric::remainder(t[0], t[0].splat(value))
             })
@@ -60,7 +60,7 @@ pub(crate) fn lower(cx: &mut Lowering, dtype: DType, op: &Op) -> Result<(), Erro
         }
         Op::GreaterElem(op) => {
             let value = scalar(op.rhs);
-            let key = format!("greater_elem_{:x}", value.to_bits());
+            let key = key("greater_elem", &[value]);
             compare!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0].gt(t[0].splat(value)))
         }
         Op::GreaterEqual(op) => {
@@ -70,12 +70,12 @@ pub(crate) fn lower(cx: &mut Lowering, dtype: DType, op: &Op) -> Result<(), Erro
         }
         Op::GreaterEqualElem(op) => {
             let value = scalar(op.rhs);
-            let key = format!("greater_equal_elem_{:x}", value.to_bits());
+            let key = key("greater_equal_elem", &[value]);
             compare!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0].ge(t[0].splat(value)))
         }
         Op::LowerElem(op) => {
             let value = scalar(op.rhs);
-            let key = format!("lower_elem_{:x}", value.to_bits());
+            let key = key("lower_elem", &[value]);
             compare!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0].lt(t[0].splat(value)))
         }
         Op::LowerEqual(op) => {
@@ -85,22 +85,22 @@ pub(crate) fn lower(cx: &mut Lowering, dtype: DType, op: &Op) -> Result<(), Erro
         }
         Op::LowerEqualElem(op) => {
             let value = scalar(op.rhs);
-            let key = format!("lower_equal_elem_{:x}", value.to_bits());
+            let key = key("lower_equal_elem", &[value]);
             compare!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0].le(t[0].splat(value)))
         }
         Op::ClampMin(op) => {
             let value = scalar(op.rhs);
-            let key = format!("clamp_min_{:x}", value.to_bits());
+            let key = key("clamp_min", &[value]);
             arith!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0].max(t[0].splat(value)))
         }
         Op::ClampMax(op) => {
             let value = scalar(op.rhs);
-            let key = format!("clamp_max_{:x}", value.to_bits());
+            let key = key("clamp_max", &[value]);
             arith!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0].min(t[0].splat(value)))
         }
         Op::Clamp(op) => {
             let (low, high) = (scalar(op.min), scalar(op.max));
-            let key = format!("clamp_{:x}_{:x}", low.to_bits(), high.to_bits());
+            let key = key("clamp", &[low, high]);
             arith!(cx, dtype, &key, &[&op.tensor], &op.out, |_, t| {
                 t[0].max(t[0].splat(low)).min(t[0].splat(high))
             })
@@ -153,7 +153,7 @@ pub(crate) fn lower(cx: &mut Lowering, dtype: DType, op: &Op) -> Result<(), Erro
             // Burn sends integer exponents of floats here (`float_powf_scalar`
             // with a whole exponent): products for small ones, as `powf`.
             let p = scalar(op.rhs);
-            let key = format!("powi_scalar_{:x}", p.to_bits());
+            let key = key("powi_scalar", &[p]);
             match class(dtype) {
                 Class::Float => {
                     cx.elementwise::<Float, Float>(&key, &[&op.lhs], &op.out, |_, t| {
@@ -176,9 +176,19 @@ pub(crate) fn lower(cx: &mut Lowering, dtype: DType, op: &Op) -> Result<(), Erro
     }
 }
 
-/// The axes of `tensor`, all of them.
-fn all_axes(tensor: &TensorIr) -> Vec<usize> {
-    (0..tensor.shape.rank()).collect()
+/// `function::<K>(args)` with `K` the kind of `dtype`, for the operations of
+/// floats and signed integers; other dtypes are refused, `what` naming the
+/// operation.
+macro_rules! signed {
+    ($dtype:expr, $what:expr, $($function:ident)::+($($arg:expr),* $(,)?)) => {
+        match class($dtype) {
+            Class::Float => $($function)::+::<Float>($($arg),*),
+            Class::Int => $($function)::+::<Int>($($arg),*),
+            Class::UInt | Class::Bool => {
+                Err(Error::Unsupported(format!("{} of {:?} tensors", $what, $dtype)))
+            }
+        }
+    };
 }
 
 /// [`Lowering::reduce`] in the kind of `dtype`: floats and signed integers.
@@ -190,13 +200,7 @@ fn reduce(
     axes: &[usize],
     combine: Combine,
 ) -> Result<(), Error> {
-    match class(dtype) {
-        Class::Float => cx.reduce::<Float>(input, out, axes, combine),
-        Class::Int => cx.reduce::<Int>(input, out, axes, combine),
-        Class::UInt | Class::Bool => {
-            Err(Error::Unsupported(format!("{combine:?} of {dtype:?} tensors")))
-        }
-    }
+    signed!(dtype, format!("{combine:?}"), Lowering::reduce(cx, input, out, axes, combine))
 }
 
 /// The mean of `input` over `axes`, kept with size 1: its sum divided by the
@@ -208,11 +212,7 @@ fn mean(
     out: &TensorIr,
     axes: &[usize],
 ) -> Result<(), Error> {
-    match class(dtype) {
-        Class::Float => mean_of::<Float>(cx, input, out, axes),
-        Class::Int => mean_of::<Int>(cx, input, out, axes),
-        Class::UInt | Class::Bool => Err(Error::Unsupported(format!("Mean of {dtype:?} tensors"))),
-    }
+    signed!(dtype, "Mean", mean_of(cx, input, out, axes))
 }
 
 fn mean_of<K: Reducible + Arith>(
@@ -225,7 +225,7 @@ fn mean_of<K: Reducible + Arith>(
     let x = cx.input(input)?;
     let sum = cx.reduce_value::<K>(x, axes, Combine::Sum)?;
     let shape = cx.g.spec(sum)?.dims.clone();
-    let key = format!("mean_of_{count}");
+    let key = key("mean_of", &[count]);
     let mean = cx.map::<K, K>(&key, &[sum], &shape, |_, t| t[0] / t[0].splat(count))?;
     cx.output(out, mean)
 }
@@ -238,13 +238,7 @@ fn max_abs(
     out: &TensorIr,
     axes: &[usize],
 ) -> Result<(), Error> {
-    match class(dtype) {
-        Class::Float => max_abs_of::<Float>(cx, input, out, axes),
-        Class::Int => max_abs_of::<Int>(cx, input, out, axes),
-        Class::UInt | Class::Bool => {
-            Err(Error::Unsupported(format!("MaxAbs of {dtype:?} tensors")))
-        }
-    }
+    signed!(dtype, "MaxAbs", max_abs_of(cx, input, out, axes))
 }
 
 fn max_abs_of<K: Reducible + Numeric>(
@@ -270,13 +264,7 @@ fn extremes(
     axis: usize,
     combine: Combine,
 ) -> Result<(Value, Value), Error> {
-    match class(dtype) {
-        Class::Float => extremes_of::<Float>(cx, input, axis, combine),
-        Class::Int => extremes_of::<Int>(cx, input, axis, combine),
-        Class::UInt | Class::Bool => {
-            Err(Error::Unsupported(format!("{combine:?} with indices of {dtype:?} tensors")))
-        }
-    }
+    signed!(dtype, format!("{combine:?} with indices"), extremes_of(cx, input, axis, combine))
 }
 
 /// [`extremes`] in the kind `K`.

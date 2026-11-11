@@ -1,10 +1,8 @@
 //! Cases of `src/lower/base.rs`.
 
-#[allow(unused_imports)]
 use burn_backend::{Backend, BoolStore, Shape, Slice, TensorData};
 
-#[allow(unused_imports)]
-use crate::{boolean, case_list, float, int, matrix};
+use crate::{boolean, float, int, matrix};
 
 case_list!(
     permute_flip,

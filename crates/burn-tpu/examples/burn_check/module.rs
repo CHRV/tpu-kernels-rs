@@ -1,10 +1,8 @@
 //! Cases of `src/lower/module.rs`.
 
-#[allow(unused_imports)]
-use burn_backend::{Backend, BoolStore, TensorData, ops::AttentionModuleOptions};
+use burn_backend::{Backend, TensorData, ops::AttentionModuleOptions};
 
-#[allow(unused_imports)]
-use crate::{boolean, case_list, float, int, matrix};
+use crate::{float, matrix};
 
 case_list!(
     linear,

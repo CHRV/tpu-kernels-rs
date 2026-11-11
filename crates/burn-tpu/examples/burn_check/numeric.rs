@@ -1,11 +1,9 @@
 //! Cases of `src/lower/numeric.rs`.
 
-#[allow(unused_imports)]
 use burn_backend::{Backend, BoolStore, FloatDType, IntDType, TensorData};
 use burn_std::PadMode;
 
-#[allow(unused_imports)]
-use crate::{boolean, case_list, float, int, matrix};
+use crate::{boolean, float, hashed, int, matrix};
 
 case_list!(
     add_broadcast,
@@ -29,12 +27,7 @@ case_list!(
 
 /// A `[rows, columns]` integer matrix of values in `[-100, 100]`.
 fn ints(rows: usize, columns: usize, seed: u32) -> TensorData {
-    let values: Vec<i32> = (0..rows * columns)
-        .map(|i| {
-            let h = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed.wrapping_mul(40_503));
-            (h % 201) as i32 - 100
-        })
-        .collect();
+    let values: Vec<i32> = hashed(rows * columns, seed).map(|h| (h % 201) as i32 - 100).collect();
     TensorData::new(values, [rows, columns])
 }
 
@@ -47,12 +40,7 @@ fn nonzero(rows: usize, columns: usize, seed: u32) -> TensorData {
 
 /// [`ints`] with few distinct values, so that ties are common.
 fn ties(rows: usize, columns: usize, seed: u32) -> TensorData {
-    let values: Vec<i32> = (0..rows * columns)
-        .map(|i| {
-            let h = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed.wrapping_mul(40_503));
-            (h % 5) as i32 - 2
-        })
-        .collect();
+    let values: Vec<i32> = hashed(rows * columns, seed).map(|h| (h % 5) as i32 - 2).collect();
     TensorData::new(values, [rows, columns])
 }
 

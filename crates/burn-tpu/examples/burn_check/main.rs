@@ -10,22 +10,14 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::future::Future;
-use std::io::Write;
-use std::process::{Command, Stdio};
-use std::task::{Context, Poll, Waker};
-
 use burn_backend::{Backend, TensorData};
 use burn_tpu::{TpuDevice, take_checked_programs};
 
-/// The output of a future that is ready at once.
-pub(crate) fn ready<T>(future: impl Future<Output = T>) -> T {
-    let mut future = std::pin::pin!(future);
-    match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(value) => value,
-        Poll::Pending => panic!("the backend's read is not ready"),
-    }
-}
+// `ready` and `verify` are the tests' own.
+#[path = "../../tests/common/mod.rs"]
+mod common;
+
+pub(crate) use common::ready;
 
 pub(crate) fn float<B: Backend>(t: B::FloatTensorPrimitive) -> TensorData {
     ready(B::float_into_data(t)).expect("float read")
@@ -42,13 +34,16 @@ pub(crate) fn boolean<B: Backend>(t: B::BoolTensorPrimitive) -> TensorData {
 /// A `[rows, columns]` float matrix of values in about `[-2, 2]`, the same
 /// on every backend.
 pub(crate) fn matrix(rows: usize, columns: usize, seed: u32) -> TensorData {
-    let values: Vec<f32> = (0..rows * columns)
-        .map(|i| {
-            let h = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed.wrapping_mul(40_503));
-            (h % 4001) as f32 / 1000.0 - 2.0
-        })
-        .collect();
+    let values: Vec<f32> =
+        hashed(rows * columns, seed).map(|h| (h % 4001) as f32 / 1000.0 - 2.0).collect();
     TensorData::new(values, [rows, columns])
+}
+
+/// `count` pseudo-random `u32`s of `seed` (a multiplicative hash of the
+/// index), the same on every run and backend.
+pub(crate) fn hashed(count: usize, seed: u32) -> impl Iterator<Item = u32> {
+    (0..count as u32)
+        .map(move |i| i.wrapping_mul(2_654_435_761).wrapping_add(seed.wrapping_mul(40_503)))
 }
 
 /// A case: its name, and its results on `Tpu` and on `Flex`.
@@ -63,7 +58,8 @@ pub(crate) const EXACT: f64 = 1e-5;
 /// (`examples/unary_math`, `examples/more_math` of tpu-runtime).
 pub(crate) const TRANSCENDENTAL: f64 = 2e-4;
 
-/// Tolerance of powers computed as `exp(p ln x)`, whose error grows with `p`.
+/// Tolerance of powers (`math.powf`, measured within 4.3e-6 on a v5e, and
+/// products of many factors), whose error grows with the exponent.
 pub(crate) const POWER: f64 = 1e-3;
 
 /// The cases of the functions named, each generic over the backend:
@@ -74,19 +70,13 @@ macro_rules! case_list {
         pub(crate) fn cases() -> Vec<$crate::Case> {
             vec![$((
                 stringify!($name),
-                {
-                    #[allow(unused_variables)]
-                    let tolerance = $crate::EXACT;
-                    $(let tolerance = $tolerance;)?
-                    tolerance
-                },
+                None$(.or(Some($tolerance)))?.unwrap_or($crate::EXACT),
                 || $name::<burn_tpu::Tpu>(&$crate::device()),
                 || $name::<burn_flex::Flex>(&burn_flex::FlexDevice),
             )),*]
         }
     };
 }
-pub(crate) use case_list;
 
 // One file of cases per file of `src/lower`.
 mod activation;
@@ -158,25 +148,12 @@ fn main() {
         }
     }
     if check {
-        verify(&take_checked_programs());
+        let programs = take_checked_programs();
+        common::verify(&programs);
+        println!("{} programs verified", programs.len());
     }
     if failures > 0 {
         println!("{failures} failed");
         std::process::exit(1);
     }
-}
-
-/// Verifies programs with `tools/mosaic/check_hlo.py` (`.venv-jax`).
-fn verify(programs: &[String]) {
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut child = Command::new(root.join(".venv-jax/bin/python"))
-        .arg("-I")
-        .arg(root.join("tools/mosaic/check_hlo.py"))
-        .arg("-")
-        .stdin(Stdio::piped())
-        .spawn()
-        .expect("cannot run check_hlo.py (scripts/setup-jax.sh makes .venv-jax)");
-    child.stdin.take().unwrap().write_all(programs.join("\n").as_bytes()).unwrap();
-    assert!(child.wait().unwrap().success(), "check_hlo.py refused a program");
-    println!("{} programs verified", programs.len());
 }

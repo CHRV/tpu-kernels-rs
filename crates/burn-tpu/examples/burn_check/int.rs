@@ -1,10 +1,8 @@
 //! Cases of `src/lower/int.rs`.
 
-#[allow(unused_imports)]
-use burn_backend::{Backend, BoolStore, TensorData};
+use burn_backend::{Backend, TensorData};
 
-#[allow(unused_imports)]
-use crate::{boolean, case_list, float, int, matrix};
+use crate::int;
 
 case_list!(bitwise_binary, bitwise_scalar, bitwise_not, shifts, shift_scalars, shifts_unsigned,);
 

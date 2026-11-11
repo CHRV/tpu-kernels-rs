@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use tpu_runtime::{CompiledProgram, DeviceArray, Runtime};
 use tpu_types::HostArray;
@@ -25,7 +25,7 @@ enum Command {
 
 /// The thread that owns the runtime.
 struct Thread {
-    commands: Mutex<Sender<Command>>,
+    commands: Sender<Command>,
     /// Ids of arrays, shared by every core so that they never collide.
     next: AtomicU64,
     cores: usize,
@@ -58,12 +58,7 @@ impl Pjrt {
         command: impl FnOnce(Sender<Result<T, Error>>) -> Command,
     ) -> Result<T, Error> {
         let (reply, answer) = channel();
-        self.thread
-            .commands
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .send(command(reply))
-            .map_err(|_| stopped())?;
+        self.thread.commands.send(command(reply)).map_err(|_| stopped())?;
         answer.recv().map_err(|_| stopped())?
     }
 
@@ -85,7 +80,7 @@ fn spawn() -> Result<Thread, String> {
         .spawn(move || serve(&receiver, &ready))
         .map_err(|e| format!("cannot start the PJRT thread: {e}"))?;
     let cores = started.recv().map_err(|_| "the PJRT thread stopped".to_owned())??;
-    Ok(Thread { commands: Mutex::new(commands), next: AtomicU64::new(0), cores })
+    Ok(Thread { commands, next: AtomicU64::new(0), cores })
 }
 
 impl Engine for Pjrt {
@@ -101,12 +96,7 @@ impl Engine for Pjrt {
 
     fn free(&self, buffer: BufferId) {
         // A stopped thread has freed everything already.
-        let _ = self
-            .thread
-            .commands
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .send(Command::Free(buffer));
+        let _ = self.thread.commands.send(Command::Free(buffer));
     }
 
     fn run(&self, program: &Arc<Program>, inputs: &[BufferId]) -> Result<Vec<BufferId>, Error> {
@@ -134,8 +124,9 @@ fn serve(commands: &Receiver<Command>, ready: &Sender<Result<usize, String>>) {
     };
     let _ = ready.send(Ok(cores.len()));
     let mut arrays: HashMap<BufferId, DeviceArray> = HashMap::new();
-    let mut programs: HashMap<(usize, String), CompiledProgram> = HashMap::new();
-    let runtime_error = |e: tpu_runtime::Error| Error::Engine(e.to_string());
+    // Compiled programs of each core, by their text.
+    let mut programs: Vec<HashMap<String, CompiledProgram>> =
+        cores.iter().map(|_| HashMap::new()).collect();
     let missing = |id: BufferId| Error::Engine(format!("no array {id}"));
     while let Ok(command) = commands.recv() {
         match command {
@@ -143,37 +134,33 @@ fn serve(commands: &Receiver<Command>, ready: &Sender<Result<usize, String>>) {
                 let result = cores[core].upload(&array).map(|a| {
                     arrays.insert(id, a);
                 });
-                let _ = reply.send(result.map_err(runtime_error));
+                let _ = reply.send(result.map_err(Error::from));
             }
             Command::Download(id, reply) => {
-                let result = arrays
-                    .get(&id)
-                    .ok_or_else(|| missing(id))
-                    .and_then(|a| a.to_host().map_err(runtime_error));
+                let result =
+                    arrays.get(&id).ok_or_else(|| missing(id)).and_then(|a| Ok(a.to_host()?));
                 let _ = reply.send(result);
             }
             Command::Free(id) => {
                 arrays.remove(&id);
             }
             Command::Run(core, program, inputs, outputs, reply) => {
-                let mut run = || {
-                    let key = (core, program.text.clone());
-                    if !programs.contains_key(&key) {
-                        let compiled = cores[core]
-                            .compile_stablehlo(
-                                program.text.clone(),
-                                program.inputs.clone(),
-                                program.outputs.clone(),
-                                Vec::new(),
-                            )
-                            .map_err(runtime_error)?;
-                        programs.insert(key.clone(), compiled);
+                let mut run = || -> Result<(), Error> {
+                    let compiled = &mut programs[core];
+                    if !compiled.contains_key(program.text.as_str()) {
+                        let program = cores[core].compile_stablehlo(
+                            program.text.clone(),
+                            program.inputs.clone(),
+                            program.outputs.clone(),
+                            Vec::new(),
+                        )?;
+                        compiled.insert(program.stablehlo().to_owned(), program);
                     }
                     let args = inputs
                         .iter()
                         .map(|id| arrays.get(id).ok_or_else(|| missing(*id)))
                         .collect::<Result<Vec<_>, _>>()?;
-                    let results = programs[&key].run_device(&args).map_err(runtime_error)?;
+                    let results = compiled[program.text.as_str()].run_device(&args)?;
                     for (id, array) in outputs.iter().zip(results) {
                         arrays.insert(*id, array);
                     }

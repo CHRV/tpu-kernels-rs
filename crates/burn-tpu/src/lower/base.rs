@@ -7,7 +7,7 @@ use tpu_hlo::Value;
 use tpu_kiln::{Float, Int, IntDType, UInt};
 use tpu_types::{DType, TensorSpec};
 
-use super::{Class, Lowering, class, compare, dims, scalar, unsupported};
+use super::{Class, Lowering, all_axes, class, compare, dims, key, scalar, unsupported};
 use crate::kernels::Combine;
 use crate::{Error, dtype};
 
@@ -57,10 +57,7 @@ pub(crate) fn lower(cx: &mut Lowering, op: &Op) -> Result<(), Error> {
             let mut reversed = Vec::new();
             for dim in 0..rank {
                 let size = op.tensor.shape[dim] as i64;
-                let (lo, hi, step) = match op.ranges.get(dim) {
-                    Some(range) => selected(range, size)?,
-                    None => (0, size, 1),
-                };
+                let (lo, hi, step) = selected(op.ranges.get(dim), size)?;
                 if step > 0 {
                     start.push(lo);
                     limit.push(hi);
@@ -86,10 +83,7 @@ pub(crate) fn lower(cx: &mut Lowering, op: &Op) -> Result<(), Error> {
             let (mut low, mut high, mut region) = (Vec::new(), Vec::new(), Vec::new());
             for dim in 0..rank {
                 let size = op.tensor.shape[dim] as i64;
-                let (lo, hi, step) = match op.ranges.get(dim) {
-                    Some(range) => selected(range, size)?,
-                    None => (0, size, 1),
-                };
+                let (lo, hi, step) = selected(op.ranges.get(dim), size)?;
                 if step != 1 {
                     return Err(Error::Unsupported("slice assignment with a step".to_owned()));
                 }
@@ -151,13 +145,13 @@ pub(crate) fn lower(cx: &mut Lowering, op: &Op) -> Result<(), Error> {
         Op::EqualElem(op) => {
             // The constant is part of the body, so it is part of the key.
             let value = scalar(op.rhs);
-            let key = format!("equal_elem_{:x}", value.to_bits());
+            let key = key("equal_elem", &[value]);
             let dtype = op.lhs.dtype;
             compare!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0].eq_tile(t[0].splat(value)))
         }
         Op::NotEqualElem(op) => {
             let value = scalar(op.rhs);
-            let key = format!("not_equal_elem_{:x}", value.to_bits());
+            let key = key("not_equal_elem", &[value]);
             let dtype = op.lhs.dtype;
             compare!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0].ne_tile(t[0].splat(value)))
         }
@@ -179,7 +173,7 @@ pub(crate) fn lower(cx: &mut Lowering, op: &Op) -> Result<(), Error> {
         Op::MaskFill(op) => {
             // `value` where the mask is true, else `tensor`.
             let value = scalar(op.value);
-            let key = format!("mask_fill_{:x}", value.to_bits());
+            let key = key("mask_fill", &[value]);
             let mask = cx.input(&op.mask)?;
             let tensor = cx.input(&op.tensor)?;
             let filled =
@@ -188,14 +182,8 @@ pub(crate) fn lower(cx: &mut Lowering, op: &Op) -> Result<(), Error> {
                     .select(t[1].splat(value), t[1]))?;
             cx.output(&op.out, filled)
         }
-        Op::All(op) => {
-            let axes: Vec<usize> = (0..op.input.shape.rank()).collect();
-            all_any(cx, &op.input, &op.out, &axes, Combine::Min)
-        }
-        Op::Any(op) => {
-            let axes: Vec<usize> = (0..op.input.shape.rank()).collect();
-            all_any(cx, &op.input, &op.out, &axes, Combine::Max)
-        }
+        Op::All(op) => all_any(cx, &op.input, &op.out, &all_axes(&op.input), Combine::Min),
+        Op::Any(op) => all_any(cx, &op.input, &op.out, &all_axes(&op.input), Combine::Max),
         Op::AllDim(op) => all_any(cx, &op.input, &op.out, &[op.axis], Combine::Min),
         Op::AnyDim(op) => all_any(cx, &op.input, &op.out, &[op.axis], Combine::Max),
         Op::Ones(op) => {
@@ -212,8 +200,12 @@ pub(crate) fn lower(cx: &mut Lowering, op: &Op) -> Result<(), Error> {
 
 /// The elements of a dimension of `size` that `range` selects, as Burn
 /// selects them: `start..end` (clamped, a negative index counting from the
-/// end) by `step`. The step is negative for a reversed range.
-fn selected(range: &Slice, size: i64) -> Result<(i64, i64, i64), Error> {
+/// end) by `step`, the whole dimension without a range. The step is
+/// negative for a reversed range.
+fn selected(range: Option<&Slice>, size: i64) -> Result<(i64, i64, i64), Error> {
+    let Some(range) = range else {
+        return Ok((0, size, 1));
+    };
     if range.step == 0 {
         return Err(Error::Lowering("a slice with a step of zero".to_owned()));
     }

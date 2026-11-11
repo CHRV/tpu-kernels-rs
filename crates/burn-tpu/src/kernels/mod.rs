@@ -12,7 +12,7 @@ mod matmul;
 mod reduce;
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 
 use tpu_hlo::{Graph, MosaicCall, Value};
 use tpu_kernel::Kernel;
@@ -24,7 +24,7 @@ pub(crate) use elementwise::map;
 pub(crate) use matmul::matmul;
 pub(crate) use reduce::{Combine, Reducible, reduce};
 
-use crate::Error;
+use crate::{Error, lock};
 
 /// A kind of tile a kernel computes with, and its 32-bit dtype.
 pub(crate) trait Compute: Data {
@@ -70,10 +70,6 @@ pub(crate) fn round_up(value: i64, step: i64) -> i64 {
 
 /// Kernels already lowered, by a key naming the kernel and its shapes.
 static CALLS: Mutex<Option<HashMap<String, MosaicCall>>> = Mutex::new(None);
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 /// The call of the kernel `key` names, built by `build` the first time.
 /// `key` must tell apart every kernel `build` could make: its operation,

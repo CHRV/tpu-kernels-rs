@@ -63,6 +63,11 @@ pub(crate) fn unsupported(op: &impl std::fmt::Debug) -> Error {
     Error::Unsupported(name)
 }
 
+/// The axes of `tensor`, all of them.
+pub(crate) fn all_axes(tensor: &TensorIr) -> Vec<usize> {
+    (0..tensor.shape.rank()).collect()
+}
+
 /// The dimensions of `tensor`, as the graph writes them.
 pub(crate) fn dims(tensor: &TensorIr) -> Vec<i64> {
     tensor.shape.iter().map(|&d| d as i64).collect()
@@ -217,30 +222,36 @@ impl Lowering {
         rhs: &TensorIr,
         out: &TensorIr,
     ) -> Result<(), Error> {
-        let out_dims = dims(out);
-        let rank = out_dims.len();
-        if rank < 2 || lhs.shape.rank() != rank || rhs.shape.rank() != rank {
-            return Err(Error::Lowering(format!(
-                "matmul of {:?} and {:?} into {:?}",
-                lhs.shape, rhs.shape, out.shape
-            )));
-        }
-        let batch_dims = &out_dims[..rank - 2];
-        let batch: i64 = batch_dims.iter().product();
-        let (m, n) = (out_dims[rank - 2], out_dims[rank - 1]);
-        let k = lhs.shape[rank - 1] as i64;
-        let mut lhs_dims = batch_dims.to_vec();
-        lhs_dims.extend([m, k]);
-        let mut rhs_dims = batch_dims.to_vec();
-        rhs_dims.extend([k, n]);
         let l = self.input_as(lhs, DType::F32)?;
-        let l = self.broadcast(l, &lhs_dims)?;
-        let l = self.g.reshape(l, &[batch, m, k])?;
         let r = self.input_as(rhs, DType::F32)?;
-        let r = self.broadcast(r, &rhs_dims)?;
-        let r = self.g.reshape(r, &[batch, k, n])?;
-        let product = kernels::matmul(&mut self.g, l, r)?;
+        let product = self.matmul_values(l, r)?;
         self.output(out, product)
+    }
+
+    /// [`Lowering::matmul`] on values of the program, converted to `f32`:
+    /// of one rank of at least 2, the leading dimensions broadcast.
+    pub(crate) fn matmul_values(&mut self, lhs: Value, rhs: Value) -> Result<Value, Error> {
+        let (l, r) = (self.g.spec(lhs)?.dims.clone(), self.g.spec(rhs)?.dims.clone());
+        let rank = l.len();
+        if rank < 2 || r.len() != rank || l[rank - 1] != r[rank - 2] {
+            return Err(Error::Lowering(format!("matmul of {l:?} and {r:?}")));
+        }
+        let batch_dims: Vec<i64> = (0..rank - 2).map(|d| l[d].max(r[d])).collect();
+        let batch: i64 = batch_dims.iter().product();
+        let (m, k, n) = (l[rank - 2], l[rank - 1], r[rank - 1]);
+        let mut as_batches = |value: Value, rows: i64, columns: i64| -> Result<Value, Error> {
+            let value = self.convert(value, DType::F32)?;
+            let mut dims = batch_dims.clone();
+            dims.extend([rows, columns]);
+            let value = self.broadcast(value, &dims)?;
+            Ok(self.g.reshape(value, &[batch, rows, columns])?)
+        };
+        let l = as_batches(lhs, m, k)?;
+        let r = as_batches(rhs, k, n)?;
+        let product = kernels::matmul(&mut self.g, l, r)?;
+        let mut dims = batch_dims;
+        dims.extend([m, n]);
+        Ok(self.g.reshape(product, &dims)?)
     }
 
     /// The value the program computed for `tensor`.
@@ -278,6 +289,17 @@ pub(crate) fn lower(cx: &mut Lowering, op: &OperationIr) -> Result<(), Error> {
         OperationIr::Custom(op) => Err(Error::Unsupported(format!("custom operation {}", op.id))),
         OperationIr::Distributed(op) => Err(unsupported(op)),
     }
+}
+
+/// The key of a kernel computing `name` with `constants` (their bits in
+/// hexadecimal): every constant a body uses must be in its key, since two
+/// bodies with one key are taken for one kernel.
+pub(crate) fn key(name: &str, constants: &[f64]) -> String {
+    let mut key = name.to_owned();
+    for constant in constants {
+        key.push_str(&format!("_{:x}", constant.to_bits()));
+    }
+    key
 }
 
 /// A scalar of Burn's IR as the `f64` Kiln's `splat` and the graph's

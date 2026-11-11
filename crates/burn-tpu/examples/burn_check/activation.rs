@@ -1,10 +1,8 @@
 //! Cases of `src/lower/activation.rs`.
 
-#[allow(unused_imports)]
-use burn_backend::{Backend, BoolStore, TensorData};
+use burn_backend::{Backend, TensorData};
 
-#[allow(unused_imports)]
-use crate::{boolean, case_list, float, int, matrix};
+use crate::{float, matrix};
 
 case_list!(
     softmax,

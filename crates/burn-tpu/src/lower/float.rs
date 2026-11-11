@@ -5,7 +5,7 @@ use burn_backend::DType;
 use burn_ir::FloatOperationIr as Op;
 use tpu_kiln::{Float, FloatDType, Int, IntDType, Tile, UInt, UIntDType};
 
-use super::{Class, Lowering, class, scalar, unsupported};
+use super::{Class, Lowering, class, key, scalar, unsupported};
 use crate::Error;
 
 pub(crate) fn lower(cx: &mut Lowering, _dtype: DType, op: &Op) -> Result<(), Error> {
@@ -112,7 +112,7 @@ pub(crate) fn lower(cx: &mut Lowering, _dtype: DType, op: &Op) -> Result<(), Err
         }
         Op::PowfScalar(op) => {
             let exponent = scalar(op.rhs);
-            let key = format!("powf_scalar_{:x}", exponent.to_bits());
+            let key = key("powf_scalar", &[exponent]);
             cx.elementwise::<Float, Float>(&key, &[&op.lhs], &op.out, |_, t| {
                 powf_scalar(t[0], exponent)
             })
@@ -193,10 +193,9 @@ fn arc_tanh(x: Tile<'_, 2, Float>) -> Tile<'_, 2, Float> {
 /// integers through `powi`: for `|p| <= 8`, products of `x` and a
 /// reciprocal for negative `p`, whatever the sign of `x`.
 ///
-/// Other exponents go through `exp(p ln|x|)`, which is exact up to the
-/// sign: `x^p` of a negative `x` is negative for an odd integer `p`, and
-/// NaN for any other `p` (`powf` gives NaN, and so does `ln` of a negative
-/// number: the sign is selected here instead of relying on `ln`).
+/// Other exponents go through `powf(|x|, p)` (`math.powf`), exact up to
+/// the sign: `x^p` of a negative `x` is negative for an odd integer `p`, and
+/// NaN for any other `p`: the sign is selected here, from `|x|`'s power.
 pub(crate) fn powf_scalar(x: Tile<'_, 2, Float>, p: f64) -> Tile<'_, 2, Float> {
     if p.fract() == 0.0 && p.abs() <= 8.0 {
         let mut product = x.splat(1.0);
@@ -205,7 +204,7 @@ pub(crate) fn powf_scalar(x: Tile<'_, 2, Float>, p: f64) -> Tile<'_, 2, Float> {
         }
         return if p < 0.0 { 1.0 / product } else { product };
     }
-    let magnitude = (x.splat(p) * x.abs().ln()).exp();
+    let magnitude = x.abs().powf(x.splat(p));
     let negative = x.lt(x.splat(0.0));
     if p.fract() != 0.0 {
         let nan = x.splat(f64::NAN);
@@ -220,11 +219,11 @@ pub(crate) fn powf_scalar(x: Tile<'_, 2, Float>, p: f64) -> Tile<'_, 2, Float> {
 ///
 /// The integrality of `p` is found by converting it to `s32` and back, so
 /// an exponent beyond the `s32` range counts as not integral (NaN for a
-/// negative `x`). Not matched: `powf(1, NaN)` and `powf(1, inf)`, which are
-/// 1 in C and NaN here.
+/// negative `x`). `powf(1, NaN)` and `powf(1, inf)` are what Mosaic's
+/// `math.powf` gives for them (1 in C).
 fn powf<'c>(x: Tile<'c, 2, Float>, p: Tile<'c, 2, Float>) -> Tile<'c, 2, Float> {
     let zero = x.splat(0.0);
-    let magnitude = (p * x.abs().ln()).exp();
+    let magnitude = x.abs().powf(p);
     let p_int = p.cast(IntDType::S32);
     let integral = p_int.cast(FloatDType::F32).eq_tile(p);
     let odd = (p_int & 1).eq_tile(p_int.splat(1.0));

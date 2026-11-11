@@ -3,12 +3,12 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use tpu_types::HostArray;
 
 use super::{BufferId, Engine, Program};
-use crate::Error;
+use crate::{Error, lock};
 
 thread_local! {
     /// Programs this thread had a [`Check`] engine run since the last
@@ -21,10 +21,6 @@ thread_local! {
 /// to run, on this thread, since the last call, in order.
 pub fn take_checked_programs() -> Vec<String> {
     PROGRAMS.with(|programs| std::mem::take(&mut *programs.borrow_mut()))
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The arrays of the check device.

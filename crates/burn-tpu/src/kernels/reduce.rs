@@ -29,56 +29,45 @@ pub(crate) trait Reducible: Compute {
     fn pair<'c>(combine: Combine, a: Tile<'c, 2, Self>, b: Tile<'c, 2, Self>) -> Tile<'c, 2, Self>;
 }
 
-impl Reducible for Float {
-    fn identity(combine: Combine) -> f64 {
-        match combine {
-            Combine::Sum => 0.0,
-            Combine::Max => f64::NEG_INFINITY,
-            Combine::Min => f64::INFINITY,
-        }
-    }
+/// The kinds whose tiles have sums, maxima and minima, with the identity of
+/// each (`max` and `min` of the type for the integers).
+macro_rules! reducible {
+    ($($kind:ident: $max_identity:expr, $min_identity:expr;)*) => {$(
+        impl Reducible for $kind {
+            fn identity(combine: Combine) -> f64 {
+                match combine {
+                    Combine::Sum => 0.0,
+                    Combine::Max => $max_identity,
+                    Combine::Min => $min_identity,
+                }
+            }
 
-    fn along_lanes<'c>(combine: Combine, x: Tile<'c, 2, Self>) -> Tile<'c, 2, Self> {
-        match combine {
-            Combine::Sum => x.sum(1),
-            Combine::Max => x.reduce_max(1),
-            Combine::Min => x.reduce_min(1),
-        }
-    }
+            fn along_lanes<'c>(combine: Combine, x: Tile<'c, 2, Self>) -> Tile<'c, 2, Self> {
+                match combine {
+                    Combine::Sum => x.sum(1),
+                    Combine::Max => x.reduce_max(1),
+                    Combine::Min => x.reduce_min(1),
+                }
+            }
 
-    fn pair<'c>(combine: Combine, a: Tile<'c, 2, Self>, b: Tile<'c, 2, Self>) -> Tile<'c, 2, Self> {
-        match combine {
-            Combine::Sum => a + b,
-            Combine::Max => a.max(b),
-            Combine::Min => a.min(b),
+            fn pair<'c>(
+                combine: Combine,
+                a: Tile<'c, 2, Self>,
+                b: Tile<'c, 2, Self>,
+            ) -> Tile<'c, 2, Self> {
+                match combine {
+                    Combine::Sum => a + b,
+                    Combine::Max => a.max(b),
+                    Combine::Min => a.min(b),
+                }
+            }
         }
-    }
+    )*};
 }
 
-impl Reducible for Int {
-    fn identity(combine: Combine) -> f64 {
-        match combine {
-            Combine::Sum => 0.0,
-            Combine::Max => f64::from(i32::MIN),
-            Combine::Min => f64::from(i32::MAX),
-        }
-    }
-
-    fn along_lanes<'c>(combine: Combine, x: Tile<'c, 2, Self>) -> Tile<'c, 2, Self> {
-        match combine {
-            Combine::Sum => x.sum(1),
-            Combine::Max => x.reduce_max(1),
-            Combine::Min => x.reduce_min(1),
-        }
-    }
-
-    fn pair<'c>(combine: Combine, a: Tile<'c, 2, Self>, b: Tile<'c, 2, Self>) -> Tile<'c, 2, Self> {
-        match combine {
-            Combine::Sum => a + b,
-            Combine::Max => a.max(b),
-            Combine::Min => a.min(b),
-        }
-    }
+reducible! {
+    Float: f64::NEG_INFINITY, f64::INFINITY;
+    Int: f64::from(i32::MIN), f64::from(i32::MAX);
 }
 
 /// Rows of a block of the reduction kernel.
@@ -106,7 +95,7 @@ pub(crate) fn reduce<K: Reducible>(
     }
     let kept: Vec<usize> = (0..rank).filter(|d| !axes.contains(d)).collect();
     let mut order = kept.clone();
-    order.extend(axes.iter().copied().filter(|a| !kept.contains(a)));
+    order.extend_from_slice(axes);
     let mut result_dims = spec.dims.clone();
     for &axis in axes {
         result_dims[axis] = 1;

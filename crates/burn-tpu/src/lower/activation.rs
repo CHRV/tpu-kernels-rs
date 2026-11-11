@@ -4,7 +4,7 @@ use burn_ir::ActivationOperationIr as Op;
 use tpu_hlo::Value;
 use tpu_kiln::{Float, Tile};
 
-use super::{Lowering, dims, scalar};
+use super::{Lowering, dims, key, scalar};
 use crate::Error;
 use crate::kernels::Combine;
 
@@ -43,14 +43,14 @@ pub(crate) fn lower(cx: &mut Lowering, op: &Op) -> Result<(), Error> {
         }
         Op::LeakyRelu(op) => {
             let slope = scalar(op.rhs);
-            let key = format!("leaky_relu_{:x}", slope.to_bits());
+            let key = key("leaky_relu", &[slope]);
             cx.elementwise::<Float, Float>(&key, &[&op.lhs], &op.out, |_, t| {
                 t[0].ge(t[0].splat(0.0)).select(t[0], t[0] * t[0].splat(slope))
             })
         }
         Op::HardSigmoid(op) => {
             let (alpha, beta) = (scalar(op.alpha), scalar(op.beta));
-            let key = format!("hard_sigmoid_{:x}_{:x}", alpha.to_bits(), beta.to_bits());
+            let key = key("hard_sigmoid", &[alpha, beta]);
             cx.elementwise::<Float, Float>(&key, &[&op.tensor], &op.out, |_, t| {
                 let linear = t[0] * t[0].splat(alpha) + t[0].splat(beta);
                 linear.max(t[0].splat(0.0)).min(t[0].splat(1.0))
@@ -151,24 +151,6 @@ fn log_sigmoid<'c, const D: usize>(x: Tile<'c, D, Float>) -> Tile<'c, D, Float> 
     x.min(x.splat(0.0)) - (one + e).ln()
 }
 
-/// The error function, Abramowitz and Stegun's formula 7.1.26 (absolute error
-/// under `1.5e-7`), as `tpu-transformer-kernels` computes it.
-fn erf<'c, const D: usize>(x: Tile<'c, D, Float>) -> Tile<'c, D, Float> {
-    let z = x.abs();
-    let one = z.splat(1.0);
-    let p = z.splat(0.327_591_1);
-    let t = one / (one + p * z);
-    let mut poly = t.splat(1.061_405_429);
-    for coefficient in [-1.453_152_027, 1.421_413_741, -0.284_496_736, 0.254_829_592] {
-        let product = poly * t;
-        poly = product + t.splat(coefficient);
-    }
-    poly *= t;
-    let tail = poly * (-(z * z)).exp();
-    let erf_abs = one - tail;
-    x.lt(x.splat(0.0)).select(-erf_abs, erf_abs)
-}
-
 /// `x (1 + erf(x / sqrt 2)) / 2`, the exact Gelu of Burn.
 fn gelu<'c, const D: usize>(x: Tile<'c, D, Float>) -> Tile<'c, D, Float> {
     let cdf = half_erf_plus_half(x);
@@ -186,7 +168,7 @@ fn gelu_derivative<'c, const D: usize>(x: Tile<'c, D, Float>) -> Tile<'c, D, Flo
 /// `(1 + erf(x / sqrt 2)) / 2`, the normal distribution function.
 fn half_erf_plus_half<'c, const D: usize>(x: Tile<'c, D, Float>) -> Tile<'c, D, Float> {
     let one = x.splat(1.0);
-    (one + erf(x * x.splat(std::f64::consts::FRAC_1_SQRT_2))) * x.splat(0.5)
+    (one + (x * x.splat(std::f64::consts::FRAC_1_SQRT_2)).erf()) * x.splat(0.5)
 }
 
 /// `1 / sqrt(2 pi)`.

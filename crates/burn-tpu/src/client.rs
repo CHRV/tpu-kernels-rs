@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use burn_backend::{DType, DTypeUsage, DTypeUsageSet, ExecutionError, Shape, TensorData};
 use burn_ir::{GraphBindings, GraphId, OperationIr, TensorId, TensorIr};
@@ -12,7 +12,7 @@ use burn_router::{Graph, MultiBackendBridge, RouterChannel, RouterClient, Router
 use burn_std::future::DynFut;
 
 use crate::engine::{self, BufferId, Engine};
-use crate::{Error, TpuDevice, dtype, trace};
+use crate::{Error, TpuDevice, dtype, lock, trace};
 
 /// Ids of tensors, unique in the process (router tensors of every client).
 static TENSOR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -134,12 +134,6 @@ struct Inner {
 #[derive(Clone)]
 pub struct TpuClient {
     inner: Arc<Inner>,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    // A panic while holding the lock leaves the state as the panicking
-    // operation left it; later operations report their own errors.
-    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl TpuClient {

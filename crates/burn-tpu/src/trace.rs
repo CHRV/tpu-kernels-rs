@@ -31,7 +31,7 @@ pub(crate) fn run(state: &mut State, engine: &dyn Engine) -> Result<(), Error> {
     for op in &mut operations {
         op.visit_mut(&mut Resolve(state));
     }
-    let dropped: Vec<TensorId> = operations
+    let dropped: HashSet<TensorId> = operations
         .iter()
         .filter_map(|op| match op {
             OperationIr::Drop(tensor) => Some(tensor.id),
@@ -43,9 +43,7 @@ pub(crate) fn run(state: &mut State, engine: &dyn Engine) -> Result<(), Error> {
         // Nothing these operations compute has a value: later reads say why.
         let reason = error.to_string();
         for op in &operations {
-            for tensor in op.outputs() {
-                state.failed.insert(tensor.id, reason.clone());
-            }
+            fail(state, op, &reason);
         }
     }
     for id in dropped {
@@ -61,7 +59,7 @@ fn execute(
     state: &mut State,
     engine: &dyn Engine,
     operations: &[OperationIr],
-    dropped: &[TensorId],
+    dropped: &HashSet<TensorId>,
 ) -> Result<(), Error> {
     let mut cx = Lowering::default();
     for op in operations {
@@ -75,11 +73,8 @@ fn execute(
                 Err(error) => error.to_string(),
             },
         };
-        for tensor in op.outputs() {
-            state.failed.insert(tensor.id, reason.clone());
-        }
+        fail(state, op, &reason);
     }
-    let dropped: HashSet<TensorId> = dropped.iter().copied().collect();
     let results: Vec<TensorIr> =
         cx.defined.iter().filter(|t| !dropped.contains(&t.id)).cloned().collect();
     if results.is_empty() {
@@ -109,6 +104,13 @@ fn execute(
         state.stored.insert(tensor.id, stored);
     }
     Ok(())
+}
+
+/// Records that the results of `op` have no value, for `reason`.
+fn fail(state: &mut State, op: &OperationIr, reason: &str) {
+    for tensor in op.outputs() {
+        state.failed.insert(tensor.id, reason.to_owned());
+    }
 }
 
 /// The engine's array of the argument `tensor`, uploading its value if it
