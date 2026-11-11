@@ -15,7 +15,7 @@ use crate::attributes::{
     DenseSplatAttr, FastMath, FastMathAttr, OverflowFlags, OverflowFlagsAttr, TypedFloatAttr,
     TypedIntAttr,
 };
-use crate::dialects::set_attr;
+use crate::dialects::{new_op, set_attr};
 use crate::types::{IndexType, same_shape};
 
 /// `arith.constant`: a scalar or splat constant.
@@ -30,8 +30,7 @@ pub struct ConstantOp;
 impl ConstantOp {
     /// Constant with an arbitrary `value` attribute and result type.
     pub fn new(ctx: &mut Context, value: AttrObj, result_ty: TypeHandle) -> Self {
-        let op =
-            Operation::new(ctx, Self::get_concrete_op_info(), vec![result_ty], vec![], vec![], 0);
+        let op = new_op::<Self>(ctx, vec![result_ty], vec![]);
         op.deref_mut(ctx).attributes.0.insert(attr_names::VALUE.clone(), value);
         Self { op }
     }
@@ -91,7 +90,7 @@ fn binary_op<T: Op>(
     rhs: Value,
 ) -> pliron::context::Ptr<Operation> {
     let ty = lhs.get_type(ctx);
-    let op = Operation::new(ctx, T::get_concrete_op_info(), vec![ty], vec![lhs, rhs], vec![], 0);
+    let op = new_op::<T>(ctx, vec![ty], vec![lhs, rhs]);
     match attr {
         BinaryAttr::FastMath => {
             set_attr(op, ctx, &attr_names::FASTMATH, FastMathAttr(FastMath::None));
@@ -236,14 +235,7 @@ impl SelectOp {
     /// Selects between two values of the same type.
     pub fn new(ctx: &mut Context, condition: Value, on_true: Value, on_false: Value) -> Self {
         let ty = on_true.get_type(ctx);
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![ty],
-            vec![condition, on_true, on_false],
-            vec![],
-            0,
-        );
+        let op = new_op::<Self>(ctx, vec![ty], vec![condition, on_true, on_false]);
         Self { op }
     }
 
@@ -257,7 +249,7 @@ impl SelectOp {
 fn comparison<T: Op>(ctx: &mut Context, lhs: Value, rhs: Value) -> pliron::context::Ptr<Operation> {
     let i1: TypeHandle = IntegerType::get(ctx, 1, Signedness::Signless).into();
     let result_ty = same_shape(ctx, lhs.get_type(ctx), i1);
-    Operation::new(ctx, T::get_concrete_op_info(), vec![result_ty], vec![lhs, rhs], vec![], 0)
+    new_op::<T>(ctx, vec![result_ty], vec![lhs, rhs])
 }
 
 /// Predicate of `arith.cmpi`, with MLIR's integer encoding.
@@ -390,14 +382,7 @@ macro_rules! conversion_op {
         impl $op {
             /// Converts `value` to `result_ty`.
             pub fn new(ctx: &mut Context, value: Value, result_ty: TypeHandle) -> Self {
-                let op = Operation::new(
-                    ctx,
-                    Self::get_concrete_op_info(),
-                    vec![result_ty],
-                    vec![value],
-                    vec![],
-                    0,
-                );
+                let op = new_op::<Self>(ctx, vec![result_ty], vec![value]);
                 Self { op }
             }
 
@@ -448,14 +433,7 @@ pub struct TruncIOp;
 impl TruncIOp {
     /// Narrows `value` to the integer type `result_ty`.
     pub fn new(ctx: &mut Context, value: Value, result_ty: TypeHandle) -> Self {
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![result_ty],
-            vec![value],
-            vec![],
-            0,
-        );
+        let op = new_op::<Self>(ctx, vec![result_ty], vec![value]);
         set_attr(op, ctx, &attr_names::OVERFLOW_FLAGS, OverflowFlagsAttr(OverflowFlags::None));
         Self { op }
     }

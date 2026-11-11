@@ -16,12 +16,11 @@ use pliron::context::{Context, Ptr};
 use pliron::derive::{attr_interface_impl, pliron_attr, pliron_op};
 use pliron::dict_key;
 use pliron::identifier::Identifier;
-use pliron::op::Op;
 use pliron::operation::Operation;
 use pliron::r#type::TypeHandle;
 use pliron::value::Value;
 
-use crate::dialects::set_attr;
+use crate::dialects::{new_op, set_attr};
 use crate::syntax::{MlirAttr, SyntaxError};
 
 /// Key of the attribute holding an [`HloOp`]'s MLIR name. It is not an MLIR
@@ -66,8 +65,7 @@ impl HloOp {
         result_ty: TypeHandle,
         attributes: Vec<(Identifier, String)>,
     ) -> Self {
-        let op =
-            Operation::new(ctx, Self::get_concrete_op_info(), vec![result_ty], operands, vec![], 0);
+        let op = new_op::<Self>(ctx, vec![result_ty], operands);
         set_attr(op, ctx, &HLO_OP_NAME, StringAttr::new(name.to_owned()));
         for (key, value) in attributes {
             op.deref_mut(ctx).attributes.set(key, RawAttr(value));

@@ -3,14 +3,12 @@
 use pliron::builtin::op_interfaces::{NOpdsInterface, OneResultInterface};
 use pliron::context::Context;
 use pliron::derive::pliron_op;
-use pliron::op::Op;
-use pliron::operation::Operation;
 use pliron::r#type::Typed;
 use pliron::value::Value;
 
 use crate::attr_names;
 use crate::attributes::{FastMath, FastMathAttr};
-use crate::dialects::set_attr;
+use crate::dialects::{new_op, set_attr};
 
 /// Defines a unary float op carrying `fastmath = #arith.fastmath<none>`,
 /// whose result has the type of its operand.
@@ -29,14 +27,7 @@ macro_rules! unary_float_op {
             /// Applies the function to `operand`, elementwise for vectors.
             pub fn new(ctx: &mut Context, operand: Value) -> Self {
                 let ty = operand.get_type(ctx);
-                let op = Operation::new(
-                    ctx,
-                    Self::get_concrete_op_info(),
-                    vec![ty],
-                    vec![operand],
-                    vec![],
-                    0,
-                );
+                let op = new_op::<Self>(ctx, vec![ty], vec![operand]);
                 set_attr(op, ctx, &attr_names::FASTMATH, FastMathAttr(FastMath::None));
                 Self { op }
             }
@@ -127,14 +118,7 @@ macro_rules! binary_float_op {
             /// Applies the function to `lhs` and `rhs`, elementwise for vectors.
             pub fn new(ctx: &mut Context, lhs: Value, rhs: Value) -> Self {
                 let ty = lhs.get_type(ctx);
-                let op = Operation::new(
-                    ctx,
-                    Self::get_concrete_op_info(),
-                    vec![ty],
-                    vec![lhs, rhs],
-                    vec![],
-                    0,
-                );
+                let op = new_op::<Self>(ctx, vec![ty], vec![lhs, rhs]);
                 set_attr(op, ctx, &attr_names::FASTMATH, FastMathAttr(FastMath::None));
                 Self { op }
             }

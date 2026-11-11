@@ -18,7 +18,7 @@ use crate::attr_names;
 use crate::attributes::{
     ContractPrecision, ContractPrecisionAttr, DenseArrayAttr, DotDimensionNumbersAttr, TypedIntAttr,
 };
-use crate::dialects::set_attr;
+use crate::dialects::{new_op, region_block, set_attr};
 use crate::types::{MemRefType, MemorySpace, SemaphoreType};
 
 /// `tpu.vector_store`: stores a vector into a memref, optionally masked.
@@ -42,7 +42,7 @@ impl VectorStoreOp {
         let mut operands = vec![value, memref];
         operands.extend(indices);
         operands.extend(mask);
-        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], operands, vec![], 0);
+        let op = new_op::<Self>(ctx, vec![], operands);
         set_attr(op, ctx, &attr_names::ADD, BoolAttr::new(false));
         set_attr(
             op,
@@ -63,8 +63,7 @@ pub struct IotaOp;
 impl IotaOp {
     /// Creates a `result_ty` vector counting along `dimensions`.
     pub fn new(ctx: &mut Context, result_ty: TypeHandle, dimensions: Vec<i64>) -> Self {
-        let op =
-            Operation::new(ctx, Self::get_concrete_op_info(), vec![result_ty], vec![], vec![], 0);
+        let op = new_op::<Self>(ctx, vec![result_ty], vec![]);
         set_attr(op, ctx, &attr_names::DIMENSIONS, DenseArrayAttr::i32(dimensions));
         Self { op }
     }
@@ -91,8 +90,7 @@ impl AssumeMultipleOp {
     pub fn new(ctx: &mut Context, value: Value, multiple: i64) -> Self {
         let ty: TypeHandle = value.get_type(ctx);
         let i32_ty: TypeHandle = IntegerType::get(ctx, 32, Signedness::Signless).into();
-        let op =
-            Operation::new(ctx, Self::get_concrete_op_info(), vec![ty], vec![value], vec![], 0);
+        let op = new_op::<Self>(ctx, vec![ty], vec![value]);
         set_attr(op, ctx, &attr_names::MULTIPLE, TypedIntAttr::new(multiple, i32_ty));
         Self { op }
     }
@@ -138,8 +136,7 @@ impl MemRefSliceOp {
         let mut operands = vec![source];
         operands.extend(base_indices);
         operands.extend(dynamic_sizes);
-        let op =
-            Operation::new(ctx, Self::get_concrete_op_info(), vec![result_ty], operands, vec![], 0);
+        let op = new_op::<Self>(ctx, vec![result_ty], operands);
         set_attr(
             op,
             ctx,
@@ -168,14 +165,7 @@ impl MemRefSqueezeOp {
     /// Reshapes `source` to `result_ty`, which lacks some of its size-1
     /// dimensions.
     pub fn new(ctx: &mut Context, source: Value, result_ty: TypeHandle) -> Self {
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![result_ty],
-            vec![source],
-            vec![],
-            0,
-        );
+        let op = new_op::<Self>(ctx, vec![result_ty], vec![source]);
         Self { op }
     }
 
@@ -207,14 +197,7 @@ impl MatmulOp {
         dimension_numbers: DotDimensionNumbersAttr,
     ) -> Self {
         let result_ty: TypeHandle = acc.get_type(ctx);
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![result_ty],
-            vec![lhs, rhs, acc],
-            vec![],
-            0,
-        );
+        let op = new_op::<Self>(ctx, vec![result_ty], vec![lhs, rhs, acc]);
         set_attr(op, ctx, &attr_names::DIMENSION_NUMBERS, dimension_numbers);
         set_attr(op, ctx, &attr_names::TRANSPOSE_LHS, BoolAttr::new(false));
         set_attr(op, ctx, &attr_names::TRANSPOSE_LHS_HINT, BoolAttr::new(false));
@@ -257,28 +240,10 @@ impl EnqueueDmaOp {
         target_semaphore: Value,
         priority: i32,
     ) -> Self {
-        let i32_ty: TypeHandle = IntegerType::get(ctx, 32, Signedness::Signless).into();
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![],
-            vec![source, target, target_semaphore],
-            vec![],
-            0,
-        );
-        set_attr(
-            op,
-            ctx,
-            &attr_names::OPERAND_SEGMENT_SIZES,
-            DenseArrayAttr::i32(vec![1, 0, 1, 1, 0, 0, 0]),
-        );
-        set_attr(op, ctx, &attr_names::PRIORITY, TypedIntAttr::new(priority.into(), i32_ty));
-        set_attr(op, ctx, &attr_names::STRICT_ORDERING, BoolAttr::new(false));
-        Self { op }
+        let operands = vec![source, target, target_semaphore];
+        Self::build(ctx, operands, vec![1, 0, 1, 1, 0, 0, 0], priority)
     }
-}
 
-impl EnqueueDmaOp {
     /// Starts a DMA to another device (`device_id`, a logical id):
     /// `source_semaphore` counts what was sent, `target_semaphore` is
     /// signaled on the peer as data lands.
@@ -290,22 +255,15 @@ impl EnqueueDmaOp {
         target_semaphore: Value,
         device_id: Value,
     ) -> Self {
+        let operands = vec![source, source_semaphore, target, target_semaphore, device_id];
+        Self::build(ctx, operands, vec![1, 1, 1, 1, 1, 0, 0], 0)
+    }
+
+    fn build(ctx: &mut Context, operands: Vec<Value>, segments: Vec<i64>, priority: i32) -> Self {
         let i32_ty: TypeHandle = IntegerType::get(ctx, 32, Signedness::Signless).into();
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![],
-            vec![source, source_semaphore, target, target_semaphore, device_id],
-            vec![],
-            0,
-        );
-        set_attr(
-            op,
-            ctx,
-            &attr_names::OPERAND_SEGMENT_SIZES,
-            DenseArrayAttr::i32(vec![1, 1, 1, 1, 1, 0, 0]),
-        );
-        set_attr(op, ctx, &attr_names::PRIORITY, TypedIntAttr::new(0, i32_ty));
+        let op = new_op::<Self>(ctx, vec![], operands);
+        set_attr(op, ctx, &attr_names::OPERAND_SEGMENT_SIZES, DenseArrayAttr::i32(segments));
+        set_attr(op, ctx, &attr_names::PRIORITY, TypedIntAttr::new(priority.into(), i32_ty));
         set_attr(op, ctx, &attr_names::STRICT_ORDERING, BoolAttr::new(false));
         Self { op }
     }
@@ -320,26 +278,9 @@ pub struct WaitDma2Op;
 impl WaitDma2Op {
     /// Waits for a local DMA.
     pub fn new(ctx: &mut Context, semaphore: Value, src: Value, dst: Value) -> Self {
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![],
-            vec![semaphore, src, dst],
-            vec![],
-            0,
-        );
-        set_attr(
-            op,
-            ctx,
-            &attr_names::OPERAND_SEGMENT_SIZES,
-            DenseArrayAttr::i32(vec![1, 1, 1, 0, 0]),
-        );
-        set_attr(op, ctx, &attr_names::STRICT_ORDERING, BoolAttr::new(false));
-        Self { op }
+        Self::remote(ctx, semaphore, src, dst, None, None)
     }
-}
 
-impl WaitDma2Op {
     /// Waits for a DMA that involves another device: `device_id` and
     /// `core_id` are the operand groups Pallas passes (all absent for a
     /// local DMA).
@@ -355,7 +296,7 @@ impl WaitDma2Op {
         operands.extend(device_id);
         operands.extend(core_id);
         let sizes = vec![1, 1, 1, i64::from(device_id.is_some()), i64::from(core_id.is_some())];
-        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], operands, vec![], 0);
+        let op = new_op::<Self>(ctx, vec![], operands);
         set_attr(op, ctx, &attr_names::OPERAND_SEGMENT_SIZES, DenseArrayAttr::i32(sizes));
         set_attr(op, ctx, &attr_names::STRICT_ORDERING, BoolAttr::new(false));
         Self { op }
@@ -377,7 +318,7 @@ impl SemBarrierOp {
     pub fn new(ctx: &mut Context) -> Self {
         let elem: TypeHandle = SemaphoreType::get(ctx).into();
         let ty: TypeHandle = MemRefType::get(ctx, vec![], elem, MemorySpace::SemaphoreMem).into();
-        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![ty], vec![], vec![], 0);
+        let op = new_op::<Self>(ctx, vec![ty], vec![]);
         Self { op }
     }
 
@@ -403,7 +344,7 @@ impl DeviceIdOp {
     /// Reads the device's logical id.
     pub fn new(ctx: &mut Context) -> Self {
         let i32_ty: TypeHandle = IntegerType::get(ctx, 32, Signedness::Signless).into();
-        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![i32_ty], vec![], vec![], 0);
+        let op = new_op::<Self>(ctx, vec![i32_ty], vec![]);
         Self { op }
     }
 
@@ -431,14 +372,7 @@ impl TransposeOp {
         permutation: Vec<i64>,
         result_ty: TypeHandle,
     ) -> Self {
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![result_ty],
-            vec![source],
-            vec![],
-            0,
-        );
+        let op = new_op::<Self>(ctx, vec![result_ty], vec![source]);
         set_attr(op, ctx, &attr_names::PERMUTATION, DenseArrayAttr::i64(permutation));
         Self { op }
     }
@@ -465,14 +399,7 @@ impl DynamicRotateOp {
     pub fn new(ctx: &mut Context, value: Value, amount: Value, dimension: i64) -> Self {
         let ty = value.get_type(ctx);
         let si32: TypeHandle = IntegerType::get(ctx, 32, Signedness::Signed).into();
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![ty],
-            vec![value, amount],
-            vec![],
-            0,
-        );
+        let op = new_op::<Self>(ctx, vec![ty], vec![value, amount]);
         set_attr(op, ctx, &attr_names::DIMENSION, TypedIntAttr::new(dimension, si32));
         Self { op }
     }
@@ -503,14 +430,7 @@ impl DynamicGatherOp {
         dimensions: Vec<i64>,
         result_ty: TypeHandle,
     ) -> Self {
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![result_ty],
-            vec![source, indices],
-            vec![],
-            0,
-        );
+        let op = new_op::<Self>(ctx, vec![result_ty], vec![source, indices]);
         set_attr(op, ctx, &attr_names::DIMENSIONS, DenseArrayAttr::i32(dimensions));
         Self { op }
     }
@@ -536,8 +456,7 @@ impl ConcatenateOp {
         result_ty: TypeHandle,
     ) -> Self {
         let i32_ty: TypeHandle = IntegerType::get(ctx, 32, Signedness::Signless).into();
-        let op =
-            Operation::new(ctx, Self::get_concrete_op_info(), vec![result_ty], sources, vec![], 0);
+        let op = new_op::<Self>(ctx, vec![result_ty], sources);
         set_attr(op, ctx, &attr_names::DIMENSION, TypedIntAttr::new(dimension, i32_ty));
         Self { op }
     }
@@ -561,14 +480,7 @@ pub struct BitcastOp;
 impl BitcastOp {
     /// Reinterprets `value` as `result_ty`.
     pub fn new(ctx: &mut Context, value: Value, result_ty: TypeHandle) -> Self {
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![result_ty],
-            vec![value],
-            vec![],
-            0,
-        );
+        let op = new_op::<Self>(ctx, vec![result_ty], vec![value]);
         Self { op }
     }
 
@@ -591,8 +503,7 @@ impl ReciprocalOp {
     /// Reciprocal of `value`; `approx` trades accuracy for speed.
     pub fn new(ctx: &mut Context, value: Value, approx: bool) -> Self {
         let ty = value.get_type(ctx);
-        let op =
-            Operation::new(ctx, Self::get_concrete_op_info(), vec![ty], vec![value], vec![], 0);
+        let op = new_op::<Self>(ctx, vec![ty], vec![value]);
         set_attr(op, ctx, &attr_names::APPROX, BoolAttr::new(approx));
         set_attr(op, ctx, &attr_names::FULL_RANGE, BoolAttr::new(true));
         Self { op }
@@ -622,9 +533,7 @@ impl RegionOp {
 
     /// The terminator, before which the region's operations go.
     pub fn terminator(&self, ctx: &Context) -> Ptr<Operation> {
-        let region = self.op.deref(ctx).get_region(0);
-        let block = region.deref(ctx).get_head();
-        let tail = block.and_then(|b| b.deref(ctx).get_tail());
+        let tail = region_block(self.op, ctx, 0).deref(ctx).get_tail();
         tail.unwrap_or_else(|| unreachable!("tpu.region without tpu.yield"))
     }
 }
@@ -641,7 +550,7 @@ pub struct YieldOp;
 impl YieldOp {
     /// Ends the region.
     pub fn new(ctx: &mut Context) -> Self {
-        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], vec![], vec![], 0);
+        let op = new_op::<Self>(ctx, vec![], vec![]);
         Self { op }
     }
 }
@@ -659,8 +568,7 @@ pub struct SemAllocOp;
 impl SemAllocOp {
     /// Allocates semaphores of the memref type `result_ty`.
     pub fn new(ctx: &mut Context, result_ty: TypeHandle) -> Self {
-        let op =
-            Operation::new(ctx, Self::get_concrete_op_info(), vec![result_ty], vec![], vec![], 0);
+        let op = new_op::<Self>(ctx, vec![result_ty], vec![]);
         Self { op }
     }
 
@@ -696,7 +604,7 @@ impl SemSignalOp {
         operands.extend(device_id);
         operands.extend(core_id);
         let sizes = vec![1, 1, i64::from(device_id.is_some()), i64::from(core_id.is_some()), 0];
-        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], operands, vec![], 0);
+        let op = new_op::<Self>(ctx, vec![], operands);
         set_attr(op, ctx, &attr_names::OPERAND_SEGMENT_SIZES, DenseArrayAttr::i32(sizes));
         Self { op }
     }
@@ -715,14 +623,7 @@ pub struct SemWaitOp;
 impl SemWaitOp {
     /// Waits for `amount` on `semaphore`.
     pub fn new(ctx: &mut Context, semaphore: Value, amount: Value) -> Self {
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![],
-            vec![semaphore, amount],
-            vec![],
-            0,
-        );
+        let op = new_op::<Self>(ctx, vec![], vec![semaphore, amount]);
         Self { op }
     }
 }
@@ -740,14 +641,7 @@ impl SemReadOp {
     /// Reads `semaphore`.
     pub fn new(ctx: &mut Context, semaphore: Value) -> Self {
         let i32_ty: TypeHandle = IntegerType::get(ctx, 32, Signedness::Signless).into();
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![i32_ty],
-            vec![semaphore],
-            vec![],
-            0,
-        );
+        let op = new_op::<Self>(ctx, vec![i32_ty], vec![semaphore]);
         Self { op }
     }
 

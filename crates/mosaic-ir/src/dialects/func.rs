@@ -9,14 +9,13 @@ use pliron::builtin::type_interfaces::FunctionTypeInterface;
 use pliron::builtin::types::FunctionType;
 use pliron::context::{Context, Ptr};
 use pliron::derive::pliron_op;
-use pliron::linked_list::ContainsLinkedList;
 use pliron::op::Op;
 use pliron::operation::Operation;
 use pliron::r#type::TypedHandle;
 use pliron::value::Value;
 
 use crate::attr_names;
-use crate::dialects::set_attr;
+use crate::dialects::{new_op, region_block, set_attr};
 
 /// `func.func`: a function with one region whose entry block arguments are
 /// the function arguments.
@@ -43,10 +42,7 @@ impl FuncOp {
 
     /// The entry block, whose arguments are the function arguments.
     pub fn entry_block(&self, ctx: &Context) -> Ptr<BasicBlock> {
-        let region = self.op.deref(ctx).get_region(0);
-        let head = region.deref(ctx).get_head();
-        // `new` always creates the entry block.
-        head.unwrap_or_else(|| unreachable!("func.func without entry block"))
+        region_block(self.op, ctx, 0)
     }
 
     /// The `index`-th function argument.
@@ -67,7 +63,7 @@ pub struct ReturnOp;
 impl ReturnOp {
     /// Returns `values` from the enclosing function.
     pub fn new(ctx: &mut Context, values: Vec<Value>) -> Self {
-        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], values, vec![], 0);
+        let op = new_op::<Self>(ctx, vec![], values);
         Self { op }
     }
 }

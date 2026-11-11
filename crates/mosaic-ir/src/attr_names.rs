@@ -112,23 +112,6 @@ dict_key!(
     DIMENSIONS, "dimensions"
 );
 
-/// MLIR name of the attribute stored under the pliron key `key`.
-///
-/// pliron identifiers cannot contain `.`, so `__` stands for it.
-pub fn mlir_attr_name(key: &str) -> String {
-    key.replace("__", ".")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn double_underscore_is_a_dot() {
-        assert_eq!(mlir_attr_name("tpu__core_type"), "tpu.core_type");
-        assert_eq!(mlir_attr_name("operandSegmentSizes"), "operandSegmentSizes");
-    }
-}
 dict_key!(
     /// Divisor promised by `tpu.assume_multiple`.
     MULTIPLE, "multiple"
@@ -165,3 +148,21 @@ dict_key!(
     /// Whether `tpu.reciprocal` must be accurate over the whole float range.
     FULL_RANGE, "full_range"
 );
+
+/// MLIR name of the attribute stored under the pliron key `key`.
+///
+/// pliron identifiers cannot contain `.`, so `__` stands for it.
+pub fn mlir_attr_name(key: &str) -> String {
+    key.replace("__", ".")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_underscore_is_a_dot() {
+        assert_eq!(mlir_attr_name("tpu__core_type"), "tpu.core_type");
+        assert_eq!(mlir_attr_name("operandSegmentSizes"), "operandSegmentSizes");
+    }
+}

@@ -254,9 +254,14 @@ impl IntArrayAttr {
 #[attr_interface_impl]
 impl MlirAttr for IntArrayAttr {
     fn mlir_syntax(&self, _ctx: &Context) -> Result<String, SyntaxError> {
-        let values: Vec<String> = self.values.iter().map(i64::to_string).collect();
-        Ok(format!("[{}]", values.join(", ")))
+        Ok(int_list(&self.values))
     }
+}
+
+/// `[v0, v1, ...]`.
+fn int_list(values: &[i64]) -> String {
+    let values: Vec<String> = values.iter().map(i64::to_string).collect();
+    format!("[{}]", values.join(", "))
 }
 
 /// Semantics of a grid axis (`#tpu.dimension_semantics<...>`).
@@ -379,7 +384,8 @@ impl MlirAttr for SymbolRefAttr {
     fn mlir_syntax(&self, _ctx: &Context) -> Result<String, SyntaxError> {
         let bare = self.0.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && self.0.chars().all(|c| c.is_ascii_alphanumeric() || "_$.".contains(c));
-        if bare { Ok(format!("@{}", self.0)) } else { Ok(format!("@{}", quote_string(&self.0))) }
+        let name = if bare { self.0.clone() } else { quote_string(&self.0) };
+        Ok(format!("@{name}"))
     }
 }
 
@@ -490,6 +496,22 @@ impl DotDimensionNumbersAttr {
     }
 }
 
+#[attr_interface_impl]
+impl MlirAttr for DotDimensionNumbersAttr {
+    fn mlir_syntax(&self, _ctx: &Context) -> Result<String, SyntaxError> {
+        Ok(format!(
+            "#tpu.dot_dimension_numbers<{}, {}, {}, {}, {}, {}, {}>",
+            int_list(&self.lhs_contracting),
+            int_list(&self.rhs_contracting),
+            int_list(&self.lhs_non_contracting),
+            int_list(&self.rhs_non_contracting),
+            int_list(&self.output_dim_order),
+            int_list(&self.lhs_batch),
+            int_list(&self.rhs_batch),
+        ))
+    }
+}
+
 /// Precision of `f32` products on the MXU (`#tpu.contract_precision<...>`).
 #[format]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -516,25 +538,6 @@ impl MlirAttr for ContractPrecisionAttr {
             ContractPrecision::Fp32 => "fp32",
         };
         Ok(format!("#tpu.contract_precision<{keyword}>"))
-    }
-}
-
-#[attr_interface_impl]
-impl MlirAttr for DotDimensionNumbersAttr {
-    fn mlir_syntax(&self, _ctx: &Context) -> Result<String, SyntaxError> {
-        let list = |v: &[i64]| {
-            format!("[{}]", v.iter().map(i64::to_string).collect::<Vec<_>>().join(", "))
-        };
-        Ok(format!(
-            "#tpu.dot_dimension_numbers<{}, {}, {}, {}, {}, {}, {}>",
-            list(&self.lhs_contracting),
-            list(&self.rhs_contracting),
-            list(&self.lhs_non_contracting),
-            list(&self.rhs_non_contracting),
-            list(&self.output_dim_order),
-            list(&self.lhs_batch),
-            list(&self.rhs_batch),
-        ))
     }
 }
 

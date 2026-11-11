@@ -6,6 +6,8 @@
 //! exporter (`mosaic-export`) only walks operations and asks these interfaces
 //! how to spell the rest. Adding a type therefore never touches the exporter.
 
+use std::fmt::Write as _;
+
 use pliron::attribute::{Attribute, attr_cast};
 use pliron::builtin::attr_interfaces::TypedAttrInterface;
 use pliron::builtin::attributes::{BoolAttr, DictAttr, StringAttr, TypeAttr, VecAttr};
@@ -100,7 +102,9 @@ pub fn quote_string(s: &str) -> String {
             b'"' => out.push_str("\\\""),
             b'\\' => out.push_str("\\\\"),
             0x20..=0x7e => out.push(char::from(byte)),
-            _ => out.push_str(&format!("\\{byte:02X}")),
+            _ => {
+                let _ = write!(out, "\\{byte:02X}");
+            }
         }
     }
     out.push('"');
@@ -143,7 +147,10 @@ impl MlirType for FunctionType {
         let args = type_list_syntax(self.arg_types(), ctx)?;
         let results = self.res_types();
         let results = match results.as_slice() {
-            [single] if !type_syntax(*single, ctx)?.starts_with('(') => type_syntax(*single, ctx)?,
+            [single] => {
+                let single = type_syntax(*single, ctx)?;
+                if single.starts_with('(') { format!("({single})") } else { single }
+            }
             _ => format!("({})", type_list_syntax(results, ctx)?),
         };
         Ok(format!("({args}) -> {results}"))

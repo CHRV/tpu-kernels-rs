@@ -8,14 +8,13 @@ use pliron::builtin::op_interfaces::{NOpdsInterface, OneResultInterface};
 use pliron::context::{Context, Ptr};
 use pliron::derive::{attr_interface_impl, pliron_attr, pliron_op};
 use pliron::dict_key;
-use pliron::op::Op;
 use pliron::operation::Operation;
 use pliron::r#type::{TypeHandle, Typed};
 use pliron::value::Value;
 
 use crate::attr_names;
 use crate::attributes::{CombiningKind, CombiningKindAttr, DenseArrayAttr, IntArrayAttr};
-use crate::dialects::set_attr;
+use crate::dialects::{new_op, set_attr};
 use crate::syntax::{MlirAttr, SyntaxError};
 
 /// `vector.load`: loads a vector from a memref at the given indices.
@@ -32,8 +31,7 @@ impl LoadOp {
     ) -> Self {
         let mut operands = vec![memref];
         operands.extend(indices);
-        let op =
-            Operation::new(ctx, Self::get_concrete_op_info(), vec![result_ty], operands, vec![], 0);
+        let op = new_op::<Self>(ctx, vec![result_ty], operands);
         Self { op }
     }
 
@@ -55,14 +53,7 @@ pub struct BroadcastOp;
 impl BroadcastOp {
     /// Broadcasts `source` to `result_ty`.
     pub fn new(ctx: &mut Context, source: Value, result_ty: TypeHandle) -> Self {
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![result_ty],
-            vec![source],
-            vec![],
-            0,
-        );
+        let op = new_op::<Self>(ctx, vec![result_ty], vec![source]);
         Self { op }
     }
 
@@ -84,14 +75,7 @@ pub struct ShapeCastOp;
 impl ShapeCastOp {
     /// Reshapes `source` to `result_ty`, which has as many elements.
     pub fn new(ctx: &mut Context, source: Value, result_ty: TypeHandle) -> Self {
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![result_ty],
-            vec![source],
-            vec![],
-            0,
-        );
+        let op = new_op::<Self>(ctx, vec![result_ty], vec![source]);
         Self { op }
     }
 
@@ -122,14 +106,7 @@ impl MultiReductionOp {
         dims: Vec<i64>,
     ) -> Self {
         let result_ty = acc.get_type(ctx);
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![result_ty],
-            vec![source, acc],
-            vec![],
-            0,
-        );
+        let op = new_op::<Self>(ctx, vec![result_ty], vec![source, acc]);
         set_attr(op, ctx, &attr_names::KIND, CombiningKindAttr(kind));
         set_attr(op, ctx, &attr_names::REDUCTION_DIMS, DenseArrayAttr::i64(dims));
         Self { op }
@@ -161,14 +138,7 @@ impl ExtractStridedSliceOp {
         result_ty: TypeHandle,
     ) -> Self {
         let strides = vec![1; offsets.len()];
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![result_ty],
-            vec![source],
-            vec![],
-            0,
-        );
+        let op = new_op::<Self>(ctx, vec![result_ty], vec![source]);
         set_attr(op, ctx, &attr_names::OFFSETS, IntArrayAttr::new(offsets));
         set_attr(op, ctx, &attr_names::SIZES, IntArrayAttr::new(sizes));
         set_attr(op, ctx, &attr_names::STRIDES, IntArrayAttr::new(strides));
@@ -198,14 +168,7 @@ impl ExtractOp {
         position: Vec<i64>,
         result_ty: TypeHandle,
     ) -> Self {
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            vec![result_ty],
-            vec![source],
-            vec![],
-            0,
-        );
+        let op = new_op::<Self>(ctx, vec![result_ty], vec![source]);
         set_attr(op, ctx, &attr_names::STATIC_POSITION, DenseArrayAttr::i64(position));
         Self { op }
     }
@@ -283,8 +246,7 @@ impl TransferWriteOp {
         let rank = indices.len();
         let mut operands = vec![vector, tensor];
         operands.extend(indices);
-        let op =
-            Operation::new(ctx, Self::get_concrete_op_info(), vec![tensor_ty], operands, vec![], 0);
+        let op = new_op::<Self>(ctx, vec![tensor_ty], operands);
         // Groups: vector, destination, indices, mask (absent).
         set_whole_transfer(op, ctx, rank, vec![1, 1, rank as i64, 0]);
         Self { op }
@@ -321,8 +283,7 @@ impl TransferReadOp {
         let mut operands = vec![tensor];
         operands.extend(indices);
         operands.push(padding);
-        let op =
-            Operation::new(ctx, Self::get_concrete_op_info(), vec![vector_ty], operands, vec![], 0);
+        let op = new_op::<Self>(ctx, vec![vector_ty], operands);
         // Groups: source, indices, padding, mask (absent).
         set_whole_transfer(op, ctx, rank, vec![1, rank as i64, 1, 0]);
         Self { op }

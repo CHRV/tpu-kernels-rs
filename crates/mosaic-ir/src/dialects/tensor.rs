@@ -9,13 +9,12 @@
 use pliron::builtin::op_interfaces::{NOpdsInterface, OneResultInterface};
 use pliron::context::Context;
 use pliron::derive::{pliron_op, pliron_type, type_interface_impl};
-use pliron::op::Op;
-use pliron::operation::Operation;
 use pliron::r#type::{Type, TypeHandle, TypedHandle};
 use pliron::value::Value;
 
+use crate::dialects::new_op;
 use crate::syntax::{MlirType, SyntaxError, type_syntax};
-use crate::types::DYNAMIC;
+use crate::types::shape_prefix;
 
 /// MLIR `tensor<AxBxT>`: a ranked tensor, the value type of StableHLO.
 #[pliron_type(
@@ -49,12 +48,7 @@ impl TensorType {
 #[type_interface_impl]
 impl MlirType for TensorType {
     fn mlir_syntax(&self, ctx: &Context) -> Result<String, SyntaxError> {
-        let dims: String = self
-            .shape
-            .iter()
-            .map(|&d| if d == DYNAMIC { "?x".to_owned() } else { format!("{d}x") })
-            .collect();
-        Ok(format!("tensor<{dims}{}>", type_syntax(self.elem, ctx)?))
+        Ok(format!("tensor<{}{}>", shape_prefix(&self.shape), type_syntax(self.elem, ctx)?))
     }
 }
 
@@ -71,8 +65,7 @@ pub struct EmptyOp;
 impl EmptyOp {
     /// An empty tensor of the static tensor type `result_ty`.
     pub fn new(ctx: &mut Context, result_ty: TypeHandle) -> Self {
-        let op =
-            Operation::new(ctx, Self::get_concrete_op_info(), vec![result_ty], vec![], vec![], 0);
+        let op = new_op::<Self>(ctx, vec![result_ty], vec![]);
         Self { op }
     }
 

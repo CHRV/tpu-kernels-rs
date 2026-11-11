@@ -10,6 +10,8 @@ use pliron::operation::Operation;
 use pliron::r#type::{TypeHandle, Typed};
 use pliron::value::Value;
 
+use crate::dialects::{new_op, region_block};
+
 /// `scf.if`: runs the `then` or the `else` region, optionally yielding values.
 ///
 /// Both regions hold one block terminated by `scf.yield`; Mosaic expects the
@@ -21,15 +23,11 @@ impl IfOp {
     /// Creates `if (condition)` with empty `then` and `else` blocks, each
     /// already terminated by `scf.yield`.
     pub fn new(ctx: &mut Context, condition: Value) -> Self {
-        let op =
-            Operation::new(ctx, Self::get_concrete_op_info(), vec![], vec![condition], vec![], 2);
-        for index in 0..2 {
-            let region = op.deref(ctx).get_region(index);
-            let block = BasicBlock::new(ctx, None, vec![]);
-            block.insert_at_front(region, ctx);
+        let if_op = Self::with_results(ctx, condition, vec![]);
+        for block in [if_op.then_block(ctx), if_op.else_block(ctx)] {
             YieldOp::new(ctx).get_operation().insert_at_back(block, ctx);
         }
-        Self { op }
+        if_op
     }
 
     /// Creates `if (condition) -> results` with empty, *unterminated* `then`
@@ -40,20 +38,9 @@ impl IfOp {
         condition: Value,
         result_types: Vec<TypeHandle>,
     ) -> Self {
-        let op = Operation::new(
-            ctx,
-            Self::get_concrete_op_info(),
-            result_types,
-            vec![condition],
-            vec![],
-            2,
-        );
-        for index in 0..2 {
-            let region = op.deref(ctx).get_region(index);
-            let block = BasicBlock::new(ctx, None, vec![]);
-            block.insert_at_front(region, ctx);
-        }
-        Self { op }
+        let then_block = BasicBlock::new(ctx, None, vec![]);
+        let else_block = BasicBlock::new(ctx, None, vec![]);
+        Self::with_blocks(ctx, condition, result_types, then_block, else_block)
     }
 
     /// Creates `if (condition) -> results` around two blocks recorded
@@ -88,18 +75,12 @@ impl IfOp {
 
     /// Block of the `then` region.
     pub fn then_block(&self, ctx: &Context) -> Ptr<BasicBlock> {
-        self.block(ctx, 0)
+        region_block(self.op, ctx, 0)
     }
 
     /// Block of the `else` region.
     pub fn else_block(&self, ctx: &Context) -> Ptr<BasicBlock> {
-        self.block(ctx, 1)
-    }
-
-    fn block(&self, ctx: &Context, index: usize) -> Ptr<BasicBlock> {
-        let region = self.op.deref(ctx).get_region(index);
-        let head = region.deref(ctx).get_head();
-        head.unwrap_or_else(|| unreachable!("scf.if region without block"))
+        region_block(self.op, ctx, 1)
     }
 
     /// The terminator of `block`, before which new ops must be inserted.
@@ -136,18 +117,12 @@ impl WhileOp {
 
     /// The block that computes the condition.
     pub fn before(&self, ctx: &Context) -> Ptr<BasicBlock> {
-        self.block(ctx, 0)
+        region_block(self.op, ctx, 0)
     }
 
     /// The body block.
     pub fn after(&self, ctx: &Context) -> Ptr<BasicBlock> {
-        self.block(ctx, 1)
-    }
-
-    fn block(&self, ctx: &Context, index: usize) -> Ptr<BasicBlock> {
-        let region = self.op.deref(ctx).get_region(index);
-        let head = region.deref(ctx).get_head();
-        head.unwrap_or_else(|| unreachable!("scf.while region without block"))
+        region_block(self.op, ctx, 1)
     }
 
     /// The `index`-th carried value after the loop.
@@ -171,7 +146,7 @@ impl ConditionOp {
     pub fn new(ctx: &mut Context, condition: Value, values: Vec<Value>) -> Self {
         let mut operands = vec![condition];
         operands.extend(values);
-        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], operands, vec![], 0);
+        let op = new_op::<Self>(ctx, vec![], operands);
         Self { op }
     }
 }
@@ -193,7 +168,7 @@ impl YieldOp {
 
     /// Yields `values` to the enclosing op (the next iteration of a loop).
     pub fn with_values(ctx: &mut Context, values: Vec<Value>) -> Self {
-        let op = Operation::new(ctx, Self::get_concrete_op_info(), vec![], values, vec![], 0);
+        let op = new_op::<Self>(ctx, vec![], values);
         Self { op }
     }
 }
@@ -230,9 +205,7 @@ impl ForOp {
 
     /// The body block.
     pub fn body(&self, ctx: &Context) -> Ptr<BasicBlock> {
-        let region = self.op.deref(ctx).get_region(0);
-        let head = region.deref(ctx).get_head();
-        head.unwrap_or_else(|| unreachable!("scf.for without body"))
+        region_block(self.op, ctx, 0)
     }
 
     /// The induction variable.

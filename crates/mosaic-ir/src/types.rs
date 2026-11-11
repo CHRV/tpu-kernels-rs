@@ -179,7 +179,7 @@ impl MlirType for SemaphoreType {
 
 /// `8x128x` for shape `[8, 128]`, `?x128x` with a dynamic dimension, empty
 /// for a 0-d shape.
-fn shape_prefix(shape: &[i64]) -> String {
+pub(crate) fn shape_prefix(shape: &[i64]) -> String {
     shape.iter().map(|&d| if d == DYNAMIC { "?x".to_owned() } else { format!("{d}x") }).collect()
 }
 
