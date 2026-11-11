@@ -76,16 +76,12 @@ pub(crate) fn memory_specs(
 }
 
 /// The cache of a multi-token head with the shapes of `c`'s attention.
-pub(crate) fn mtp_memory(
-    c: &Config,
-    max_len: usize,
-    numerics: Numerics,
-) -> Option<Memory<TensorSpec>> {
+pub(crate) fn mtp_memory(c: &Config, max_len: usize, numerics: Numerics) -> Memory<TensorSpec> {
     let kv_width = (c.num_key_value_heads * c.head_dim) as i64;
-    Some(Memory::Full {
+    Memory::Full {
         keys: numerics.spec([max_len as i64, kv_width]),
         values: numerics.spec([max_len as i64, kv_width]),
-    })
+    }
 }
 
 /// The StableHLO programs of the model's passes, `(name, text)`, built from
@@ -505,11 +501,8 @@ impl PassModel {
         numerics: Numerics,
         slots: i64,
     ) -> Self {
-        let mtp_memory = if slots == 1 && weights.mtp.is_some() {
-            mtp_memory(c, max_len, numerics)
-        } else {
-            None
-        };
+        let mtp_memory =
+            (slots == 1 && weights.mtp.is_some()).then(|| mtp_memory(c, max_len, numerics));
         let memory = memory_specs(c, &split, max_len, numerics, slots);
         Self { split, memory, weights, numerics, slots, mtp_memory }
     }

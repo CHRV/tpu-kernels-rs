@@ -475,7 +475,7 @@ impl Model {
                 })
                 .collect::<Result<Vec<_>>>()?;
         let mtp = match passes::mtp_memory(&self.config, self.max_len, self.numerics) {
-            Some(Memory::Full { keys, values }) if self.has_mtp() => {
+            Memory::Full { keys, values } if self.has_mtp() => {
                 Some(LayerState::Full { cache: Some((self.zeros(&keys)?, self.zeros(&values)?)) })
             }
             _ => None,
