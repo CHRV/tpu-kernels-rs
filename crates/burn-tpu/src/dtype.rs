@@ -36,7 +36,8 @@ pub(crate) fn spec(shape: &Shape, dtype: DType) -> Result<TensorSpec, Error> {
 }
 
 /// `data` as a host array (the same bytes: both are row-major and
-/// little-endian).
+/// little-endian). Copies the bytes, since `data` stays on the host until its
+/// upload has succeeded.
 pub(crate) fn to_host(data: &TensorData) -> Result<HostArray, Error> {
     let spec = spec(data.shape(), data.dtype())?;
     HostArray::from_bytes(spec, data.as_bytes().to_vec()).map_err(|e| Error::Data(e.0))
@@ -52,6 +53,22 @@ pub(crate) fn from_host(array: HostArray, shape: Shape, dtype: DType) -> Result<
             array.spec()
         )));
     }
-    let bytes = array.bytes().to_vec();
-    TensorData::try_from_bytes_vec(bytes, shape, dtype).map_err(|e| Error::Data(e.to_string()))
+    // Burn copies a `Vec<u8>` into its own allocation (aligned for any element
+    // type), so this is the one copy.
+    TensorData::try_from_bytes_vec(array.into_bytes(), shape, dtype)
+        .map_err(|e| Error::Data(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_round_trips_through_an_array() {
+        let data = TensorData::new(vec![1.5f32, -2.0], [2]);
+        let array = to_host(&data).unwrap();
+        assert_eq!(array.bytes(), data.as_bytes());
+        let back = from_host(array, Shape::from([2]), DType::F32).unwrap();
+        assert_eq!(back, data);
+    }
 }
