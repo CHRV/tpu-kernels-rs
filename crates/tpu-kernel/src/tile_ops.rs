@@ -55,6 +55,17 @@ impl Comparison {
         }
     }
 
+    /// The predicate that compares float vectors, and whether to negate
+    /// it: libtpu 0.0.50 cannot legalize `cmpf une` on vectors
+    /// ("Unsupported comparison direction"), so `Ne` is `not(oeq)`, the same
+    /// predicate, NaN included. Scalars keep [`Comparison::float`].
+    pub(crate) fn float_vector(self) -> (CmpFPredicate, bool) {
+        match self {
+            Comparison::Ne => (CmpFPredicate::Oeq, true),
+            other => (other.float(), false),
+        }
+    }
+
     pub(crate) fn integer(self, signed: bool) -> CmpIPredicate {
         match (self, signed) {
             (Comparison::Eq, _) => CmpIPredicate::Eq,
@@ -217,27 +228,20 @@ impl KernelBuilder<'_> {
         rhs: Tile,
     ) -> Result<Mask, KernelError> {
         self.check_same("compare_tiles", lhs, rhs)?;
-        let value = if lhs.dtype.is_float() && comparison == Comparison::Ne {
-            // libtpu 0.0.50 cannot legalize `cmpf une` on vectors ("Unsupported
-            // comparison direction"); `not(oeq)` is the same predicate, NaN
-            // included.
-            let op = CmpFOp::new(self.ctx, CmpFPredicate::Oeq, lhs.value, rhs.value);
-            let equal = self.push(op).result(self.ctx);
-            let i1 = scalar_type(self.ctx, DType::Pred);
-            let equal = Mask { value: equal, ty: same_shape(self.ctx, lhs.ty, i1) };
-            return Ok(self.mask_not(equal));
-        } else if lhs.dtype.is_float() {
-            let op = CmpFOp::new(self.ctx, comparison.float(), lhs.value, rhs.value);
-            self.push(op).result(self.ctx)
+        let (value, negate) = if lhs.dtype.is_float() {
+            let (predicate, negate) = comparison.float_vector();
+            let op = CmpFOp::new(self.ctx, predicate, lhs.value, rhs.value);
+            (self.push(op).result(self.ctx), negate)
         } else if lhs.dtype.is_integer() {
             let predicate = comparison.integer(lhs.dtype.is_signed_integer());
             let op = CmpIOp::new(self.ctx, predicate, lhs.value, rhs.value);
-            self.push(op).result(self.ctx)
+            (self.push(op).result(self.ctx), false)
         } else {
             return Err(KernelError::UnsupportedDType { op: "compare_tiles", dtype: lhs.dtype });
         };
         let i1 = scalar_type(self.ctx, DType::Pred);
-        Ok(Mask { value, ty: same_shape(self.ctx, lhs.ty, i1) })
+        let mask = Mask { value, ty: same_shape(self.ctx, lhs.ty, i1) };
+        Ok(if negate { self.mask_not(mask) } else { mask })
     }
 
     /// `mask ? on_true : on_false`, elementwise (`jnp.where`).
