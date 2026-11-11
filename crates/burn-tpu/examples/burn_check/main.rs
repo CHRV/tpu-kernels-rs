@@ -102,7 +102,7 @@ fn cases() -> Vec<Case> {
 
 /// The device the `Tpu` side of the cases runs on.
 pub(crate) fn device() -> TpuDevice {
-    if std::env::args().any(|a| a == "--check") { TpuDevice::Check } else { TpuDevice::Tpu(0) }
+    if std::env::args().any(|a| a == "--check") { TpuDevice::Check(0) } else { TpuDevice::Tpu(0) }
 }
 
 /// Whether `a` and `b` hold the same values, floats within `tolerance`

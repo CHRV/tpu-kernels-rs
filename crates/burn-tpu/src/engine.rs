@@ -62,6 +62,6 @@ pub(crate) trait Engine: Send + Sync {
 pub(crate) fn open(device: TpuDevice) -> Result<Arc<dyn Engine>, Error> {
     Ok(match device {
         TpuDevice::Tpu(core) => Arc::new(pjrt::Pjrt::start(usize::from(core))?),
-        TpuDevice::Check => Arc::new(check::Check::default()),
+        TpuDevice::Check(_) => Arc::new(check::Check::default()),
     })
 }

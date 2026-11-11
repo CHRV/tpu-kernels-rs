@@ -12,7 +12,7 @@ use common::{ready, verify};
 
 #[test]
 fn elementwise_reductions_and_products_build_valid_programs() {
-    let device = TpuDevice::Check;
+    let device = TpuDevice::Check(1);
     let x = Tpu::float_from_data(TensorData::from([[1.0f32, 2.0, 3.0], [4.0, 5.0, 6.0]]), &device);
     let w = Tpu::float_from_data(TensorData::from([[1.0f32], [0.5], [0.25]]), &device);
     let e = Tpu::float_exp(x.clone());
@@ -40,7 +40,7 @@ fn elementwise_reductions_and_products_build_valid_programs() {
 
 #[test]
 fn unsupported_operations_fail_at_the_read() {
-    let device = TpuDevice::Check;
+    let device = TpuDevice::Check(2);
     let x = Tpu::float_from_data(TensorData::from([1.0f32, 2.0]), &device);
     let y = Tpu::float_cumsum(x, 0);
     let error = ready(Tpu::float_into_data(y)).expect_err("cumsum is not lowered yet");
@@ -49,7 +49,7 @@ fn unsupported_operations_fail_at_the_read() {
 
 #[test]
 fn one_operation_on_several_kinds_shares_a_program() {
-    let device = TpuDevice::Check;
+    let device = TpuDevice::Check(3);
     let signed = Tpu::int_from_data(TensorData::from([3i32, -4, 5]), &device);
     let unsigned = Tpu::int_from_data(TensorData::from([3u32, 4, 5]), &device);
     let real = Tpu::float_from_data(TensorData::from([3.0f32, 4.0, 5.0]), &device);

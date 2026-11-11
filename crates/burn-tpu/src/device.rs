@@ -7,8 +7,9 @@ use burn_std::device::Device;
 /// devices take 254 and 255; nothing in Burn checks the others.
 const TYPE_ID: u16 = 200;
 
-/// `DeviceId::index_id` of [`TpuDevice::Check`]; TPU cores use their index.
-const CHECK_INDEX: u16 = u16::MAX;
+/// The bit of `DeviceId::index_id` that marks a [`TpuDevice::Check`]; TPU
+/// cores use their index, below it.
+const CHECK_BIT: u16 = 1 << 15;
 
 /// Where a [`crate::Tpu`] tensor's programs run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -19,8 +20,10 @@ pub enum TpuDevice {
     Tpu(u16),
     /// No hardware: programs are built as for a TPU and kept
     /// ([`crate::take_checked_programs`]), and every result reads as zeros.
-    /// For tests of the lowering without a TPU.
-    Check,
+    /// For tests of the lowering without a TPU. Each number is a device of
+    /// its own, with its own client: tests running side by side each take
+    /// one, so that one test's sync does not run another's operations.
+    Check(u16),
 }
 
 impl Default for TpuDevice {
@@ -35,7 +38,7 @@ impl Device for TpuDevice {
         // the caller, as in Burn's own devices.
         assert_eq!(device_id.type_id, TYPE_ID, "not a burn-tpu device id");
         match device_id.index_id {
-            CHECK_INDEX => TpuDevice::Check,
+            index if index & CHECK_BIT != 0 => TpuDevice::Check(index & !CHECK_BIT),
             core => TpuDevice::Tpu(core),
         }
     }
@@ -43,7 +46,7 @@ impl Device for TpuDevice {
     fn to_id(&self) -> DeviceId {
         let index_id = match self {
             TpuDevice::Tpu(core) => *core,
-            TpuDevice::Check => CHECK_INDEX,
+            TpuDevice::Check(number) => CHECK_BIT | number,
         };
         DeviceId { type_id: TYPE_ID, index_id }
     }
