@@ -73,6 +73,12 @@ impl HostArray {
         &self.bytes
     }
 
+    /// The raw bytes, moved out without a copy (the same as [`Self::bytes`],
+    /// for a caller that is done with the array).
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
     /// Values as `f32`; exact for floats and for integers within ±2^24.
     pub fn to_f32(&self) -> Result<Vec<f32>, HostArrayError> {
         match self.spec.dtype {
@@ -183,5 +189,15 @@ mod tests {
     #[test]
     fn size_is_checked() {
         assert!(HostArray::f32([3], &[1.0]).is_err());
+    }
+
+    #[test]
+    fn into_bytes_moves_the_bytes() {
+        let a = HostArray::s32([2], &[1, -1]).unwrap();
+        let (spec, ptr) = (a.spec().clone(), a.bytes().as_ptr());
+        let bytes = a.into_bytes();
+        // The same allocation: nothing was copied.
+        assert_eq!(bytes.as_ptr(), ptr);
+        assert_eq!(HostArray::from_bytes(spec, bytes).unwrap().to_s32().unwrap(), [1, -1]);
     }
 }
