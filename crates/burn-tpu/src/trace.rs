@@ -5,12 +5,16 @@
 //! be lowered, or that reads such an operation's result, leaves its results
 //! without a value (`State::failed`, reported when they are read) and the
 //! others run.
+//!
+//! A run with the structure of an earlier one ([`crate::cache`]) does not
+//! lower or print anything: it runs the earlier run's program on its arrays.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use burn_ir::{IrVisitorMut, OperationIr, TensorId, TensorIr};
 
+use crate::cache::{self, Entry, Run};
 use crate::client::{Place, State, Stored};
 use crate::engine::{BufferId, Engine, Program};
 use crate::lower::{self, Lowering};
@@ -61,6 +65,16 @@ fn execute(
     operations: &[OperationIr],
     dropped: &HashSet<TensorId>,
 ) -> Result<(), Error> {
+    // A run that reads a tensor whose program failed is not looked up or kept:
+    // the lowering below fails that operation alone, as it always did.
+    let reads_failed =
+        operations.iter().any(|op| op.inputs().any(|t| state.failed.contains_key(&t.id)));
+    let mut run = (!reads_failed).then(|| Run::new(operations, dropped));
+    if let Some(keyed) = &run
+        && let Some(entry) = cache::get(keyed.key())
+    {
+        return replay(state, engine, keyed, &entry);
+    }
     let mut cx = Lowering::default();
     for op in operations {
         // An operation that reads a tensor without a value, or that cannot be
@@ -73,11 +87,17 @@ fn execute(
                 Err(error) => error.to_string(),
             },
         };
+        // A run where something failed is not kept.
+        run = None;
         fail(state, op, &reason);
     }
     let results: Vec<TensorIr> =
         cx.defined.iter().filter(|t| !dropped.contains(&t.id)).cloned().collect();
     if results.is_empty() {
+        if let Some(keyed) = run {
+            let entry = Entry { program: None, arguments: Vec::new(), results: Vec::new() };
+            cache::insert(keyed.into_key(), entry);
+        }
         return Ok(());
     }
     let inputs = argument_buffers(state, engine, &cx.arguments)?;
@@ -92,7 +112,47 @@ fn execute(
         outputs: cx.g.output_specs(),
     });
     let buffers = engine.run(&program, &inputs)?;
-    for (tensor, buffer) in results.iter().zip(buffers) {
+    if let Some(keyed) = run {
+        let arguments = positions(&keyed, &cx.arguments);
+        let at = positions(&keyed, &results);
+        if let (Some(arguments), Some(at)) = (arguments, at) {
+            let entry = Entry { program: Some(program), arguments, results: at };
+            cache::insert(keyed.into_key(), entry);
+        }
+    }
+    let tensors: Vec<&TensorIr> = results.iter().collect();
+    store(state, &tensors, buffers);
+    Ok(())
+}
+
+/// Runs the program of `entry`, a cached run with the structure of `keyed`,
+/// on the arrays of this run, and stores its results.
+fn replay(state: &mut State, engine: &dyn Engine, keyed: &Run, entry: &Entry) -> Result<(), Error> {
+    let Some(program) = &entry.program else {
+        return Ok(());
+    };
+    let mut inputs = Vec::with_capacity(entry.arguments.len());
+    for &position in &entry.arguments {
+        inputs.push(buffer(state, engine, keyed.tensor(position)?)?);
+    }
+    let buffers = engine.run(program, &inputs)?;
+    let tensors = entry
+        .results
+        .iter()
+        .map(|&position| keyed.tensor(position))
+        .collect::<Result<Vec<_>, _>>()?;
+    store(state, &tensors, buffers);
+    Ok(())
+}
+
+/// The renumbered positions of `tensors` in `run`, if all of them have one.
+fn positions(run: &Run, tensors: &[TensorIr]) -> Option<Vec<usize>> {
+    tensors.iter().map(|tensor| run.position(tensor)).collect()
+}
+
+/// Records `buffers` as the values of `tensors`, in order.
+fn store(state: &mut State, tensors: &[&TensorIr], buffers: Vec<BufferId>) {
+    for (tensor, buffer) in tensors.iter().zip(buffers) {
         let stored = Stored {
             place: Place::Engine(buffer),
             shape: tensor.shape.clone(),
@@ -100,7 +160,6 @@ fn execute(
         };
         state.stored.insert(tensor.id, stored);
     }
-    Ok(())
 }
 
 /// Records that the results of `op` have no value, for `reason`.

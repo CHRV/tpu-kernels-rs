@@ -27,6 +27,7 @@
 //! `tpu-hlo`, `tpu-kiln`, `tpu-kernel` and `tpu-types`; nothing in the
 //! repository depends on it.
 
+mod cache;
 mod client;
 mod device;
 mod dtype;
