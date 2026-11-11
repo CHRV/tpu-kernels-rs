@@ -6,7 +6,7 @@ use std::panic::Location;
 use tpu_kernel::{Args, RemoteDma, RemoteView, ScalarArg, Semaphore, SemaphoreGrid, Semaphores};
 
 use crate::cx::{KilnError, Kx};
-use crate::dma::{DmaSem, HbmView, VmemBuf};
+use crate::dma::{DmaSem, HbmView, Pending, VmemBuf};
 use crate::kind::{Data, Int};
 use crate::scalar::{Index, Scalar};
 
@@ -148,7 +148,7 @@ impl<'c> Kx<'c> {
                 None
             }
         };
-        RemoteCopy { kx: self, send, receive, started, at, scope: self.scope() }
+        RemoteCopy { send, receive, pending: Pending::new(self, started, at) }
     }
 }
 
@@ -174,35 +174,21 @@ impl<'c, const D: usize, K: Data> RemoteSide<'c> for HbmView<'c, D, K> {
 /// A copy to another device in flight.
 #[must_use = "a remote DMA must be waited for with `RemoteCopy::wait`"]
 pub struct RemoteCopy<'b, 'c> {
-    kx: Kx<'c>,
     send: &'b mut DmaSem<'c>,
     receive: &'b mut DmaSem<'c>,
-    started: Option<RemoteDma<'b>>,
-    at: &'static Location<'static>,
-    scope: u32,
+    pending: Pending<'c, RemoteDma<'b>>,
 }
 
 impl RemoteCopy<'_, '_> {
     /// Waits until the copy has left this device and the peers' data has arrived.
     #[track_caller]
     pub fn wait(mut self) {
-        if self.kx.scope() != self.scope {
-            self.kx.fail(KilnError::DmaScope { started: self.at, waited: Location::caller() });
-            return;
-        }
-        if let Some(dma) = self.started.take()
-            && let Some((send, receive)) = self.kx.emit(|b| Ok(b.wait_remote(dma)))
+        let kx = self.pending.kx();
+        if let Some(dma) = self.pending.take()
+            && let Some((send, receive)) = kx.emit(|b| Ok(b.wait_remote(dma)))
         {
             self.send.semaphore = Some(send);
             self.receive.semaphore = Some(receive);
-        }
-    }
-}
-
-impl Drop for RemoteCopy<'_, '_> {
-    fn drop(&mut self) {
-        if self.started.is_some() {
-            self.kx.fail_late(KilnError::Unawaited { location: self.at });
         }
     }
 }

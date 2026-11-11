@@ -10,14 +10,14 @@ use std::marker::PhantomData;
 use std::panic::Location;
 
 use tpu_kernel::{
-    Args, Carried, ChunkStream, DmaSemaphores, KernelError, StreamSource, VmemBuffer,
+    Args, ChunkStream, DmaSemaphores, KernelError, Scratch, ScratchSpec, StreamSource, VmemBuffer,
+    VmemSlice,
 };
-use tpu_kernel::{Scratch, ScratchSpec, VmemSlice};
 
-use crate::cx::{KilnError, Kx};
+use crate::cx::{KilnError, Kx, check_declared};
 use crate::dma::HbmView;
 use crate::kind::{Data, Int};
-use crate::region::{Carry, describe};
+use crate::region::{Carry, start_carry};
 use crate::scalar::Scalar;
 use crate::tile::{Tile, check_rank};
 
@@ -40,14 +40,7 @@ impl<'c> Kx<'c> {
         semaphores: usize,
     ) -> Result<Slots<'c, D, K>, KilnError> {
         let slots = args.take_vmem(buffer)?;
-        if !K::admits(slots.dtype()) {
-            return Err(KilnError::Declared {
-                index: buffer,
-                expected: K::NAME,
-                actual: slots.dtype(),
-                location: Location::caller(),
-            });
-        }
+        check_declared::<K>(slots.dtype(), buffer)?;
         Ok(Slots {
             buffer: Some(slots),
             semaphores: Some(args.take_semaphores(semaphores)?),
@@ -127,7 +120,7 @@ impl<'c> Kx<'c> {
             b.run_scoped(specs, |b, scratch| {
                 self.within(b, at, || {
                     body(scratch);
-                    if self.failed() { Err(Self::refused()) } else { Ok(()) }
+                    self.region_done()
                 })
             })
         });
@@ -177,7 +170,7 @@ impl<'c, const D: usize, const E: usize, K: Data> Stream<'c, D, E, K> {
                 kx.within(b, at, || {
                     let chunk = Chunk { kx, slice: chunk, kind: PhantomData };
                     body(kx.scalar::<Int>(i), chunk);
-                    if kx.failed() { Err(Kx::refused()) } else { Ok(()) }
+                    kx.region_done()
                 })
             })
         });
@@ -214,15 +207,12 @@ impl<'c> Kx<'c> {
             return C::poisoned(self);
         };
         let results = self.emit(move |b| {
-            let init: Vec<Carried> = lowered.into_iter().map(|l| l.materialize(b)).collect();
-            let shape: Vec<String> = init.iter().map(|value| describe(b, value)).collect();
+            let (init, shape) = start_carry(b, lowered);
             b.stream_in(view, buffer, semaphores, init, |b, i, chunk, carried| {
                 self.within(b, at, || {
                     let chunk = Chunk { kx: self, slice: chunk, kind: PhantomData };
                     let carry = C::raise(self, &mut carried.into_iter());
-                    let next = self.finish(body(self.scalar::<Int>(i), chunk, carry))?;
-                    self.same_carry(&shape, &next, at)?;
-                    Ok(next)
+                    self.next_carry(&shape, body(self.scalar::<Int>(i), chunk, carry), at)
                 })
             })
         });
@@ -257,7 +247,7 @@ impl<'c> Kx<'c> {
                 self.within(b, at, || {
                     let chunk = Chunk { kx: self, slice: chunk, kind: PhantomData };
                     body(self.scalar::<Int>(i), chunk);
-                    if self.failed() { Err(Self::refused()) } else { Ok(()) }
+                    self.region_done()
                 })
             })
         });

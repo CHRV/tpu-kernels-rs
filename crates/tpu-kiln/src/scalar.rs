@@ -11,7 +11,7 @@ use tpu_kernel::{
     UScalar,
 };
 
-use crate::cx::{KilnError, Kx};
+use crate::cx::{KilnError, Kx, check_declared};
 use crate::kind::{Float, Int, Kind, Mask, UInt};
 use crate::tile::Tile;
 
@@ -538,43 +538,33 @@ impl<'c, const D: usize> Smem<'c, D, Int> {
     }
 }
 
-impl<'c, const D: usize> Smem<'c, D, Float> {
-    /// Stores `value` at `index`.
-    #[track_caller]
-    pub fn store(&self, index: [Index<'c>; D], value: Scalar<'c, Float>) {
-        let (indices, value) = (self.arguments(index), value.checked());
-        if let (Some(indices), value @ (Repr::Known(_) | Repr::Device(..))) = (indices, value) {
-            let handle = self.handle;
-            self.kx.emit(|b| {
-                let value = match value {
-                    Repr::Known(v) => b.float_constant(v),
-                    Repr::Device(raw, _) => raw,
-                    Repr::Poisoned => return Ok(()),
-                };
-                b.smem_store_f32(&handle, &indices, value)
-            });
+/// `store` of the scalar kinds whose known values `$constant` materializes.
+macro_rules! smem_store {
+    ($kind:ident, $constant:ident, $store:ident) => {
+        impl<'c, const D: usize> Smem<'c, D, $kind> {
+            /// Stores `value` at `index`.
+            #[track_caller]
+            pub fn store(&self, index: [Index<'c>; D], value: Scalar<'c, $kind>) {
+                let (indices, value) = (self.arguments(index), value.checked());
+                if let (Some(indices), value @ (Repr::Known(_) | Repr::Device(..))) =
+                    (indices, value)
+                {
+                    let handle = self.handle;
+                    self.kx.emit(|b| {
+                        let value = match value {
+                            Repr::Known(v) => b.$constant(v),
+                            Repr::Device(raw, _) => raw,
+                            Repr::Poisoned => return Ok(()),
+                        };
+                        b.$store(&handle, &indices, value)
+                    });
+                }
+            }
         }
-    }
+    };
 }
-
-impl<'c, const D: usize> Smem<'c, D, UInt> {
-    /// Stores `value` at `index`.
-    #[track_caller]
-    pub fn store(&self, index: [Index<'c>; D], value: Scalar<'c, UInt>) {
-        let (indices, value) = (self.arguments(index), value.checked());
-        if let (Some(indices), value @ (Repr::Known(_) | Repr::Device(..))) = (indices, value) {
-            let handle = self.handle;
-            self.kx.emit(|b| {
-                let value = match value {
-                    Repr::Known(v) => b.unsigned_constant(v),
-                    Repr::Device(raw, _) => raw,
-                    Repr::Poisoned => return Ok(()),
-                };
-                b.smem_store_u32(&handle, &indices, value)
-            });
-        }
-    }
-}
+smem_store!(Float, float_constant, smem_store_f32);
+smem_store!(UInt, unsigned_constant, smem_store_u32);
 
 macro_rules! smem_load {
     ($kind:ident, $method:ident) => {
@@ -616,14 +606,7 @@ impl<'c> Kx<'c> {
         index: usize,
     ) -> Result<Smem<'c, D, K>, KilnError> {
         let handle = handle?;
-        if !K::admits(handle.dtype()) {
-            return Err(KilnError::Declared {
-                index,
-                expected: K::NAME,
-                actual: handle.dtype(),
-                location: std::panic::Location::caller(),
-            });
-        }
+        check_declared::<K>(handle.dtype(), index)?;
         Ok(Smem::new(self, handle))
     }
 

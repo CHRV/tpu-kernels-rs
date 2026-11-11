@@ -60,7 +60,7 @@ impl<'c> Kx<'c> {
                     let (inputs, outputs) =
                         (blocks(self, &step.inputs), blocks(self, &step.outputs));
                     body(self.scalar::<Int>(step.step), &inputs, &outputs);
-                    if self.failed() { Err(Self::refused()) } else { Ok(()) }
+                    self.region_done()
                 })
             })
         });

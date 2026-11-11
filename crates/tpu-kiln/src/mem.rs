@@ -1,11 +1,10 @@
 //! Typed handles on the operands a kernel body reads and writes.
 
 use std::marker::PhantomData;
-use std::panic::Location;
 
 use tpu_kernel::{Args, Ix, Ref};
 
-use crate::cx::{KilnError, Kx};
+use crate::cx::{KilnError, Kx, check_declared};
 use crate::kind::Data;
 use crate::kind::Int;
 use crate::scalar::{Index, Scalar};
@@ -108,14 +107,7 @@ impl<'c> Kx<'c> {
         handle: Ref,
         index: usize,
     ) -> Result<Vmem<'c, D, K>, KilnError> {
-        if !K::admits(handle.dtype()) {
-            return Err(KilnError::Declared {
-                index,
-                expected: K::NAME,
-                actual: handle.dtype(),
-                location: Location::caller(),
-            });
-        }
+        check_declared::<K>(handle.dtype(), index)?;
         Ok(Vmem { kx: self, handle, kind: PhantomData })
     }
 }

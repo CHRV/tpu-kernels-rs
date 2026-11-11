@@ -5,6 +5,8 @@ use std::panic::Location;
 
 use tpu_kernel::{Args, Kernel, KernelBuilder, KernelDef, KernelError};
 
+use crate::kind::Kind;
+
 /// A failed operation and where the kernel source asked for it.
 #[derive(Debug, thiserror::Error)]
 pub enum KilnError {
@@ -107,6 +109,23 @@ pub enum KilnError {
     /// The kernel could not be declared or recorded.
     #[error(transparent)]
     Kernel(#[from] KernelError),
+}
+
+/// Refuses operand `index`, of `dtype`, unless `dtype` is of kind `K`.
+#[track_caller]
+pub(crate) fn check_declared<K: Kind>(
+    dtype: tpu_types::DType,
+    index: usize,
+) -> Result<(), KilnError> {
+    if K::admits(dtype) {
+        return Ok(());
+    }
+    Err(KilnError::Declared {
+        index,
+        expected: K::NAME,
+        actual: dtype,
+        location: Location::caller(),
+    })
 }
 
 /// The part of a builder the frontend needs, with the builder's lifetime erased: a

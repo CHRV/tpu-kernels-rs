@@ -204,7 +204,32 @@ pub(crate) fn describe(b: &KernelBuilder<'_>, value: &Carried) -> String {
     }
 }
 
+/// The values a loop starts with, materialized, and how each looks to the
+/// builder (to compare with what the body gives back).
+pub(crate) fn start_carry(
+    b: &mut KernelBuilder<'_>,
+    lowered: Vec<Lowered>,
+) -> (Vec<Carried>, Vec<String>) {
+    let init: Vec<Carried> = lowered.into_iter().map(|l| l.materialize(b)).collect();
+    let shape = init.iter().map(|value| describe(b, value)).collect();
+    (init, shape)
+}
+
 impl<'c> Kx<'c> {
+    /// What a region's closure gives `tpu-kernel` once the body ran: refused
+    /// when an operation of the body was.
+    pub(crate) fn region_done(self) -> Result<(), KernelError> {
+        if self.failed() { Err(Self::refused()) } else { Ok(()) }
+    }
+
+    /// The carry the values a region gave back make, poisoned without them.
+    pub(crate) fn carry<C: Carry<'c>>(self, values: Option<Vec<Carried>>) -> C {
+        match values {
+            Some(values) => C::raise(self, &mut values.into_iter()),
+            None => C::poisoned(self),
+        }
+    }
+
     /// Lowers what a region gives back, materializing the constants, in the region.
     pub(crate) fn finish<C: Carry<'c>>(self, value: C) -> Result<Vec<Carried>, KernelError> {
         let mut lowered = Vec::new();
@@ -241,7 +266,7 @@ impl<'c> Kx<'c> {
                     b.when(pred, |inner| {
                         self.within(inner, at, || {
                             body();
-                            if self.failed() { Err(Self::refused()) } else { Ok(()) }
+                            self.region_done()
                         })
                     })
                 });
@@ -296,10 +321,7 @@ impl<'c> Kx<'c> {
                         |inner| self.arm(inner, at, otherwise),
                     )
                 });
-                match arms {
-                    Some(values) => C::raise(self, &mut values.into_iter()),
-                    None => C::poisoned(self),
-                }
+                self.carry(arms)
             }
         }
     }
@@ -337,21 +359,15 @@ impl<'c> Kx<'c> {
             return C::poisoned(self);
         };
         let results = self.emit(move |b| {
-            let init: Vec<Carried> = lowered.into_iter().map(|l| l.materialize(b)).collect();
-            let shape: Vec<String> = init.iter().map(|value| describe(b, value)).collect();
+            let (init, shape) = start_carry(b, lowered);
             b.fori_loop_dynamic(lower, upper, step, init, |b, index, carried| {
                 self.within(b, at, || {
                     let carry = C::raise(self, &mut carried.into_iter());
-                    let next = self.finish(body(self.scalar::<Int>(index), carry))?;
-                    self.same_carry(&shape, &next, at)?;
-                    Ok(next)
+                    self.next_carry(&shape, body(self.scalar::<Int>(index), carry), at)
                 })
             })
         });
-        match results {
-            Some(values) => C::raise(self, &mut values.into_iter()),
-            None => C::poisoned(self),
-        }
+        self.carry(results)
     }
 
     /// `body` as long as `condition` holds (`lax.while_loop`), carrying `init`; `condition`
@@ -369,8 +385,7 @@ impl<'c> Kx<'c> {
             return C::poisoned(self);
         }
         let results = self.emit(move |b| {
-            let init: Vec<Carried> = lowered.into_iter().map(|l| l.materialize(b)).collect();
-            let shape: Vec<String> = init.iter().map(|value| describe(b, value)).collect();
+            let (init, shape) = start_carry(b, lowered);
             b.while_loop(
                 init,
                 |b, carried| {
@@ -381,17 +396,13 @@ impl<'c> Kx<'c> {
                 },
                 |b, carried| {
                     self.within(b, at, || {
-                        let next = self.finish(body(C::raise(self, &mut carried.into_iter())))?;
-                        self.same_carry(&shape, &next, at)?;
-                        Ok(next)
+                        let carry = C::raise(self, &mut carried.into_iter());
+                        self.next_carry(&shape, body(carry), at)
                     })
                 },
             )
         });
-        match results {
-            Some(values) => C::raise(self, &mut values.into_iter()),
-            None => C::poisoned(self),
-        }
+        self.carry(results)
     }
 
     /// The `tpu-kernel` predicate of a condition, materializing a known one.
@@ -416,13 +427,15 @@ impl<'c> Kx<'c> {
         }
     }
 
-    /// Poisons the kernel unless the body of a loop gives back what the loop started with.
-    pub(crate) fn same_carry(
+    /// What the body of a loop gives back, lowered; the kernel is poisoned
+    /// unless it is what the loop started with (`shape`).
+    pub(crate) fn next_carry<C: Carry<'c>>(
         self,
         shape: &[String],
-        next: &[Carried],
+        next: C,
         at: &'static Location<'static>,
-    ) -> Result<(), KernelError> {
+    ) -> Result<Vec<Carried>, KernelError> {
+        let next = self.finish(next)?;
         let actual = self.emit(|b| Ok(next.iter().map(|v| describe(b, v)).collect::<Vec<_>>()));
         let actual = actual.ok_or_else(Self::refused)?;
         if let Some(index) = (0..shape.len()).find(|&i| actual.get(i) != Some(&shape[i])) {
@@ -434,6 +447,6 @@ impl<'c> Kx<'c> {
             });
             return Err(Self::refused());
         }
-        Ok(())
+        Ok(next)
     }
 }

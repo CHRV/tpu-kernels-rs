@@ -19,11 +19,11 @@ use std::marker::PhantomData;
 use std::panic::Location;
 
 use tpu_kernel::{
-    Args, DmaOptions, DmaSemaphore, DmaSemaphoreGrid, HbmDma, HbmRef, Ix, SmemDma, VmemBuffer,
-    VmemDma,
+    Args, DmaOptions, DmaSemaphore, DmaSemaphoreGrid, HbmDma, HbmRef, Ix, KernelBuilder,
+    KernelError, SmemDma, VmemBuffer, VmemDma,
 };
 
-use crate::cx::{KilnError, Kx};
+use crate::cx::{KilnError, Kx, check_declared};
 use crate::kind::{Data, Int};
 use crate::mem::{Dim, lower_window};
 use crate::scalar::{Scalar, ScalarKind, Smem};
@@ -131,16 +131,9 @@ impl<'c> Kx<'c> {
         handle: HbmRef,
         index: usize,
     ) -> Result<Hbm<'c, D, K>, KilnError> {
-        if !K::admits(handle.dtype()) {
-            return Err(KilnError::Declared {
-                index,
-                expected: K::NAME,
-                actual: handle.dtype(),
-                location: Location::caller(),
-            });
-        }
+        check_declared::<K>(handle.dtype(), index)?;
         if handle.rank() != D {
-            return Err(KilnError::Kernel(tpu_kernel::KernelError::Shape(format!(
+            return Err(KilnError::Kernel(KernelError::Shape(format!(
                 "operand {index} has {} dimensions, not {D}",
                 handle.rank()
             ))));
@@ -164,14 +157,8 @@ impl<'c> Kx<'c> {
     /// Types a scratch VMEM buffer of `tpu-kernel`, of kind `K`.
     #[track_caller]
     pub fn wrap_buffer<const D: usize, K: Data>(self, buffer: VmemBuffer) -> VmemBuf<'c, D, K> {
-        let location = Location::caller();
-        if !K::admits(buffer.dtype()) {
-            self.fail(KilnError::Declared {
-                index: 0,
-                expected: K::NAME,
-                actual: buffer.dtype(),
-                location,
-            });
+        if let Err(error) = check_declared::<K>(buffer.dtype(), 0) {
+            self.fail(error);
         }
         let dtype = buffer.dtype();
         VmemBuf { kx: self, buffer: Some(buffer), dtype, scope: self.scope(), kind: PhantomData }
@@ -190,14 +177,7 @@ impl<'c> Kx<'c> {
         index: usize,
     ) -> Result<VmemBuf<'c, D, K>, KilnError> {
         let buffer = args.take_vmem(index)?;
-        if !K::admits(buffer.dtype()) {
-            return Err(KilnError::Declared {
-                index,
-                expected: K::NAME,
-                actual: buffer.dtype(),
-                location: Location::caller(),
-            });
-        }
+        check_declared::<K>(buffer.dtype(), index)?;
         let dtype = buffer.dtype();
         Ok(VmemBuf {
             kx: self,
@@ -244,7 +224,7 @@ impl<'c, const D: usize, K: Data> Hbm<'c, D, K> {
                     Some(self.handle.at(index))
                 } else {
                     self.kx.emit::<()>(|_| {
-                        Err(tpu_kernel::KernelError::Shape(format!(
+                        Err(KernelError::Shape(format!(
                             "a part with {dropped} positions of a {D}-dimensional operand has \
                              {} dimensions, not {E}",
                             D.saturating_sub(dropped)
@@ -433,23 +413,9 @@ impl<'c, const D: usize, K: Data> VmemBuf<'c, D, K> {
         semaphore: &'s mut DmaSem<'c>,
         options: DmaOptions,
     ) -> Dma<'b, 's, 'c, D, K> {
-        let at = Location::caller();
-        let kx = self.kx;
-        let started = match (self.take_held(), semaphore.take_held(), source.raw()) {
-            (Some(buffer), Some(sem), Some(view)) => {
-                kx.emit(move |b| b.copy_in_with(view, buffer, sem, options))
-            }
-            (buffer, sem, _) => {
-                // Put back what was not used; an operation was refused or a DMA is in flight.
-                self.buffer = buffer;
-                semaphore.semaphore = sem;
-                if self.buffer.is_none() || semaphore.semaphore.is_none() {
-                    kx.fail(KilnError::InFlight { location: at });
-                }
-                None
-            }
-        };
-        Dma { pending: Pending { kx, started, at }, buffer: self, semaphore, scope: kx.scope() }
+        self.start_copy(source, semaphore, move |b, buffer, view, sem| {
+            b.copy_in_with(view, buffer, sem, options)
+        })
     }
 
     /// Copies the buffer into `target` (HBM); the buffer and the semaphore are borrowed until
@@ -471,13 +437,30 @@ impl<'c, const D: usize, K: Data> VmemBuf<'c, D, K> {
         semaphore: &'s mut DmaSem<'c>,
         options: DmaOptions,
     ) -> Dma<'b, 's, 'c, D, K> {
+        self.start_copy(target, semaphore, move |b, buffer, view, sem| {
+            b.copy_out_with(buffer, view, sem, options)
+        })
+    }
+
+    /// Starts the copy `start` records between the buffer and `view`.
+    #[track_caller]
+    fn start_copy<'b, 's>(
+        &'b mut self,
+        view: &HbmView<'c, D, K>,
+        semaphore: &'s mut DmaSem<'c>,
+        start: impl FnOnce(
+            &mut KernelBuilder<'_>,
+            VmemBuffer,
+            tpu_kernel::HbmView,
+            DmaSemaphore,
+        ) -> Result<tpu_kernel::Dma, KernelError>,
+    ) -> Dma<'b, 's, 'c, D, K> {
         let at = Location::caller();
         let kx = self.kx;
-        let started = match (self.take_held(), semaphore.take_held(), target.raw()) {
-            (Some(buffer), Some(sem), Some(view)) => {
-                kx.emit(move |b| b.copy_out_with(buffer, view, sem, options))
-            }
+        let started = match (self.take_held(), semaphore.take_held(), view.raw()) {
+            (Some(buffer), Some(sem), Some(view)) => kx.emit(move |b| start(b, buffer, view, sem)),
             (buffer, sem, _) => {
+                // Put back what was not used; an operation was refused or a DMA is in flight.
                 self.buffer = buffer;
                 semaphore.semaphore = sem;
                 if self.buffer.is_none() || semaphore.semaphore.is_none() {
@@ -486,7 +469,7 @@ impl<'c, const D: usize, K: Data> VmemBuf<'c, D, K> {
                 None
             }
         };
-        Dma { pending: Pending { kx, started, at }, buffer: self, semaphore, scope: kx.scope() }
+        Dma { pending: Pending::new(kx, started, at), buffer: self, semaphore }
     }
 
     /// Copies `source` (HBM) into the buffer and waits for the copy: [`Self::copy_in`] then
@@ -527,18 +510,51 @@ impl<'c, const D: usize, K: Data> VmemBuf<'c, D, K> {
 /// A copy between HBM and a VMEM buffer in flight.
 #[must_use = "a DMA must be waited for with `Dma::wait`"]
 pub struct Dma<'b, 's, 'c, const D: usize, K: Data> {
-    pending: Pending<'c>,
+    pending: Pending<'c, tpu_kernel::Dma>,
     buffer: &'b mut VmemBuf<'c, D, K>,
     semaphore: &'s mut DmaSem<'c>,
-    /// The region that started it: `wait` must be in the same one.
+}
+
+/// A DMA `tpu-kernel` started (`None` if it refused it), waited for in the
+/// region that started it; reported when dropped without a wait.
+pub(crate) struct Pending<'c, T> {
+    kx: Kx<'c>,
+    started: Option<T>,
+    /// The line that started it.
+    at: &'static Location<'static>,
+    /// The region that started it.
     scope: u32,
 }
 
-/// The copy `tpu-kernel` started, reported when dropped without a wait.
-struct Pending<'c> {
-    kx: Kx<'c>,
-    started: Option<tpu_kernel::Dma>,
-    at: &'static Location<'static>,
+impl<'c, T> Pending<'c, T> {
+    /// The DMA `started` at `at`, in the current region.
+    pub(crate) fn new(kx: Kx<'c>, started: Option<T>, at: &'static Location<'static>) -> Self {
+        Self { kx, started, at, scope: kx.scope() }
+    }
+
+    /// The context the DMA was started in.
+    pub(crate) fn kx(&self) -> Kx<'c> {
+        self.kx
+    }
+
+    /// The DMA, to wait for it: `None` once it was refused, or (poisoning the
+    /// kernel with the line of the wait) outside the region that started it.
+    #[track_caller]
+    pub(crate) fn take(&mut self) -> Option<T> {
+        if self.kx.scope() != self.scope {
+            self.kx.fail(KilnError::DmaScope { started: self.at, waited: Location::caller() });
+            return None;
+        }
+        self.started.take()
+    }
+}
+
+impl<T> Drop for Pending<'_, T> {
+    fn drop(&mut self) {
+        if self.started.is_some() {
+            self.kx.fail_late(KilnError::Unawaited { location: self.at });
+        }
+    }
 }
 
 impl<'b, 's, 'c, const D: usize, K: Data> Dma<'b, 's, 'c, D, K> {
@@ -546,25 +562,15 @@ impl<'b, 's, 'c, const D: usize, K: Data> Dma<'b, 's, 'c, D, K> {
     /// result, which borrows it (starting another copy on the buffer ends the result).
     #[track_caller]
     pub fn wait(self) -> Filled<'b, 'c, D, K> {
-        let Dma { mut pending, buffer, semaphore, scope } = self;
-        let kx = pending.kx;
-        if kx.scope() != scope {
-            kx.fail(KilnError::DmaScope { started: pending.at, waited: Location::caller() });
-        } else if let Some(dma) = pending.started.take()
+        let Dma { mut pending, buffer, semaphore } = self;
+        let kx = pending.kx();
+        if let Some(dma) = pending.take()
             && let Some((raw, sem)) = kx.emit(|b| Ok(b.wait(dma)))
         {
             buffer.buffer = Some(raw);
             semaphore.semaphore = Some(sem);
         }
         Filled { buffer, scope: kx.scope() }
-    }
-}
-
-impl Drop for Pending<'_> {
-    fn drop(&mut self) {
-        if self.started.is_some() {
-            self.kx.fail_late(KilnError::Unawaited { location: self.at });
-        }
     }
 }
 
@@ -836,40 +842,26 @@ impl<'c, const D: usize, K: Data> HbmView<'c, D, K> {
                 None
             }
         };
-        HbmCopy { kx, semaphore, started, at, scope: kx.scope() }
+        HbmCopy { semaphore, pending: Pending::new(kx, started, at) }
     }
 }
 
 /// A copy between two parts of HBM in flight.
 #[must_use = "a DMA must be waited for with `HbmCopy::wait`"]
 pub struct HbmCopy<'b, 'c> {
-    kx: Kx<'c>,
     semaphore: &'b mut DmaSem<'c>,
-    started: Option<HbmDma>,
-    at: &'static Location<'static>,
-    scope: u32,
+    pending: Pending<'c, HbmDma>,
 }
 
 impl HbmCopy<'_, '_> {
     /// Waits for the copy; the semaphore can be used again.
     #[track_caller]
     pub fn wait(mut self) {
-        if self.kx.scope() != self.scope {
-            self.kx.fail(KilnError::DmaScope { started: self.at, waited: Location::caller() });
-            return;
-        }
-        if let Some(dma) = self.started.take()
-            && let Some(semaphore) = self.kx.emit(|b| Ok(b.wait_hbm(dma)))
+        let kx = self.pending.kx();
+        if let Some(dma) = self.pending.take()
+            && let Some(semaphore) = kx.emit(|b| Ok(b.wait_hbm(dma)))
         {
             self.semaphore.semaphore = Some(semaphore);
-        }
-    }
-}
-
-impl Drop for HbmCopy<'_, '_> {
-    fn drop(&mut self) {
-        if self.started.is_some() {
-            self.kx.fail_late(KilnError::Unawaited { location: self.at });
         }
     }
 }
@@ -877,13 +869,10 @@ impl Drop for HbmCopy<'_, '_> {
 /// A copy between two VMEM buffers in flight.
 #[must_use = "a DMA must be waited for with `VmemCopy::wait`"]
 pub struct VmemCopy<'b, 'c, const D: usize, K: Data> {
-    kx: Kx<'c>,
     source: &'b mut VmemBuf<'c, D, K>,
     target: &'b mut VmemBuf<'c, D, K>,
     semaphore: &'b mut DmaSem<'c>,
-    started: Option<VmemDma>,
-    at: &'static Location<'static>,
-    scope: u32,
+    pending: Pending<'c, VmemDma>,
 }
 
 impl<'c, const D: usize, K: Data> VmemBuf<'c, D, K> {
@@ -909,7 +898,7 @@ impl<'c, const D: usize, K: Data> VmemBuf<'c, D, K> {
                 None
             }
         };
-        VmemCopy { kx, source: self, target, semaphore, started, at, scope: kx.scope() }
+        VmemCopy { source: self, target, semaphore, pending: Pending::new(kx, started, at) }
     }
 
     /// Copies this buffer into the SMEM array `target`, of the same shape; the buffer and the
@@ -937,7 +926,7 @@ impl<'c, const D: usize, K: Data> VmemBuf<'c, D, K> {
                 None
             }
         };
-        SmemCopy { kx, buffer: self, semaphore, started, at, scope: kx.scope() }
+        SmemCopy { buffer: self, semaphore, pending: Pending::new(kx, started, at) }
     }
 
     /// Copies the SMEM array `source` into this buffer, of the same shape.
@@ -964,7 +953,7 @@ impl<'c, const D: usize, K: Data> VmemBuf<'c, D, K> {
                 None
             }
         };
-        SmemCopy { kx, buffer: self, semaphore, started, at, scope: kx.scope() }
+        SmemCopy { buffer: self, semaphore, pending: Pending::new(kx, started, at) }
     }
 }
 
@@ -972,12 +961,9 @@ impl<const D: usize, K: Data> VmemCopy<'_, '_, D, K> {
     /// Waits for the copy; both buffers and the semaphore can be used again.
     #[track_caller]
     pub fn wait(mut self) {
-        if self.kx.scope() != self.scope {
-            self.kx.fail(KilnError::DmaScope { started: self.at, waited: Location::caller() });
-            return;
-        }
-        if let Some(dma) = self.started.take()
-            && let Some((source, target, semaphore)) = self.kx.emit(|b| Ok(b.wait_vmem(dma)))
+        let kx = self.pending.kx();
+        if let Some(dma) = self.pending.take()
+            && let Some((source, target, semaphore)) = kx.emit(|b| Ok(b.wait_vmem(dma)))
         {
             self.source.buffer = Some(source);
             self.target.buffer = Some(target);
@@ -986,46 +972,24 @@ impl<const D: usize, K: Data> VmemCopy<'_, '_, D, K> {
     }
 }
 
-impl<const D: usize, K: Data> Drop for VmemCopy<'_, '_, D, K> {
-    fn drop(&mut self) {
-        if self.started.is_some() {
-            self.kx.fail_late(KilnError::Unawaited { location: self.at });
-        }
-    }
-}
-
 /// A copy between a VMEM buffer and an SMEM array in flight.
 #[must_use = "a DMA must be waited for with `SmemCopy::wait`"]
 pub struct SmemCopy<'b, 'c, const D: usize, K: Data> {
-    kx: Kx<'c>,
     buffer: &'b mut VmemBuf<'c, D, K>,
     semaphore: &'b mut DmaSem<'c>,
-    started: Option<SmemDma>,
-    at: &'static Location<'static>,
-    scope: u32,
+    pending: Pending<'c, SmemDma>,
 }
 
 impl<const D: usize, K: Data> SmemCopy<'_, '_, D, K> {
     /// Waits for the copy; the buffer and the semaphore can be used again.
     #[track_caller]
     pub fn wait(mut self) {
-        if self.kx.scope() != self.scope {
-            self.kx.fail(KilnError::DmaScope { started: self.at, waited: Location::caller() });
-            return;
-        }
-        if let Some(dma) = self.started.take()
-            && let Some((buffer, semaphore)) = self.kx.emit(|b| Ok(b.wait_smem(dma)))
+        let kx = self.pending.kx();
+        if let Some(dma) = self.pending.take()
+            && let Some((buffer, semaphore)) = kx.emit(|b| Ok(b.wait_smem(dma)))
         {
             self.buffer.buffer = Some(buffer);
             self.semaphore.semaphore = Some(semaphore);
-        }
-    }
-}
-
-impl<const D: usize, K: Data> Drop for SmemCopy<'_, '_, D, K> {
-    fn drop(&mut self) {
-        if self.started.is_some() {
-            self.kx.fail_late(KilnError::Unawaited { location: self.at });
         }
     }
 }
