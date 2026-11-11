@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tpu_types::{Bf16, DType, F16, TensorSpec};
 
-use crate::{MosaicCall, module_header, result_list, tensor_type};
+use crate::{MosaicCall, module_header, parameters, result_list, tensor_type};
 
 /// A value of a [`Graph`]: an argument of the program, or a result of one
 /// of its steps.
@@ -21,14 +21,8 @@ pub struct Value(Source, u64);
 // distinct identities even when two branches reuse the same local index.
 fn value_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut id = NEXT.load(Ordering::Relaxed);
-    loop {
-        let next = id.checked_add(1).unwrap_or_else(|| panic!("graph value identities exhausted"));
-        match NEXT.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return id,
-            Err(current) => id = current,
-        }
-    }
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .unwrap_or_else(|_| panic!("graph value identities exhausted"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -281,6 +275,7 @@ enum Op {
 /// [`Graph::collective_permute`] and [`Graph::collective_broadcast`]. They
 /// are cross-replica collectives (no channel), as `jax.pmap` lowered them:
 /// replica groups list replica numbers.
+///
 /// Cloning preserves existing values. Values appended after cloning belong
 /// only to the branch that created them.
 #[derive(Clone, Debug)]
@@ -448,7 +443,7 @@ impl Graph {
         pairs: &[(usize, usize)],
     ) -> Result<Value, GraphError> {
         const NAME: &str = "stablehlo.collective_permute";
-        let refuse = |reason: String| GraphError::Operand { op: NAME.to_owned(), reason };
+        let refuse = |reason: String| operand_error(NAME, reason);
         let spec = self.spec(value)?.clone();
         if pairs.is_empty() {
             return Err(refuse("no pair (source, target)".to_owned()));
@@ -512,7 +507,7 @@ impl Graph {
         groups: &Groups,
     ) -> Result<Value, GraphError> {
         const NAME: &str = "ragged_all_to_all";
-        let refuse = |reason: String| GraphError::Operand { op: NAME.to_owned(), reason };
+        let refuse = |reason: String| operand_error(NAME, reason);
         let groups = groups.resolve(self.replicas)?;
         let data = self.collective_operand(NAME, input, &[0])?;
         let spec = self.collective_operand(NAME, output, &[0])?;
@@ -562,10 +557,10 @@ impl Graph {
         let from = self.collective_operand("stablehlo.reshape", value, &[])?;
         let count = |d: &[i64]| d.iter().product::<i64>();
         if dims.iter().any(|&d| d < 0) || count(dims) != count(&from.dims) {
-            return Err(GraphError::Operand {
-                op: "stablehlo.reshape".to_owned(),
-                reason: format!("{} cannot become {dims:?}", tensor_type(&from)),
-            });
+            return Err(operand_error(
+                "stablehlo.reshape",
+                format!("{} cannot become {dims:?}", tensor_type(&from)),
+            ));
         }
         let spec = TensorSpec::new(from.dtype, dims.to_vec());
         Ok(self.push(Op::Reshape { operand: value }, spec))
@@ -579,13 +574,10 @@ impl Graph {
         let mut seen = permutation.to_vec();
         seen.sort_unstable();
         if seen != (0..from.dims.len()).collect::<Vec<_>>() {
-            return Err(GraphError::Operand {
-                op: "stablehlo.transpose".to_owned(),
-                reason: format!(
-                    "{permutation:?} is not a permutation of {} dimensions",
-                    from.dims.len()
-                ),
-            });
+            return Err(operand_error(
+                "stablehlo.transpose",
+                format!("{permutation:?} is not a permutation of {} dimensions", from.dims.len()),
+            ));
         }
         let dims: Vec<i64> = permutation.iter().map(|&p| from.dims[p]).collect();
         let spec = TensorSpec::new(from.dtype, dims);
@@ -607,8 +599,7 @@ impl Graph {
     /// an integer type needs an integer it can hold; a predicate is whether
     /// `value` is not zero.
     pub fn constant(&mut self, spec: TensorSpec, value: f64) -> Result<Value, GraphError> {
-        let refuse =
-            |reason: String| GraphError::Operand { op: "stablehlo.constant".to_owned(), reason };
+        let refuse = |reason: String| operand_error("stablehlo.constant", reason);
         if !spec.is_static() {
             return Err(refuse(format!("{} has dynamic dimensions", tensor_type(&spec))));
         }
@@ -635,13 +626,10 @@ impl Graph {
                 0 <= start[i] && start[i] <= limit[i] && limit[i] <= from.dims[i] && strides[i] > 0
             });
         if !fits {
-            return Err(GraphError::Operand {
-                op: "stablehlo.slice".to_owned(),
-                reason: format!(
-                    "{start:?}..{limit:?} by {strides:?} is not inside {}",
-                    tensor_type(&from)
-                ),
-            });
+            return Err(operand_error(
+                "stablehlo.slice",
+                format!("{start:?}..{limit:?} by {strides:?} is not inside {}", tensor_type(&from)),
+            ));
         }
         let dims: Vec<i64> =
             (0..rank).map(|i| (limit[i] - start[i] + strides[i] - 1) / strides[i]).collect();
@@ -664,8 +652,7 @@ impl Graph {
         high: &[i64],
         fill: f64,
     ) -> Result<Value, GraphError> {
-        let refuse =
-            |reason: String| GraphError::Operand { op: "stablehlo.pad".to_owned(), reason };
+        let refuse = |reason: String| operand_error("stablehlo.pad", reason);
         let from = self.collective_operand("stablehlo.pad", value, &[])?;
         let rank = from.dims.len();
         if low.len() != rank || high.len() != rank || low.iter().chain(high).any(|&p| p < 0) {
@@ -702,10 +689,10 @@ impl Graph {
                 .zip(&from.dims)
                 .all(|(&m, &d)| m < dims.len() && (d == 1 || d == dims[m]));
         if !fits {
-            return Err(GraphError::Operand {
-                op: "stablehlo.broadcast_in_dim".to_owned(),
-                reason: format!("{} cannot go to {dims:?} through {map:?}", tensor_type(&from)),
-            });
+            return Err(operand_error(
+                "stablehlo.broadcast_in_dim",
+                format!("{} cannot go to {dims:?} through {map:?}", tensor_type(&from)),
+            ));
         }
         let spec = TensorSpec::new(from.dtype, dims.to_vec());
         Ok(self.push(Op::BroadcastInDim { operand: value, map: map.to_vec() }, spec))
@@ -714,8 +701,7 @@ impl Graph {
     /// The values one after the other along dimension `dim`; they must agree
     /// in type and in every other dimension (`stablehlo.concatenate`).
     pub fn concatenate(&mut self, values: &[Value], dim: usize) -> Result<Value, GraphError> {
-        let refuse =
-            |reason: String| GraphError::Operand { op: "stablehlo.concatenate".to_owned(), reason };
+        let refuse = |reason: String| operand_error("stablehlo.concatenate", reason);
         let Some(&first) = values.first() else {
             return Err(refuse("nothing to concatenate".to_owned()));
         };
@@ -748,10 +734,10 @@ impl Graph {
     /// (`stablehlo.iota`).
     pub fn iota(&mut self, spec: TensorSpec, dim: usize) -> Result<Value, GraphError> {
         if !spec.is_static() || dim >= spec.dims.len() {
-            return Err(GraphError::Operand {
-                op: "stablehlo.iota".to_owned(),
-                reason: format!("{} has no static dimension {dim}", tensor_type(&spec)),
-            });
+            return Err(operand_error(
+                "stablehlo.iota",
+                format!("{} has no static dimension {dim}", tensor_type(&spec)),
+            ));
         }
         Ok(self.push(Op::Iota { dim }, spec))
     }
@@ -779,7 +765,7 @@ impl Graph {
         dims: &[usize],
     ) -> Result<TensorSpec, GraphError> {
         let spec = self.spec(value)?.clone();
-        let refuse = |reason: String| GraphError::Operand { op: op.to_owned(), reason };
+        let refuse = |reason: String| operand_error(op, reason);
         if !spec.is_static() {
             return Err(refuse(format!("{} has dynamic dimensions", tensor_type(&spec))));
         }
@@ -889,17 +875,7 @@ impl Graph {
     /// order, each distinct kernel is a private function wrapping its
     /// `tpu_custom_call`.
     pub fn to_stablehlo(&self, module_name: &str) -> String {
-        let args: Vec<String> = self
-            .arguments
-            .iter()
-            .enumerate()
-            .map(|(i, t)| match self.donations.iter().find(|&&(a, _)| a == i) {
-                Some((_, output)) => {
-                    format!("%arg{i}: {} {{tf.aliasing_output = {output} : i32}}", tensor_type(t))
-                }
-                None => format!("%arg{i}: {}", tensor_type(t)),
-            })
-            .collect();
+        let args = parameters(&self.arguments, &self.donations);
         let output_types: Vec<String> = self.output_specs().iter().map(tensor_type).collect();
 
         let mut out = String::new();
@@ -947,30 +923,8 @@ impl Graph {
         }
         let _ = writeln!(out, "  }}");
         for (id, kernel) in self.kernels.iter().enumerate() {
-            let params: Vec<String> = kernel
-                .operands
-                .iter()
-                .enumerate()
-                .map(|(i, t)| format!("%arg{i}: {}", tensor_type(t)))
-                .collect();
-            let names: Vec<String> =
-                (0..kernel.operands.len()).map(|i| format!("%arg{i}")).collect();
-            let result_types: Vec<String> = kernel.results.iter().map(tensor_type).collect();
-            let _ = writeln!(
-                out,
-                "  func.func private @{}({}) -> {} {{",
-                function_name(id, kernel),
-                params.join(", "),
-                result_list(&result_types)
-            );
-            let _ = writeln!(out, "    {}", kernel.custom_call_op("0", &names));
-            let _ = writeln!(
-                out,
-                "    return {} : {}",
-                kernel.result_values("0").join(", "),
-                result_types.join(", ")
-            );
-            let _ = writeln!(out, "  }}");
+            let params = parameters(&kernel.operands, &[]);
+            kernel.write_function(&mut out, "private", &function_name(id, kernel), &params);
         }
         let _ = writeln!(out, "}}");
         out
@@ -1076,15 +1030,12 @@ impl Graph {
                 self.name(*operand),
                 self.type_of(*operand)
             ),
-            Op::Transpose { operand, permutation } => {
-                let dims: Vec<String> = permutation.iter().map(|p| p.to_string()).collect();
-                format!(
-                    "%{i} = stablehlo.transpose {}, dims = [{}] : ({}) -> {ty}",
-                    self.name(*operand),
-                    dims.join(", "),
-                    self.type_of(*operand)
-                )
-            }
+            Op::Transpose { operand, permutation } => format!(
+                "%{i} = stablehlo.transpose {}, dims = {} : ({}) -> {ty}",
+                self.name(*operand),
+                list(permutation),
+                self.type_of(*operand)
+            ),
             Op::Slice { operand, start, limit, strides } => {
                 let ranges: Vec<String> = (0..start.len())
                     .map(|d| format!("{}:{}:{}", start[d], limit[d], strides[d]))
@@ -1155,15 +1106,17 @@ impl Graph {
     }
 }
 
+/// The error of operation `op` refusing an operand for `reason`.
+fn operand_error(op: &str, reason: String) -> GraphError {
+    GraphError::Operand { op: op.to_owned(), reason }
+}
+
 /// Refuses a reduction `op` of `dtype` values in operation `name`.
 fn check_reduce(name: &str, op: ReduceOp, dtype: DType) -> Result<(), GraphError> {
     if op.accepts(dtype) {
         Ok(())
     } else {
-        Err(GraphError::Operand {
-            op: name.to_owned(),
-            reason: format!("{op:?} needs integers or predicates, got {dtype}"),
-        })
+        Err(operand_error(name, format!("{op:?} needs integers or predicates, got {dtype}")))
     }
 }
 
@@ -1173,13 +1126,13 @@ fn divide(name: &str, spec: &TensorSpec, dim: usize, parts: usize) -> Result<i64
     if extent % parts as i64 == 0 {
         Ok(extent / parts as i64)
     } else {
-        Err(GraphError::Operand {
-            op: name.to_owned(),
-            reason: format!(
+        Err(operand_error(
+            name,
+            format!(
                 "dimension {dim} of {} is not a multiple of the group size {parts}",
                 tensor_type(spec)
             ),
-        })
+        ))
     }
 }
 
@@ -1197,10 +1150,7 @@ fn group_size(groups: &[Vec<usize>]) -> usize {
 /// `replica_groups` as StableHLO prints it: `dense<[[0, 1], [2, 3]]> :
 /// tensor<2x2xi64>`.
 fn groups_attr(groups: &[Vec<usize>]) -> String {
-    let rows: Vec<String> = groups
-        .iter()
-        .map(|g| format!("[{}]", g.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")))
-        .collect();
+    let rows: Vec<String> = groups.iter().map(|g| list(g)).collect();
     format!("dense<[{}]> : tensor<{}x{}xi64>", rows.join(", "), groups.len(), group_size(groups))
 }
 

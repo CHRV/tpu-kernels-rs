@@ -116,30 +116,33 @@ impl MosaicCall {
     /// Prints a StableHLO module whose `@main` forwards its arguments to the
     /// kernel and returns its results.
     pub fn to_stablehlo(&self, module_name: &str) -> String {
-        let args: Vec<String> = self
-            .operands
-            .iter()
-            .enumerate()
-            .map(|(i, t)| match self.aliases.iter().find(|&&(operand, _)| operand == i) {
-                Some((_, result)) => {
-                    format!("%arg{i}: {} {{tf.aliasing_output = {result} : i32}}", tensor_type(t))
-                }
-                None => format!("%arg{i}: {}", tensor_type(t)),
-            })
-            .collect();
-        let arg_names: Vec<String> = (0..self.operands.len()).map(|i| format!("%arg{i}")).collect();
-        let result_types: Vec<String> = self.results.iter().map(tensor_type).collect();
-
         let mut out = String::new();
         // `write!` into a `String` cannot fail.
         let _ = writeln!(out, "{}", module_header(module_name, 1));
+        let params = parameters(&self.operands, &self.aliases);
+        self.write_function(&mut out, "public", "main", &params);
+        let _ = writeln!(out, "}}");
+        out
+    }
+
+    /// Writes `func.func {visibility} @{name}(params)`, whose body runs the
+    /// kernel on its parameters and returns the results.
+    pub(crate) fn write_function(
+        &self,
+        out: &mut String,
+        visibility: &str,
+        name: &str,
+        params: &[String],
+    ) {
+        let names: Vec<String> = (0..self.operands.len()).map(|i| format!("%arg{i}")).collect();
+        let result_types: Vec<String> = self.results.iter().map(tensor_type).collect();
         let _ = writeln!(
             out,
-            "  func.func public @main({}) -> {} {{",
-            args.join(", "),
+            "  func.func {visibility} @{name}({}) -> {} {{",
+            params.join(", "),
             result_list(&result_types)
         );
-        let _ = writeln!(out, "    {}", self.custom_call_op("0", &arg_names));
+        let _ = writeln!(out, "    {}", self.custom_call_op("0", &names));
         let _ = writeln!(
             out,
             "    return {} : {}",
@@ -147,8 +150,6 @@ impl MosaicCall {
             result_types.join(", ")
         );
         let _ = writeln!(out, "  }}");
-        let _ = writeln!(out, "}}");
-        out
     }
 
     /// The `stablehlo.custom_call` op that runs the kernel on `operands`
@@ -222,6 +223,22 @@ fn row_major_layout(rank: usize) -> String {
             format!("dense<[{}]> : tensor<{rank}xindex>", dims.join(", "))
         }
     }
+}
+
+/// The parameters `%argI: type` of a function taking `specs`, with
+/// `tf.aliasing_output` on those that `aliases` (pairs `(parameter, result)`)
+/// give a result.
+pub(crate) fn parameters(specs: &[TensorSpec], aliases: &[(usize, usize)]) -> Vec<String> {
+    specs
+        .iter()
+        .enumerate()
+        .map(|(i, t)| match aliases.iter().find(|&&(parameter, _)| parameter == i) {
+            Some((_, result)) => {
+                format!("%arg{i}: {} {{tf.aliasing_output = {result} : i32}}", tensor_type(t))
+            }
+            None => format!("%arg{i}: {}", tensor_type(t)),
+        })
+        .collect()
 }
 
 /// The first line of a module that `replicas` devices run.
