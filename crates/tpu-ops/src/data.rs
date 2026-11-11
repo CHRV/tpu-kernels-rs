@@ -42,14 +42,8 @@ pub fn activation(
     values: Vec<f32>,
     numerics: Numerics,
 ) -> Result<(HostArray, Vec<f32>)> {
-    let dims = dims.into();
-    Ok(match numerics {
-        Numerics::F32 => (HostArray::f32(dims, &values)?, values),
-        Numerics::Bf16 => {
-            let rounded = round_bf16(&values);
-            (HostArray::bf16(dims, &rounded)?, rounded)
-        }
-    })
+    let values = as_read(values, numerics);
+    Ok((act_array(dims, &values, numerics)?, values))
 }
 
 /// `values` as the kernel reads them: rounded to `bf16` for [`Numerics::Bf16`].
