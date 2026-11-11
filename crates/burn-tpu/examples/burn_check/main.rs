@@ -6,7 +6,7 @@
 //! absolute, integers and booleans exactly). With `--check`, the cases run
 //! on `TpuDevice::Check` instead: the programs are built and verified
 //! (`tools/mosaic/check_hlo.py`), without a TPU and without comparing
-//! values. Names select cases by substring.
+//! values. Arguments name the cases to run (all by default).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -52,15 +52,34 @@ pub(crate) fn matrix(rows: usize, columns: usize, seed: u32) -> TensorData {
 }
 
 /// A case: its name, and its results on `Tpu` and on `Flex`.
-pub(crate) type Case = (&'static str, fn() -> Vec<TensorData>, fn() -> Vec<TensorData>);
+pub(crate) type Case = (&'static str, f64, fn() -> Vec<TensorData>, fn() -> Vec<TensorData>);
+
+/// Tolerance of float results, relative and absolute, unless a case says
+/// otherwise.
+pub(crate) const EXACT: f64 = 1e-5;
+
+/// Tolerance of results of the TPU's transcendental functions, which
+/// approximate: on a v5e, log is within 6.9e-5, tanh 4.4e-5, erf 1.8e-7
+/// (`examples/unary_math`, `examples/more_math` of tpu-runtime).
+pub(crate) const TRANSCENDENTAL: f64 = 2e-4;
+
+/// Tolerance of powers computed as `exp(p ln x)`, whose error grows with `p`.
+pub(crate) const POWER: f64 = 1e-3;
 
 /// The cases of the functions named, each generic over the backend:
-/// `fn name<B: Backend>(device: &B::Device) -> Vec<TensorData>`.
+/// `fn name<B: Backend>(device: &B::Device) -> Vec<TensorData>`, with
+/// `name = tolerance` for float results less exact than [`EXACT`].
 macro_rules! case_list {
-    ($($name:ident),* $(,)?) => {
+    ($($name:ident $(= $tolerance:expr)?),* $(,)?) => {
         pub(crate) fn cases() -> Vec<$crate::Case> {
             vec![$((
                 stringify!($name),
+                {
+                    #[allow(unused_variables)]
+                    let tolerance = $crate::EXACT;
+                    $(let tolerance = $tolerance;)?
+                    tolerance
+                },
                 || $name::<burn_tpu::Tpu>(&$crate::device()),
                 || $name::<burn_flex::Flex>(&burn_flex::FlexDevice),
             )),*]
@@ -96,15 +115,16 @@ pub(crate) fn device() -> TpuDevice {
     if std::env::args().any(|a| a == "--check") { TpuDevice::Check } else { TpuDevice::Tpu(0) }
 }
 
-/// Whether `a` and `b` hold the same values, floats within `1e-5`.
-fn agree(a: &TensorData, b: &TensorData) -> Result<(), String> {
+/// Whether `a` and `b` hold the same values, floats within `tolerance`
+/// (relative and absolute).
+fn agree(a: &TensorData, b: &TensorData, tolerance: f64) -> Result<(), String> {
     if a.shape() != b.shape() {
         return Err(format!("shapes {:?} and {:?}", a.shape(), b.shape()));
     }
     let (x, y): (Vec<f64>, Vec<f64>) = (a.iter::<f64>().collect(), b.iter::<f64>().collect());
     let exact = !a.dtype().is_float();
     for (i, (p, q)) in x.iter().zip(&y).enumerate() {
-        let close = if exact { p == q } else { (p - q).abs() <= 1e-5 + 1e-5 * q.abs() };
+        let close = if exact { p == q } else { (p - q).abs() <= tolerance * (1.0 + q.abs()) };
         if !close {
             return Err(format!("element {i}: {p} against {q}"));
         }
@@ -116,8 +136,8 @@ fn main() {
     let check = std::env::args().any(|a| a == "--check");
     let wanted: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("--")).collect();
     let mut failures = 0;
-    for (name, tpu, flex) in cases() {
-        if !wanted.is_empty() && !wanted.iter().any(|w| name.contains(w.as_str())) {
+    for (name, tolerance, tpu, flex) in cases() {
+        if !wanted.is_empty() && !wanted.iter().any(|w| w == name) {
             continue;
         }
         let results = tpu();
@@ -126,11 +146,9 @@ fn main() {
             continue;
         }
         let expected = flex();
-        let verdict = results
-            .iter()
-            .zip(&expected)
-            .enumerate()
-            .try_for_each(|(k, (r, e))| agree(r, e).map_err(|m| format!("result {k}: {m}")));
+        let verdict = results.iter().zip(&expected).enumerate().try_for_each(|(k, (r, e))| {
+            agree(r, e, tolerance).map_err(|m| format!("result {k}: {m}"))
+        });
         match verdict {
             Ok(()) => println!("{name}: ok"),
             Err(message) => {

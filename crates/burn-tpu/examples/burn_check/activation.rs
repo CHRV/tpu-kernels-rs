@@ -9,17 +9,17 @@ use crate::{boolean, case_list, float, int, matrix};
 case_list!(
     softmax,
     softmin,
-    log_softmax,
+    log_softmax = crate::TRANSCENDENTAL,
     sigmoid,
     leaky_relu,
     hard_sigmoid,
-    log_sigmoid,
-    gelu,
+    log_sigmoid = crate::TRANSCENDENTAL,
+    gelu = crate::TRANSCENDENTAL,
     prelu,
     relu_backward,
     sigmoid_backward,
-    gelu_backward,
-    log_sigmoid_backward,
+    gelu_backward = crate::TRANSCENDENTAL,
+    log_sigmoid_backward = crate::TRANSCENDENTAL,
 );
 
 fn softmax<B: Backend>(d: &B::Device) -> Vec<TensorData> {
