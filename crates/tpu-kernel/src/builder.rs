@@ -175,6 +175,41 @@ impl<'a> KernelBuilder<'a> {
 
     // Control flow.
 
+    /// Records `body` at `at`, then puts the insertion point back. A DMA
+    /// started in `body` must be waited for in it.
+    fn in_region<R>(
+        &mut self,
+        at: At,
+        body: impl FnOnce(&mut Self) -> Result<R, KernelError>,
+    ) -> Result<R, KernelError> {
+        let saved_at = std::mem::replace(&mut self.at, at);
+        let saved_dmas = self.dmas_in_flight;
+        let result = body(self);
+        self.at = saved_at;
+        let value = result?;
+        if self.dmas_in_flight != saved_dmas {
+            return Err(KernelError::DmaCrossesRegion);
+        }
+        Ok(value)
+    }
+
+    /// Ends the block being recorded with an `scf.yield` of `values`;
+    /// refuses them, with `mismatch`, unless they have the types `expected`.
+    fn yield_values(
+        &mut self,
+        values: Vec<Value>,
+        expected: &[TypeHandle],
+        mismatch: &str,
+    ) -> Result<(), KernelError> {
+        let types: Vec<TypeHandle> = values.iter().map(|v| v.get_type(self.ctx)).collect();
+        let yield_op = YieldOp::with_values(self.ctx, values);
+        self.push(yield_op);
+        if types != expected {
+            return Err(KernelError::Shape(mismatch.to_owned()));
+        }
+        Ok(())
+    }
+
     /// Runs `body` only when `condition` holds (`pl.when`).
     ///
     /// A DMA started inside `body` must also be waited for inside it: a
@@ -187,15 +222,7 @@ impl<'a> KernelBuilder<'a> {
         let if_op = IfOp::new(self.ctx, condition.value);
         let if_op = self.push(if_op);
         let then_end = IfOp::terminator(if_op.then_block(self.ctx), self.ctx);
-        let saved_at = std::mem::replace(&mut self.at, At::Before(then_end));
-        let saved_dmas = self.dmas_in_flight;
-        let result = body(self);
-        self.at = saved_at;
-        result?;
-        if self.dmas_in_flight != saved_dmas {
-            return Err(KernelError::DmaCrossesRegion);
-        }
-        Ok(())
+        self.in_region(At::Before(then_end), body)
     }
 
     /// Runs `then` when `condition` holds and `otherwise` when it does not
@@ -206,18 +233,7 @@ impl<'a> KernelBuilder<'a> {
         then: impl FnOnce(&mut Self) -> Result<(), KernelError>,
         otherwise: impl FnOnce(&mut Self) -> Result<(), KernelError>,
     ) -> Result<(), KernelError> {
-        self.cond(
-            condition,
-            (),
-            |k| {
-                then(k)?;
-                Ok(())
-            },
-            |k| {
-                otherwise(k)?;
-                Ok(())
-            },
-        )
+        self.cond(condition, (), then, otherwise)
     }
 
     /// `then` when `condition` holds, `otherwise` when it does not
@@ -282,19 +298,12 @@ impl<'a> KernelBuilder<'a> {
         block: Ptr<BasicBlock>,
         body: impl FnOnce(&mut Self) -> Result<C, KernelError>,
     ) -> Result<C, KernelError> {
-        let saved_at = std::mem::replace(&mut self.at, At::End(block));
-        let saved_dmas = self.dmas_in_flight;
-        let result = body(self);
-        if let Ok(values) = &result {
-            let yield_op = YieldOp::with_values(self.ctx, values.values());
-            self.push(yield_op);
-        }
-        self.at = saved_at;
-        let values = result?;
-        if self.dmas_in_flight != saved_dmas {
-            return Err(KernelError::DmaCrossesRegion);
-        }
-        Ok(values)
+        self.in_region(At::End(block), |k| {
+            let values = body(k)?;
+            let yield_op = YieldOp::with_values(k.ctx, values.values());
+            k.push(yield_op);
+            Ok(values)
+        })
     }
 
     /// Runs `body` with scratch buffers that live only during it
@@ -309,30 +318,24 @@ impl<'a> KernelBuilder<'a> {
         let region = RegionOp::new(self.ctx);
         let region = self.push(region);
         let end = region.terminator(self.ctx);
-        let saved_at = std::mem::replace(&mut self.at, At::Before(end));
-        let mut items = Vec::with_capacity(specs.len());
-        for spec in specs {
-            let ty = scratch_type(self.ctx, spec);
-            let value = match spec {
-                ScratchSpec::Vmem(_) | ScratchSpec::Smem(_) => {
-                    let op = AllocaOp::new(self.ctx, ty);
-                    self.push(op).result(self.ctx)
-                }
-                _ => {
-                    let op = SemAllocOp::new(self.ctx, ty);
-                    self.push(op).result(self.ctx)
-                }
-            };
-            items.push(Some(scratch_handle(self.ctx, spec, value)));
-        }
-        let saved_dmas = self.dmas_in_flight;
-        let result = body(self, &mut Scratch { items });
-        self.at = saved_at;
-        result?;
-        if self.dmas_in_flight != saved_dmas {
-            return Err(KernelError::DmaCrossesRegion);
-        }
-        Ok(())
+        self.in_region(At::Before(end), |k| {
+            let mut items = Vec::with_capacity(specs.len());
+            for spec in specs {
+                let ty = scratch_type(k.ctx, spec);
+                let value = match spec {
+                    ScratchSpec::Vmem(_) | ScratchSpec::Smem(_) => {
+                        let op = AllocaOp::new(k.ctx, ty);
+                        k.push(op).result(k.ctx)
+                    }
+                    _ => {
+                        let op = SemAllocOp::new(k.ctx, ty);
+                        k.push(op).result(k.ctx)
+                    }
+                };
+                items.push(Some(scratch_handle(k.ctx, spec, value)));
+            }
+            body(k, &mut Scratch { items })
+        })
     }
 
     /// Records one arm of [`Self::cond`] in `block`, ending with a yield of
@@ -343,29 +346,14 @@ impl<'a> KernelBuilder<'a> {
         expected: &[TypeHandle],
         body: impl FnOnce(&mut Self) -> Result<C, KernelError>,
     ) -> Result<(), KernelError> {
-        let saved_at = std::mem::replace(&mut self.at, At::End(block));
-        let saved_dmas = self.dmas_in_flight;
-        let result = body(self);
-        let values = match result {
-            Ok(values) => values.values(),
-            Err(e) => {
-                self.at = saved_at;
-                return Err(e);
-            }
-        };
-        let types: Vec<TypeHandle> = values.iter().map(|v| v.get_type(self.ctx)).collect();
-        let yield_op = YieldOp::with_values(self.ctx, values);
-        self.push(yield_op);
-        self.at = saved_at;
-        if types != expected {
-            return Err(KernelError::Shape(
-                "both branches of `cond` must return values of the types of `like`".to_owned(),
-            ));
-        }
-        if self.dmas_in_flight != saved_dmas {
-            return Err(KernelError::DmaCrossesRegion);
-        }
-        Ok(())
+        self.in_region(At::End(block), |k| {
+            let values = body(k)?.values();
+            k.yield_values(
+                values,
+                expected,
+                "both branches of `cond` must return values of the types of `like`",
+            )
+        })
     }
 
     /// Runs `body` for `i` in `lower..upper` (`lax.fori_loop`), carrying
@@ -426,31 +414,14 @@ impl<'a> KernelBuilder<'a> {
         let carried: Vec<Value> =
             (0..init_values.len()).map(|i| for_op.iter_arg(self.ctx, i)).collect();
         let carried = init.rebuild(&mut carried.into_iter());
-
-        let saved_at = std::mem::replace(&mut self.at, At::End(block));
-        let saved_dmas = self.dmas_in_flight;
-        let result = body(self, index, carried);
-        let next = match result {
-            Ok(next) => next,
-            Err(e) => {
-                self.at = saved_at;
-                return Err(e);
-            }
-        };
-        let next_values = next.values();
-        let next_types: Vec<TypeHandle> =
-            next_values.iter().map(|v| v.get_type(self.ctx)).collect();
-        let yield_op = YieldOp::with_values(self.ctx, next_values);
-        self.push(yield_op);
-        self.at = saved_at;
-        if next_types != init_types {
-            return Err(KernelError::Shape(
-                "fori_loop body must return values of the same types as `init`".to_owned(),
-            ));
-        }
-        if self.dmas_in_flight != saved_dmas {
-            return Err(KernelError::DmaCrossesRegion);
-        }
+        self.in_region(At::End(block), |k| {
+            let next = body(k, index, carried)?;
+            k.yield_values(
+                next.values(),
+                &init_types,
+                "fori_loop body must return values of the same types as `init`",
+            )
+        })?;
         let results: Vec<Value> =
             (0..init_types.len()).map(|i| for_op.result(self.ctx, i)).collect();
         Ok(init.rebuild(&mut results.into_iter()))
@@ -479,41 +450,25 @@ impl<'a> KernelBuilder<'a> {
             (0..count).map(|i| block.deref(ctx).get_argument(i)).collect()
         };
         let (before, after) = (while_op.before(self.ctx), while_op.after(self.ctx));
-        let saved_at = std::mem::replace(&mut self.at, At::End(before));
-        let saved_dmas = self.dmas_in_flight;
-        let current = init.rebuild(&mut arguments(self.ctx, before).into_iter());
-        let test = condition(self, current).and_then(|test| {
-            if self.dmas_in_flight != saved_dmas {
+        self.in_region(At::End(before), |k| {
+            let saved_dmas = k.dmas_in_flight;
+            let current = init.rebuild(&mut arguments(k.ctx, before).into_iter());
+            let test = condition(k, current)?;
+            if k.dmas_in_flight != saved_dmas {
                 return Err(KernelError::DmaCrossesRegion);
             }
-            let values = arguments(self.ctx, before);
-            let condition_op = ConditionOp::new(self.ctx, test.value, values);
-            self.push(condition_op);
-            self.at = At::End(after);
-            let current = init.rebuild(&mut arguments(self.ctx, after).into_iter());
-            body(self, current)
-        });
-        let next = match test {
-            Ok(next) => next,
-            Err(e) => {
-                self.at = saved_at;
-                return Err(e);
-            }
-        };
-        let next_values = next.values();
-        let next_types: Vec<TypeHandle> =
-            next_values.iter().map(|v| v.get_type(self.ctx)).collect();
-        let yield_op = YieldOp::with_values(self.ctx, next_values);
-        self.push(yield_op);
-        self.at = saved_at;
-        if next_types != init_types {
-            return Err(KernelError::Shape(
-                "while_loop body must return values of the same types as `init`".to_owned(),
-            ));
-        }
-        if self.dmas_in_flight != saved_dmas {
-            return Err(KernelError::DmaCrossesRegion);
-        }
+            let values = arguments(k.ctx, before);
+            let condition_op = ConditionOp::new(k.ctx, test.value, values);
+            k.push(condition_op);
+            k.at = At::End(after);
+            let current = init.rebuild(&mut arguments(k.ctx, after).into_iter());
+            let next = body(k, current)?;
+            k.yield_values(
+                next.values(),
+                &init_types,
+                "while_loop body must return values of the same types as `init`",
+            )
+        })?;
         let results: Vec<Value> = (0..count).map(|i| while_op.result(self.ctx, i)).collect();
         Ok(init.rebuild(&mut results.into_iter()))
     }
@@ -639,6 +594,19 @@ impl<'a> KernelBuilder<'a> {
 
     // DMAs.
 
+    /// Records `op`, the start of a DMA that a later wait must end.
+    pub(crate) fn start_dma(&mut self, op: EnqueueDmaOp) {
+        self.push(op);
+        self.dmas_in_flight += 1;
+    }
+
+    /// Records the wait of the DMA `src -> dst` that signals `semaphore`.
+    pub(crate) fn wait_dma(&mut self, semaphore: Value, src: Value, dst: Value) {
+        let op = WaitDma2Op::new(self.ctx, semaphore, src, dst);
+        self.push(op);
+        self.dmas_in_flight -= 1;
+    }
+
     /// Starts copying `src` (an [`crate::HbmRef`] or part of one) into `dst`
     /// (VMEM), which must have its shape. `dst` and `semaphore` are unusable
     /// until [`Self::wait`] returns them.
@@ -663,8 +631,7 @@ impl<'a> KernelBuilder<'a> {
         let (src, vmem) = self.hbm_operand(&src.into(), &dst)?;
         let op =
             EnqueueDmaOp::with_priority(self.ctx, src, vmem, semaphore.value, options.priority);
-        self.push(op);
-        self.dmas_in_flight += 1;
+        self.start_dma(op);
         Ok(Dma { buffer: dst, semaphore, hbm: src, vmem, direction: Direction::HbmToVmem })
     }
 
@@ -692,8 +659,7 @@ impl<'a> KernelBuilder<'a> {
         let (dst, vmem) = self.hbm_operand(&dst.into(), &src)?;
         let op =
             EnqueueDmaOp::with_priority(self.ctx, vmem, dst, semaphore.value, options.priority);
-        self.push(op);
-        self.dmas_in_flight += 1;
+        self.start_dma(op);
         Ok(Dma { buffer: src, semaphore, hbm: dst, vmem, direction: Direction::VmemToHbm })
     }
 
@@ -723,8 +689,7 @@ impl<'a> KernelBuilder<'a> {
         let (dst, dst_ty) = self.memref_view(dst.base.value, dst.base.memref_ty, &dst.index)?;
         self.check_dma_shapes(src_ty, dst_ty)?;
         let op = EnqueueDmaOp::with_priority(self.ctx, src, dst, semaphore.value, options.priority);
-        self.push(op);
-        self.dmas_in_flight += 1;
+        self.start_dma(op);
         Ok(HbmDma { semaphore, src, dst })
     }
 
@@ -738,22 +703,14 @@ impl<'a> KernelBuilder<'a> {
     ) -> Result<VmemDma, KernelError> {
         self.check_dma_shapes(src.memref_ty, dst.memref_ty)?;
         let op = EnqueueDmaOp::new(self.ctx, src.access.value, dst.access.value, semaphore.value);
-        self.push(op);
-        self.dmas_in_flight += 1;
+        self.start_dma(op);
         Ok(VmemDma { src, dst, semaphore })
     }
 
     /// Waits for `dma` and gives back its buffers (source, destination) and
     /// semaphore.
     pub fn wait_vmem(&mut self, dma: VmemDma) -> (VmemBuffer, VmemBuffer, DmaSemaphore) {
-        let op = WaitDma2Op::new(
-            self.ctx,
-            dma.semaphore.value,
-            dma.src.access.value,
-            dma.dst.access.value,
-        );
-        self.push(op);
-        self.dmas_in_flight -= 1;
+        self.wait_dma(dma.semaphore.value, dma.src.access.value, dma.dst.access.value);
         (dma.src, dma.dst, dma.semaphore)
     }
 
@@ -768,8 +725,7 @@ impl<'a> KernelBuilder<'a> {
     ) -> Result<SmemDma, KernelError> {
         self.check_dma_shapes(src.memref_ty, dst.memref_ty)?;
         let op = EnqueueDmaOp::new(self.ctx, src.access.value, dst.value, semaphore.value);
-        self.push(op);
-        self.dmas_in_flight += 1;
+        self.start_dma(op);
         Ok(SmemDma { buffer: src, semaphore, smem: *dst, to_smem: true })
     }
 
@@ -784,8 +740,7 @@ impl<'a> KernelBuilder<'a> {
     ) -> Result<SmemDma, KernelError> {
         self.check_dma_shapes(src.memref_ty, dst.memref_ty)?;
         let op = EnqueueDmaOp::new(self.ctx, src.value, dst.access.value, semaphore.value);
-        self.push(op);
-        self.dmas_in_flight += 1;
+        self.start_dma(op);
         Ok(SmemDma { buffer: dst, semaphore, smem: *src, to_smem: false })
     }
 
@@ -796,17 +751,13 @@ impl<'a> KernelBuilder<'a> {
         } else {
             (dma.smem.value, dma.buffer.access.value)
         };
-        let op = WaitDma2Op::new(self.ctx, dma.semaphore.value, src, dst);
-        self.push(op);
-        self.dmas_in_flight -= 1;
+        self.wait_dma(dma.semaphore.value, src, dst);
         (dma.buffer, dma.semaphore)
     }
 
     /// Waits for `dma` and gives back its semaphore.
     pub fn wait_hbm(&mut self, dma: HbmDma) -> DmaSemaphore {
-        let op = WaitDma2Op::new(self.ctx, dma.semaphore.value, dma.src, dma.dst);
-        self.push(op);
-        self.dmas_in_flight -= 1;
+        self.wait_dma(dma.semaphore.value, dma.src, dma.dst);
         dma.semaphore
     }
 
@@ -816,9 +767,7 @@ impl<'a> KernelBuilder<'a> {
             Direction::HbmToVmem => (dma.hbm, dma.vmem),
             Direction::VmemToHbm => (dma.vmem, dma.hbm),
         };
-        let op = WaitDma2Op::new(self.ctx, dma.semaphore.value, src, dst);
-        self.push(op);
-        self.dmas_in_flight -= 1;
+        self.wait_dma(dma.semaphore.value, src, dst);
         (dma.buffer, dma.semaphore)
     }
 }

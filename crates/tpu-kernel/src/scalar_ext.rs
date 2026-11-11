@@ -7,7 +7,6 @@ use mosaic_ir::dialects::arith::{
     ShRUIOp, SubFOp, SubIOp, UIToFPOp, XOrIOp,
 };
 use mosaic_ir::dialects::math::{AbsFOp, ExpOp, LogOp, RsqrtOp, SqrtOp};
-use mosaic_ir::pliron::value::Value;
 use mosaic_ir::types::scalar_type;
 use tpu_types::DType;
 
@@ -212,40 +211,28 @@ impl KernelBuilder<'_> {
 
     // Bit operations of `i32` scalars.
 
-    fn bit_op<T: mosaic_ir::pliron::op::Op>(
-        &mut self,
-        lhs: impl Into<ScalarArg>,
-        rhs: impl Into<ScalarArg>,
-        make: fn(&mut mosaic_ir::pliron::context::Context, Value, Value) -> T,
-    ) -> Scalar {
-        let (lhs, rhs) = (self.scalar(lhs), self.scalar(rhs));
-        let op = make(self.ctx, lhs.value, rhs.value);
-        let op = self.push(op);
-        Scalar { value: op.get_operation().deref(self.ctx).get_result(0) }
-    }
-
     /// Bitwise and.
     pub fn iand(&mut self, lhs: impl Into<ScalarArg>, rhs: impl Into<ScalarArg>) -> Scalar {
-        self.bit_op(lhs, rhs, AndIOp::new)
+        Scalar { value: self.scalar_binary(lhs, rhs, AndIOp::new) }
     }
 
     /// Bitwise or.
     pub fn ior(&mut self, lhs: impl Into<ScalarArg>, rhs: impl Into<ScalarArg>) -> Scalar {
-        self.bit_op(lhs, rhs, OrIOp::new)
+        Scalar { value: self.scalar_binary(lhs, rhs, OrIOp::new) }
     }
 
     /// Bitwise exclusive or.
     pub fn ixor(&mut self, lhs: impl Into<ScalarArg>, rhs: impl Into<ScalarArg>) -> Scalar {
-        self.bit_op(lhs, rhs, XOrIOp::new)
+        Scalar { value: self.scalar_binary(lhs, rhs, XOrIOp::new) }
     }
 
     /// `lhs << rhs`.
     pub fn ishl(&mut self, lhs: impl Into<ScalarArg>, rhs: impl Into<ScalarArg>) -> Scalar {
-        self.bit_op(lhs, rhs, ShLIOp::new)
+        Scalar { value: self.scalar_binary(lhs, rhs, ShLIOp::new) }
     }
 
     /// `lhs >> rhs`, arithmetic (sign-extending).
     pub fn ishr(&mut self, lhs: impl Into<ScalarArg>, rhs: impl Into<ScalarArg>) -> Scalar {
-        self.bit_op(lhs, rhs, ShRSIOp::new)
+        Scalar { value: self.scalar_binary(lhs, rhs, ShRSIOp::new) }
     }
 }

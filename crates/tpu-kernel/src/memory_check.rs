@@ -11,6 +11,7 @@ use mosaic_ir::pliron::basic_block::BasicBlock;
 use mosaic_ir::pliron::builtin::attributes::BoolAttr;
 use mosaic_ir::pliron::builtin::types::IntegerType;
 use mosaic_ir::pliron::context::{Context, Ptr};
+use mosaic_ir::pliron::identifier::Identifier;
 use mosaic_ir::pliron::linked_list::ContainsLinkedList;
 use mosaic_ir::pliron::operation::Operation;
 use mosaic_ir::pliron::r#type::Typed;
@@ -261,13 +262,23 @@ fn assign(state: &mut State, value: Value, constant: Option<i64>) {
         state.known.insert(value, n);
     }
 }
-fn integer_attr(op: Ptr<Operation>, ctx: &Context) -> Option<i64> {
+/// The integer attribute `key` of `op`.
+fn integer_attr(op: Ptr<Operation>, ctx: &Context, key: &Identifier) -> Option<i64> {
     op.deref(ctx)
         .attributes
         .0
-        .get(&attr_names::PREDICATE)
+        .get(key)
         .and_then(|a| a.downcast_ref::<TypedIntAttr>())
         .map(|a| a.value())
+}
+
+/// Spends one visit of the check's budget.
+fn spend(budget: &mut usize) -> Result<()> {
+    if *budget == 0 {
+        return Err(fail("bounded control-flow check budget exhausted"));
+    }
+    *budget -= 1;
+    Ok(())
 }
 
 // Exact bounded interpretation of index/control values; vectors remain unknown.
@@ -288,10 +299,7 @@ fn execute(
         let name = mlir_op_name(op, ctx);
         let args: Vec<Value> = operation.operands().collect();
         let results: Vec<Value> = operation.results().collect();
-        if *budget == 0 {
-            return Err(fail("bounded control-flow check budget exhausted"));
-        }
-        *budget -= 1;
+        spend(budget)?;
         for &value in &results {
             state.known.remove(&value);
             state.views.remove(&value);
@@ -313,10 +321,7 @@ fn execute(
             let mut carry: Vec<Option<i64>> =
                 args[3..].iter().map(|v| state.known.get(v).copied()).collect();
             while i < end {
-                if *budget == 0 {
-                    return Err(fail("bounded control-flow check budget exhausted"));
-                }
-                *budget -= 1;
+                spend(budget)?;
                 assign(state, body.deref(ctx).get_argument(0), Some(i));
                 for (n, &value) in carry.iter().enumerate() {
                     assign(state, body.deref(ctx).get_argument(n + 1), value);
@@ -346,10 +351,7 @@ fn execute(
             let mut carry: Vec<Option<i64>> =
                 args.iter().map(|v| state.known.get(v).copied()).collect();
             loop {
-                if *budget == 0 {
-                    return Err(fail("bounded control-flow check budget exhausted"));
-                }
-                *budget -= 1;
+                spend(budget)?;
                 for (n, &value) in carry.iter().enumerate() {
                     assign(state, before.deref(ctx).get_argument(n), value);
                 }
@@ -466,7 +468,7 @@ fn execute(
                         "arith.shrsi" => shift.map(|b| a >> b),
                         "arith.maxsi" => Some(a.max(b)),
                         "arith.minsi" => Some(a.min(b)),
-                        _ => match integer_attr(op, ctx) {
+                        _ => match integer_attr(op, ctx, &attr_names::PREDICATE) {
                             Some(0) => Some(i64::from(a == b)),
                             Some(1) => Some(i64::from(a != b)),
                             Some(2) => Some(i64::from(a < b)),
@@ -510,12 +512,7 @@ fn execute(
                 }
             }
             "tpu.assume_multiple" => {
-                let multiple = operation
-                    .attributes
-                    .0
-                    .get(&attr_names::MULTIPLE)
-                    .and_then(|a| a.downcast_ref::<TypedIntAttr>())
-                    .map(|a| a.value());
+                let multiple = integer_attr(op, ctx, &attr_names::MULTIPLE);
                 let n = known.get(&args[0]).copied();
                 match (n, multiple) {
                     (Some(n), Some(m)) if m > 0 && n.checked_rem(m) == Some(0) => {

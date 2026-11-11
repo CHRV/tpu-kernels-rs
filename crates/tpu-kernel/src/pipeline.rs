@@ -17,7 +17,7 @@ use mosaic_ir::dialects::tpu::{EnqueueDmaOp, WaitDma2Op};
 use mosaic_ir::pliron::context::Context;
 use mosaic_ir::pliron::r#type::TypeHandle;
 use mosaic_ir::pliron::value::Value;
-use mosaic_ir::types::{DmaSemaphoreType, MemRefType, MemorySpace, scalar_type};
+use mosaic_ir::types::{MemRefType, MemorySpace, scalar_type};
 use tpu_types::{DType, TensorSpec};
 
 use crate::KernelError;
@@ -426,7 +426,7 @@ impl KernelBuilder<'_> {
         let (vmem, vmem_ty) =
             self.memref_view(slots.buffer.access.value, slots.buffer.memref_ty, &slot_index)?;
         self.check_dma_shapes(hbm_ty, vmem_ty)?;
-        let semaphore = self.slot_semaphore(&slots.semaphores, slot)?;
+        let semaphore = self.dma_semaphore_at(&slots.semaphores, slot.into())?;
         Ok((hbm, vmem, semaphore))
     }
 
@@ -462,18 +462,6 @@ impl KernelBuilder<'_> {
             self.push(op);
         }
         Ok(())
-    }
-
-    /// Semaphore `slot` of `semaphores` (`sems.at[slot]`).
-    fn slot_semaphore(
-        &mut self,
-        semaphores: &DmaSemaphores,
-        slot: Scalar,
-    ) -> Result<Value, KernelError> {
-        let elem: TypeHandle = DmaSemaphoreType::get(self.ctx).into();
-        let ty: TypeHandle =
-            MemRefType::get(self.ctx, vec![semaphores.len], elem, MemorySpace::SemaphoreMem).into();
-        Ok(self.memref_view(semaphores.value, ty, &[Ix::at(slot)])?.0)
     }
 }
 

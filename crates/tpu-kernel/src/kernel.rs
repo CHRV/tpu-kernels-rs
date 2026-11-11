@@ -86,62 +86,63 @@ impl Args {
             .ok_or_else(|| KernelError::Operand(format!("there is no {kind} {index}")))
     }
 
-    /// Input `index`, which must be in VMEM (whole or blocked).
-    pub fn input(&self, index: usize) -> Result<Ref, KernelError> {
-        match Self::operand(&self.inputs, "input", index)? {
+    /// Operand `index` of `list` (the `kind`s), which must be in VMEM.
+    fn vmem(list: &[Operand], kind: &str, index: usize) -> Result<Ref, KernelError> {
+        match Self::operand(list, kind, index)? {
             Operand::Vmem(r) => Ok(r),
             Operand::Hbm(_) => Err(KernelError::Operand(format!(
-                "input {index} is in HBM; use hbm_input and DMAs"
+                "{kind} {index} is in HBM; use hbm_{kind} and DMAs"
             ))),
             Operand::Smem(_) => {
-                Err(KernelError::Operand(format!("input {index} is in SMEM; use smem_input")))
+                Err(KernelError::Operand(format!("{kind} {index} is in SMEM; use smem_{kind}")))
             }
         }
+    }
+
+    /// Operand `index` of `list` (the `kind`s), which must be in HBM.
+    fn hbm(list: &[Operand], kind: &str, index: usize) -> Result<HbmRef, KernelError> {
+        match Self::operand(list, kind, index)? {
+            Operand::Hbm(r) => Ok(r),
+            _ => Err(KernelError::Operand(format!("{kind} {index} is not in HBM"))),
+        }
+    }
+
+    /// Operand `index` of `list` (the `kind`s), which must be in SMEM.
+    fn smem(list: &[Operand], kind: &str, index: usize) -> Result<SmemRef, KernelError> {
+        match Self::operand(list, kind, index)? {
+            Operand::Smem(r) => Ok(r),
+            _ => Err(KernelError::Operand(format!("{kind} {index} is not in SMEM"))),
+        }
+    }
+
+    /// Input `index`, which must be in VMEM (whole or blocked).
+    pub fn input(&self, index: usize) -> Result<Ref, KernelError> {
+        Self::vmem(&self.inputs, "input", index)
     }
 
     /// Output `index`, which must be in VMEM (whole or blocked).
     pub fn output(&self, index: usize) -> Result<Ref, KernelError> {
-        match Self::operand(&self.outputs, "output", index)? {
-            Operand::Vmem(r) => Ok(r),
-            Operand::Hbm(_) => Err(KernelError::Operand(format!(
-                "output {index} is in HBM; use hbm_output and DMAs"
-            ))),
-            Operand::Smem(_) => {
-                Err(KernelError::Operand(format!("output {index} is in SMEM; use smem_output")))
-            }
-        }
+        Self::vmem(&self.outputs, "output", index)
     }
 
     /// Input `index`, which must be declared with [`OperandSpec::hbm`].
     pub fn hbm_input(&self, index: usize) -> Result<HbmRef, KernelError> {
-        match Self::operand(&self.inputs, "input", index)? {
-            Operand::Hbm(r) => Ok(r),
-            _ => Err(KernelError::Operand(format!("input {index} is not in HBM"))),
-        }
+        Self::hbm(&self.inputs, "input", index)
     }
 
     /// Output `index`, which must be declared with [`OperandSpec::hbm`].
     pub fn hbm_output(&self, index: usize) -> Result<HbmRef, KernelError> {
-        match Self::operand(&self.outputs, "output", index)? {
-            Operand::Hbm(r) => Ok(r),
-            _ => Err(KernelError::Operand(format!("output {index} is not in HBM"))),
-        }
+        Self::hbm(&self.outputs, "output", index)
     }
 
     /// Input `index`, which must be declared with [`OperandSpec::smem`].
     pub fn smem_input(&self, index: usize) -> Result<SmemRef, KernelError> {
-        match Self::operand(&self.inputs, "input", index)? {
-            Operand::Smem(r) => Ok(r),
-            _ => Err(KernelError::Operand(format!("input {index} is not in SMEM"))),
-        }
+        Self::smem(&self.inputs, "input", index)
     }
 
     /// Output `index`, which must be declared with [`OperandSpec::smem`].
     pub fn smem_output(&self, index: usize) -> Result<SmemRef, KernelError> {
-        match Self::operand(&self.outputs, "output", index)? {
-            Operand::Smem(r) => Ok(r),
-            _ => Err(KernelError::Operand(format!("output {index} is not in SMEM"))),
-        }
+        Self::smem(&self.outputs, "output", index)
     }
 
     /// Scalar-prefetch array `index`, declared with
@@ -417,16 +418,7 @@ impl KernelDef {
             arg_types.push(memref_type(&ctx, array, &array.dims, MemorySpace::Smem));
         }
         for spec in &operands {
-            let space = match spec.placement {
-                // `memref.dim` only survives libtpu's memory-space propagation
-                // on `hbm` refs (Kiln's choice); Pallas's `any` stays for
-                // static arrays.
-                Placement::Hbm if !spec.array.is_static() => MemorySpace::Hbm,
-                Placement::Hbm => MemorySpace::Any,
-                Placement::Smem => MemorySpace::Smem,
-                Placement::Whole | Placement::Blocked { .. } => MemorySpace::Vmem,
-            };
-            arg_types.push(memref_type(&ctx, &spec.array, spec.visible_dims(), space));
+            arg_types.push(memref_type(&ctx, &spec.array, spec.visible_dims(), memory_space(spec)));
         }
         for spec in &self.scratch {
             arg_types.push(scratch_type(&ctx, spec));
@@ -456,9 +448,8 @@ impl KernelDef {
             next_arg += 1;
             handles.push(match spec.placement {
                 Placement::Hbm => {
-                    let space =
-                        if spec.array.is_static() { MemorySpace::Any } else { MemorySpace::Hbm };
-                    let memref_ty = memref_type(&ctx, &spec.array, &spec.array.dims, space);
+                    let memref_ty =
+                        memref_type(&ctx, &spec.array, &spec.array.dims, memory_space(spec));
                     Operand::Hbm(HbmRef {
                         value,
                         memref_ty,
@@ -705,6 +696,18 @@ impl KernelDef {
         let ret = ReturnOp::new(ctx, indices.iter().map(|s| s.value).collect());
         ret.get_operation().insert_at_back(block, ctx);
         Ok(())
+    }
+}
+
+/// The memory space of the memref of operand `spec`.
+fn memory_space(spec: &OperandSpec) -> MemorySpace {
+    match spec.placement {
+        // `memref.dim` only survives libtpu's memory-space propagation on
+        // `hbm` refs (Kiln's choice); Pallas's `any` stays for static arrays.
+        Placement::Hbm if !spec.array.is_static() => MemorySpace::Hbm,
+        Placement::Hbm => MemorySpace::Any,
+        Placement::Smem => MemorySpace::Smem,
+        Placement::Whole | Placement::Blocked { .. } => MemorySpace::Vmem,
     }
 }
 

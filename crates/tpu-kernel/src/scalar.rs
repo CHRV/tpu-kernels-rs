@@ -25,7 +25,7 @@ macro_rules! scalar_methods {
                 }
             }
 
-            fn scalar_binary<T: mosaic_ir::pliron::op::Op>(
+            pub(crate) fn scalar_binary<T: mosaic_ir::pliron::op::Op>(
                 &mut self,
                 lhs: impl Into<$crate::ScalarArg>,
                 rhs: impl Into<$crate::ScalarArg>,

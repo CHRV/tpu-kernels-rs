@@ -482,35 +482,21 @@ impl Carry for Tile {
     }
 }
 
-impl Carry for Scalar {
-    fn values(&self) -> Vec<Value> {
-        vec![self.value]
-    }
+/// Implements [`Carry`] for scalars, which are one value.
+macro_rules! scalar_carry {
+    ($($scalar:ident),+) => {$(
+        impl Carry for $scalar {
+            fn values(&self) -> Vec<Value> {
+                vec![self.value]
+            }
 
-    fn rebuild(&self, values: &mut dyn Iterator<Item = Value>) -> Self {
-        Scalar { value: values.next().unwrap_or(self.value) }
-    }
+            fn rebuild(&self, values: &mut dyn Iterator<Item = Value>) -> Self {
+                $scalar { value: values.next().unwrap_or(self.value) }
+            }
+        }
+    )+};
 }
-
-impl Carry for FloatScalar {
-    fn values(&self) -> Vec<Value> {
-        vec![self.value]
-    }
-
-    fn rebuild(&self, values: &mut dyn Iterator<Item = Value>) -> Self {
-        FloatScalar { value: values.next().unwrap_or(self.value) }
-    }
-}
-
-impl Carry for UScalar {
-    fn values(&self) -> Vec<Value> {
-        vec![self.value]
-    }
-
-    fn rebuild(&self, values: &mut dyn Iterator<Item = Value>) -> Self {
-        UScalar { value: values.next().unwrap_or(self.value) }
-    }
-}
+scalar_carry!(Scalar, FloatScalar, UScalar);
 
 /// A carried value whose kind a front end knows only when it builds the
 /// kernel, so that it can carry a list of them (a `Vec<Carried>`).

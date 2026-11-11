@@ -84,8 +84,7 @@ impl KernelBuilder<'_> {
         self.communicates = true;
         let op =
             EnqueueDmaOp::remote(self.ctx, source, send.value, target, receive.value, device.value);
-        self.push(op);
-        self.dmas_in_flight += 1;
+        self.start_dma(op);
         Ok(RemoteDma { send, receive, source, target, peer, _views: PhantomData })
     }
 

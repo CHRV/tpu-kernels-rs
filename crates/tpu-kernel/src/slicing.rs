@@ -26,8 +26,8 @@ use mosaic_ir::types::{
 use crate::KernelError;
 use crate::builder::KernelBuilder;
 use crate::values::{
-    Carry, DmaSemaphore, DmaSemaphoreGrid, DmaSemaphores, HbmView, Ix, Mask, Scalar, ScalarArg,
-    Semaphore, SemaphoreGrid, Semaphores, Tile, Vmem, VmemBuffer, VmemSlice,
+    Carry, Direction, DmaSemaphore, DmaSemaphoreGrid, DmaSemaphores, HbmView, Ix, Mask, Scalar,
+    ScalarArg, Semaphore, SemaphoreGrid, Semaphores, Tile, Vmem, VmemBuffer, VmemSlice,
 };
 
 /// The source of a run-time size.
@@ -462,18 +462,19 @@ impl KernelBuilder<'_> {
         init: C,
         body: impl FnOnce(&mut Self, Scalar, &VmemSlice<'_>, C) -> Result<C, KernelError>,
     ) -> Result<(C, VmemBuffer, DmaSemaphores), KernelError> {
-        let (src, chunks) = self.chunked_hbm(src.into(), &slots, &semaphores, "stream_in")?;
-
-        self.start_chunk(&src, &slots, &semaphores, ScalarArg::Const(0), ScalarArg::Const(0))?;
+        let src = self.chunked_hbm(src.into(), &slots, &semaphores, "stream_in")?;
+        let (chunks, first) = (src.chunks, ScalarArg::Const(0));
+        let inbound = Direction::HbmToVmem;
+        self.start_chunk(inbound, &src, &slots, &semaphores, first, first)?;
         let carry = self.fori_loop(0, chunks, init, |k, i, carry| {
             let slot = k.irem(i, 2);
             let next = k.iadd(i, 1);
             let more = k.compare(next, crate::CmpIPredicate::Slt, chunks);
             k.when(more, |k| {
                 let other = k.isub(1, slot);
-                k.start_chunk(&src, &slots, &semaphores, next.into(), other.into())
+                k.start_chunk(inbound, &src, &slots, &semaphores, next.into(), other.into())
             })?;
-            k.wait_chunk(&src, &slots, &semaphores, i, slot)?;
+            k.wait_chunk(inbound, &src, &slots, &semaphores, i.into(), slot.into())?;
             let chunk = slots.at([Ix::at(slot)]);
             body(k, i, &chunk, carry)
         })?;
@@ -495,22 +496,23 @@ impl KernelBuilder<'_> {
         semaphores: DmaSemaphores,
         body: impl FnOnce(&mut Self, Scalar, &VmemSlice<'_>) -> Result<(), KernelError>,
     ) -> Result<(VmemBuffer, DmaSemaphores), KernelError> {
-        let (dst, chunks) = self.chunked_hbm(dst.into(), &slots, &semaphores, "stream_out")?;
+        let dst = self.chunked_hbm(dst.into(), &slots, &semaphores, "stream_out")?;
+        let (chunks, outbound) = (dst.chunks, Direction::VmemToHbm);
         self.fori_loop(0, chunks, (), |k, i, ()| {
             let slot = k.irem(i, 2);
             // The slot is free again once the copy of chunk `i - 2` is done.
             let reused = k.compare(i, crate::CmpIPredicate::Sge, 2);
             k.when(reused, |k| {
                 let previous = k.isub(i, 2);
-                k.finish_chunk_out(&dst, &slots, &semaphores, previous.into(), slot.into())
+                k.wait_chunk(outbound, &dst, &slots, &semaphores, previous.into(), slot.into())
             })?;
             let chunk = slots.at([Ix::at(slot)]);
             body(k, i, &chunk)?;
-            k.start_chunk_out(&dst, &slots, &semaphores, i.into(), slot.into())
+            k.start_chunk(outbound, &dst, &slots, &semaphores, i.into(), slot.into())
         })?;
         for last in i32::max(0, chunks - 2)..chunks {
             let (chunk, slot) = (ScalarArg::Const(last), ScalarArg::Const(last % 2));
-            self.finish_chunk_out(&dst, &slots, &semaphores, chunk, slot)?;
+            self.wait_chunk(outbound, &dst, &slots, &semaphores, chunk, slot)?;
         }
         Ok((slots, semaphores))
     }
@@ -576,7 +578,8 @@ impl KernelBuilder<'_> {
             ChunkStream { used: vec![0; pairs.len()], pairs, sources: infos, next: 0, block };
         let first = &stream.sources[0];
         let (slots, semaphores) = &stream.pairs[first.pair];
-        self.start_streamed(first, slots, semaphores, ScalarArg::Const(0), ScalarArg::Const(0))?;
+        let start = ScalarArg::Const(0);
+        self.start_chunk(Direction::HbmToVmem, first, slots, semaphores, start, start)?;
         self.dmas_in_flight += 1;
         Ok(stream)
     }
@@ -615,22 +618,20 @@ impl KernelBuilder<'_> {
             let slot = k.irem(shifted, 2);
             let next = k.iadd(i, 1);
             let more = k.compare(next, crate::CmpIPredicate::Slt, chunks);
+            let inbound = Direction::HbmToVmem;
             let same = |k: &mut Self| -> Result<(), KernelError> {
                 let other = k.isub(1, slot);
-                k.start_streamed(source, slots, semaphores, next.into(), other.into())
+                k.start_chunk(inbound, source, slots, semaphores, next.into(), other.into())
             };
             match (following, following_slot) {
                 (Some(f), Some(f_slot)) => k.when_else(more, same, |k| {
                     let (f_slots, f_semaphores) = &pairs[f.pair];
                     let (chunk, slot) = (ScalarArg::Const(0), ScalarArg::Const(f_slot));
-                    k.start_streamed(f, f_slots, f_semaphores, chunk, slot)
+                    k.start_chunk(inbound, f, f_slots, f_semaphores, chunk, slot)
                 })?,
                 _ => k.when(more, same)?,
             }
-            let (rows, buffer, semaphore) =
-                k.streamed_operands(source, slots, semaphores, i.into(), slot.into())?;
-            let op = WaitDma2Op::new(k.ctx, semaphore, rows, buffer);
-            k.push(op);
+            k.wait_chunk(inbound, source, slots, semaphores, i.into(), slot.into())?;
             let chunk = if source.partial {
                 slots.at([Ix::at(slot), Ix::ds(0, i64::from(source.rows))])
             } else {
@@ -687,35 +688,70 @@ impl KernelBuilder<'_> {
         Ok((source, buffer, semaphore))
     }
 
-    fn start_streamed(
+    /// The source, destination and semaphore of the copy of chunk `chunk`
+    /// of `src` between HBM and slot `slot`, going `direction`.
+    fn chunk_dma(
         &mut self,
+        direction: Direction,
+        src: &StreamedSource,
+        slots: &VmemBuffer,
+        semaphores: &DmaSemaphores,
+        chunk: ScalarArg,
+        slot: ScalarArg,
+    ) -> Result<(Value, Value, Value), KernelError> {
+        let (rows, buffer, semaphore) =
+            self.streamed_operands(src, slots, semaphores, chunk, slot)?;
+        Ok(match direction {
+            Direction::HbmToVmem => (rows, buffer, semaphore),
+            Direction::VmemToHbm => (buffer, rows, semaphore),
+        })
+    }
+
+    /// Starts the copy of chunk `chunk` of `src` with slot `slot`.
+    fn start_chunk(
+        &mut self,
+        direction: Direction,
         src: &StreamedSource,
         slots: &VmemBuffer,
         semaphores: &DmaSemaphores,
         chunk: ScalarArg,
         slot: ScalarArg,
     ) -> Result<(), KernelError> {
-        let (rows, buffer, semaphore) =
-            self.streamed_operands(src, slots, semaphores, chunk, slot)?;
-        let op = EnqueueDmaOp::new(self.ctx, rows, buffer, semaphore);
+        let (from, to, semaphore) =
+            self.chunk_dma(direction, src, slots, semaphores, chunk, slot)?;
+        let op = EnqueueDmaOp::new(self.ctx, from, to, semaphore);
         self.push(op);
         Ok(())
     }
 
-    /// `dst` cut in chunks matching `slots`, and the number of chunks.
+    /// Waits for the copy of chunk `chunk` of `src` with slot `slot`.
+    fn wait_chunk(
+        &mut self,
+        direction: Direction,
+        src: &StreamedSource,
+        slots: &VmemBuffer,
+        semaphores: &DmaSemaphores,
+        chunk: ScalarArg,
+        slot: ScalarArg,
+    ) -> Result<(), KernelError> {
+        let (from, to, semaphore) =
+            self.chunk_dma(direction, src, slots, semaphores, chunk, slot)?;
+        let op = WaitDma2Op::new(self.ctx, semaphore, from, to);
+        self.push(op);
+        Ok(())
+    }
+
+    /// `dst` cut in chunks matching `slots`, through them.
     fn chunked_hbm(
         &mut self,
         dst: HbmView,
         slots: &VmemBuffer,
         semaphores: &DmaSemaphores,
         what: &str,
-    ) -> Result<(HbmChunks, i32), KernelError> {
+    ) -> Result<StreamedSource, KernelError> {
         let (value, ty) = self.memref_view(dst.base.value, dst.base.memref_ty, &dst.index)?;
         let slot_dims = self.dims_of(slots.access.tile_ty);
-        let dst_dims = match ty.deref(self.ctx).downcast_ref::<MemRefType>() {
-            Some(memref) => memref.shape().to_vec(),
-            None => Vec::new(),
-        };
+        let dst_dims = self.memref_dims(ty)?;
         let (rows, chunks) = match (slot_dims.as_slice(), dst_dims.as_slice()) {
             ([2, rows, rest @ ..], [total, dst_rest @ ..])
                 if rest == dst_rest && *rows > 0 && total % rows == 0 =>
@@ -739,89 +775,11 @@ impl KernelBuilder<'_> {
             i32::try_from(rows).map_err(|_| KernelError::Shape("chunk too large".to_owned()))?,
             i32::try_from(chunks).map_err(|_| KernelError::Shape("too many chunks".to_owned()))?,
         );
-        Ok((HbmChunks { value, ty, rows }, chunks))
-    }
-
-    fn start_chunk_out(
-        &mut self,
-        dst: &HbmChunks,
-        slots: &VmemBuffer,
-        semaphores: &DmaSemaphores,
-        chunk: ScalarArg,
-        slot: ScalarArg,
-    ) -> Result<(), KernelError> {
-        let (rows, buffer, semaphore) = self.chunk_operands(dst, slots, semaphores, chunk, slot)?;
-        let op = EnqueueDmaOp::new(self.ctx, buffer, rows, semaphore);
-        self.push(op);
-        Ok(())
-    }
-
-    fn finish_chunk_out(
-        &mut self,
-        dst: &HbmChunks,
-        slots: &VmemBuffer,
-        semaphores: &DmaSemaphores,
-        chunk: ScalarArg,
-        slot: ScalarArg,
-    ) -> Result<(), KernelError> {
-        let (rows, buffer, semaphore) = self.chunk_operands(dst, slots, semaphores, chunk, slot)?;
-        let op = WaitDma2Op::new(self.ctx, semaphore, buffer, rows);
-        self.push(op);
-        Ok(())
-    }
-
-    /// DMA operands of chunk `chunk` into slot `slot`: (source rows, slot,
-    /// semaphore).
-    fn chunk_operands(
-        &mut self,
-        src: &HbmChunks,
-        slots: &VmemBuffer,
-        semaphores: &DmaSemaphores,
-        chunk: ScalarArg,
-        slot: ScalarArg,
-    ) -> Result<(Value, Value, Value), KernelError> {
-        let first_row = match chunk {
-            ScalarArg::Const(c) => ScalarArg::Const(c * src.rows),
-            ScalarArg::Value(c) => self.imul(c, src.rows).into(),
-        };
-        let (rows, _) =
-            self.memref_view(src.value, src.ty, &[Ix::ds(first_row, src.rows.into())])?;
-        let (buffer, _) = self.memref_view(slots.access.value, slots.memref_ty, &[Ix::At(slot)])?;
-        let semaphore = self.dma_semaphore_at(semaphores, slot)?;
-        Ok((rows, buffer, semaphore))
-    }
-
-    fn start_chunk(
-        &mut self,
-        src: &HbmChunks,
-        slots: &VmemBuffer,
-        semaphores: &DmaSemaphores,
-        chunk: ScalarArg,
-        slot: ScalarArg,
-    ) -> Result<(), KernelError> {
-        let (rows, buffer, semaphore) = self.chunk_operands(src, slots, semaphores, chunk, slot)?;
-        let op = EnqueueDmaOp::new(self.ctx, rows, buffer, semaphore);
-        self.push(op);
-        Ok(())
-    }
-
-    fn wait_chunk(
-        &mut self,
-        src: &HbmChunks,
-        slots: &VmemBuffer,
-        semaphores: &DmaSemaphores,
-        chunk: Scalar,
-        slot: Scalar,
-    ) -> Result<(), KernelError> {
-        let (rows, buffer, semaphore) =
-            self.chunk_operands(src, slots, semaphores, chunk.into(), slot.into())?;
-        let op = WaitDma2Op::new(self.ctx, semaphore, rows, buffer);
-        self.push(op);
-        Ok(())
+        Ok(StreamedSource { value, ty, rows, chunks, pair: 0, partial: false })
     }
 
     /// Semaphore `index` of `semaphores`, as a 0-d memref.
-    fn dma_semaphore_at(
+    pub(crate) fn dma_semaphore_at(
         &mut self,
         semaphores: &DmaSemaphores,
         index: ScalarArg,
@@ -937,6 +895,8 @@ impl ChunkStream {
     }
 }
 
+/// An array cut in chunks of rows: a source of a [`ChunkStream`], or the
+/// array of [`KernelBuilder::stream_in`] / [`KernelBuilder::stream_out`].
 #[derive(Debug)]
 struct StreamedSource {
     value: Value,
@@ -946,13 +906,6 @@ struct StreamedSource {
     pair: usize,
     /// Whether a chunk fills only the first rows of a slot.
     partial: bool,
-}
-
-/// The source of [`KernelBuilder::stream_in`], cut in chunks of `rows`.
-struct HbmChunks {
-    value: Value,
-    ty: TypeHandle,
-    rows: i32,
 }
 
 fn axis_error(axis: usize) -> KernelError {
