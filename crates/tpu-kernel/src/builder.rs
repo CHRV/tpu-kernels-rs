@@ -95,7 +95,7 @@ impl<'a> KernelBuilder<'a> {
     }
 
     /// Inserts an already built operation; returns its first result.
-    fn push_operation(&mut self, op: Ptr<Operation>) -> Value {
+    pub(crate) fn push_operation(&mut self, op: Ptr<Operation>) -> Value {
         match self.at {
             At::End(block) => op.insert_at_back(block, self.ctx),
             At::Before(mark) => op.insert_before(self.ctx, mark),

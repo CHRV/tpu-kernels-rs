@@ -9,6 +9,8 @@ use mosaic_ir::dialects::tpu::{
     BitcastOp, ConcatenateOp, DynamicGatherOp, DynamicRotateOp, ReciprocalOp, TransposeOp,
 };
 use mosaic_ir::dialects::vector::{ExtractStridedSliceOp, ShapeCastOp};
+use mosaic_ir::pliron::context::Context;
+use mosaic_ir::pliron::op::Op;
 use mosaic_ir::pliron::value::Value;
 use mosaic_ir::types::{VectorType, same_shape, scalar_type};
 use tpu_types::DType;
@@ -16,14 +18,6 @@ use tpu_types::DType;
 use crate::KernelError;
 use crate::builder::KernelBuilder;
 use crate::values::{Mask, ScalarArg, Tile};
-
-/// An integer bit operation of [`KernelBuilder`].
-#[derive(Clone, Copy)]
-enum Bitwise {
-    And,
-    Or,
-    Xor,
-}
 
 impl KernelBuilder<'_> {
     fn tile_of(&self, value: Value, dtype: DType, dims: Vec<i64>) -> Tile {
@@ -279,89 +273,56 @@ impl KernelBuilder<'_> {
 
     // Bit operations.
 
-    fn bitwise(
+    /// `lhs op rhs` on integer tiles of one type: `signed` makes the op on
+    /// signed tiles, `unsigned` on unsigned ones.
+    fn integer_binary<S: Op, U: Op>(
         &mut self,
         name: &'static str,
-        kind: Bitwise,
         lhs: Tile,
         rhs: Tile,
+        signed: fn(&mut Context, Value, Value) -> S,
+        unsigned: fn(&mut Context, Value, Value) -> U,
     ) -> Result<Tile, KernelError> {
         self.check_same(name, lhs, rhs)?;
-        if !lhs.dtype.is_integer() {
+        let op = if lhs.dtype.is_signed_integer() {
+            signed(self.ctx, lhs.value, rhs.value).get_operation()
+        } else if lhs.dtype.is_integer() {
+            unsigned(self.ctx, lhs.value, rhs.value).get_operation()
+        } else {
             return Err(KernelError::UnsupportedDType { op: name, dtype: lhs.dtype });
-        }
-        let (a, b) = (lhs.value, rhs.value);
-        let value = match kind {
-            Bitwise::And => {
-                let op = AndIOp::new(self.ctx, a, b);
-                self.push(op).result(self.ctx)
-            }
-            Bitwise::Or => {
-                let op = OrIOp::new(self.ctx, a, b);
-                self.push(op).result(self.ctx)
-            }
-            Bitwise::Xor => {
-                let op = XOrIOp::new(self.ctx, a, b);
-                self.push(op).result(self.ctx)
-            }
         };
-        Ok(Tile { value, ..lhs })
+        Ok(Tile { value: self.push_operation(op), ..lhs })
     }
 
     /// Elementwise bitwise and of integer tiles.
     pub fn bit_and(&mut self, lhs: Tile, rhs: Tile) -> Result<Tile, KernelError> {
-        self.bitwise("bit_and", Bitwise::And, lhs, rhs)
+        self.integer_binary("bit_and", lhs, rhs, AndIOp::new, AndIOp::new)
     }
 
     /// Elementwise bitwise or of integer tiles.
     pub fn bit_or(&mut self, lhs: Tile, rhs: Tile) -> Result<Tile, KernelError> {
-        self.bitwise("bit_or", Bitwise::Or, lhs, rhs)
+        self.integer_binary("bit_or", lhs, rhs, OrIOp::new, OrIOp::new)
     }
 
     /// Elementwise bitwise exclusive or of integer tiles.
     pub fn bit_xor(&mut self, lhs: Tile, rhs: Tile) -> Result<Tile, KernelError> {
-        self.bitwise("bit_xor", Bitwise::Xor, lhs, rhs)
+        self.integer_binary("bit_xor", lhs, rhs, XOrIOp::new, XOrIOp::new)
     }
 
     /// `lhs << rhs`, elementwise; `rhs` must be below 32.
     pub fn shift_left(&mut self, lhs: Tile, rhs: Tile) -> Result<Tile, KernelError> {
-        self.check_same("shift_left", lhs, rhs)?;
-        if !lhs.dtype.is_integer() {
-            return Err(KernelError::UnsupportedDType { op: "shift_left", dtype: lhs.dtype });
-        }
-        let op = ShLIOp::new(self.ctx, lhs.value, rhs.value);
-        Ok(Tile { value: self.push(op).result(self.ctx), ..lhs })
+        self.integer_binary("shift_left", lhs, rhs, ShLIOp::new, ShLIOp::new)
     }
 
     /// `lhs >> rhs`, elementwise: arithmetic for signed tiles, logical for
     /// unsigned ones.
     pub fn shift_right(&mut self, lhs: Tile, rhs: Tile) -> Result<Tile, KernelError> {
-        self.check_same("shift_right", lhs, rhs)?;
-        let value = if lhs.dtype.is_signed_integer() {
-            let op = ShRSIOp::new(self.ctx, lhs.value, rhs.value);
-            self.push(op).result(self.ctx)
-        } else if lhs.dtype.is_integer() {
-            let op = ShRUIOp::new(self.ctx, lhs.value, rhs.value);
-            self.push(op).result(self.ctx)
-        } else {
-            return Err(KernelError::UnsupportedDType { op: "shift_right", dtype: lhs.dtype });
-        };
-        Ok(Tile { value, ..lhs })
+        self.integer_binary("shift_right", lhs, rhs, ShRSIOp::new, ShRUIOp::new)
     }
 
     /// Remainder with the sign of `lhs` (C `%`, `lax.rem`).
     pub fn rem(&mut self, lhs: Tile, rhs: Tile) -> Result<Tile, KernelError> {
-        self.check_same("rem", lhs, rhs)?;
-        let value = if lhs.dtype.is_signed_integer() {
-            let op = RemSIOp::new(self.ctx, lhs.value, rhs.value);
-            self.push(op).result(self.ctx)
-        } else if lhs.dtype.is_integer() {
-            let op = RemUIOp::new(self.ctx, lhs.value, rhs.value);
-            self.push(op).result(self.ctx)
-        } else {
-            return Err(KernelError::UnsupportedDType { op: "rem", dtype: lhs.dtype });
-        };
-        Ok(Tile { value, ..lhs })
+        self.integer_binary("rem", lhs, rhs, RemSIOp::new, RemUIOp::new)
     }
 
     /// `x % divisor` with the sign of `divisor` (Python and `jnp` `%`).

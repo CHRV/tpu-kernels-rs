@@ -177,9 +177,8 @@ impl KernelBuilder<'_> {
         if !tile.dtype.is_float() {
             return Err(KernelError::UnsupportedDType { op: name, dtype: tile.dtype });
         }
-        let op = make(self.ctx, tile.value);
-        let op = self.push(op);
-        let value = op.get_operation().deref(self.ctx).get_result(0);
+        let op = make(self.ctx, tile.value).get_operation();
+        let value = self.push_operation(op);
         Ok(Tile { value, ..tile })
     }
 
@@ -194,9 +193,8 @@ impl KernelBuilder<'_> {
         if !lhs.dtype.is_float() {
             return Err(KernelError::UnsupportedDType { op: name, dtype: lhs.dtype });
         }
-        let op = make(self.ctx, lhs.value, rhs.value);
-        let op = self.push(op);
-        let value = op.get_operation().deref(self.ctx).get_result(0);
+        let op = make(self.ctx, lhs.value, rhs.value).get_operation();
+        let value = self.push_operation(op);
         Ok(Tile { value, ..lhs })
     }
 
@@ -381,9 +379,8 @@ impl KernelBuilder<'_> {
     ) -> Result<Tile, KernelError> {
         let elem = scalar_type(self.ctx, dtype);
         let ty = same_shape(self.ctx, tile.ty, elem);
-        let op = make(self.ctx, tile.value, ty);
-        let op = self.push(op);
-        let value = op.get_operation().deref(self.ctx).get_result(0);
+        let op = make(self.ctx, tile.value, ty).get_operation();
+        let value = self.push_operation(op);
         Ok(Tile { value, dtype, ty })
     }
 
