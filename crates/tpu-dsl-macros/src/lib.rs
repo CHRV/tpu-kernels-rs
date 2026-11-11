@@ -192,41 +192,36 @@ impl Lower<'_> {
         self.bindings = saved;
         Ok(quote!({ #(#emitted)* #result }))
     }
+    /// `let name = value;`, an immutable tile binding, as a fresh name.
+    fn local(&mut self, local: &syn::Local) -> syn::Result<Tokens> {
+        let Pat::Ident(pat) = &local.pat else {
+            return Err(syn::Error::new(local.pat.span(), "expected an immutable tile name"));
+        };
+        if pat.mutability.is_some() || pat.by_ref.is_some() || pat.subpat.is_some() {
+            return Err(syn::Error::new(pat.span(), "expected an immutable tile name"));
+        }
+        let init = local
+            .init
+            .as_ref()
+            .ok_or_else(|| syn::Error::new(local.span(), "tile binding needs an initializer"))?;
+        if init.diverge.is_some() {
+            return Err(syn::Error::new(local.span(), "let-else is unsupported"));
+        }
+        let value = self.expr(&init.expr)?;
+        let id = self.fresh();
+        let binding = Binding { role: Role::Tile, ident: id.clone() };
+        if self.bindings.insert(pat.ident.to_string(), binding).is_some() {
+            return Err(syn::Error::new(pat.span(), "DSL names cannot be rebound"));
+        }
+        Ok(quote!(let #id = #value;))
+    }
+
     fn helper_body(&mut self, helper: &ItemFn) -> syn::Result<Tokens> {
         let mut emitted = Vec::new();
         let mut stmts = helper.block.stmts.iter().peekable();
         while let Some(stmt) = stmts.next() {
             match stmt {
-                Stmt::Local(local) => {
-                    let Pat::Ident(pat) = &local.pat else {
-                        return Err(syn::Error::new(
-                            local.pat.span(),
-                            "expected an immutable tile name",
-                        ));
-                    };
-                    if pat.mutability.is_some() || pat.by_ref.is_some() || pat.subpat.is_some() {
-                        return Err(syn::Error::new(pat.span(), "expected an immutable tile name"));
-                    }
-                    let init = local.init.as_ref().ok_or_else(|| {
-                        syn::Error::new(local.span(), "tile binding needs an initializer")
-                    })?;
-                    if init.diverge.is_some() {
-                        return Err(syn::Error::new(local.span(), "let-else is unsupported"));
-                    }
-                    let value = self.expr(&init.expr)?;
-                    let id = self.fresh();
-                    if self
-                        .bindings
-                        .insert(
-                            pat.ident.to_string(),
-                            Binding { role: Role::Tile, ident: id.clone() },
-                        )
-                        .is_some()
-                    {
-                        return Err(syn::Error::new(pat.span(), "DSL names cannot be rebound"));
-                    }
-                    emitted.push(quote!(let #id = #value;));
-                }
+                Stmt::Local(local) => emitted.push(self.local(local)?),
                 Stmt::Expr(expr, None) if stmts.peek().is_none() => {
                     let result = self.expr(expr)?;
                     return Ok(quote!({ #(#emitted)* #result }));
@@ -377,33 +372,7 @@ fn lower(
     let mut body = Vec::new();
     for stmt in &function.block.stmts {
         match stmt {
-            Stmt::Local(local) => {
-                let Pat::Ident(pat) = &local.pat else {
-                    return Err(syn::Error::new(
-                        local.pat.span(),
-                        "expected an immutable tile name",
-                    ));
-                };
-                if pat.mutability.is_some() || pat.by_ref.is_some() || pat.subpat.is_some() {
-                    return Err(syn::Error::new(pat.span(), "expected an immutable tile name"));
-                }
-                let init = local.init.as_ref().ok_or_else(|| {
-                    syn::Error::new(local.span(), "tile binding needs an initializer")
-                })?;
-                if init.diverge.is_some() {
-                    return Err(syn::Error::new(local.span(), "let-else is unsupported"));
-                }
-                let value = lower.expr(&init.expr)?;
-                let id = lower.fresh();
-                if lower
-                    .bindings
-                    .insert(pat.ident.to_string(), Binding { role: Role::Tile, ident: id.clone() })
-                    .is_some()
-                {
-                    return Err(syn::Error::new(pat.span(), "DSL names cannot be rebound"));
-                }
-                body.push(quote!(let #id = #value;));
-            }
+            Stmt::Local(local) => body.push(lower.local(local)?),
             Stmt::Expr(Expr::Call(call), Some(_)) => {
                 let call_args = lower.call(call, "store", 2)?;
                 let dst = lower.lookup(call_args[0], Role::Output)?;
