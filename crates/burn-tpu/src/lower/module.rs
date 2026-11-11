@@ -44,9 +44,9 @@ fn linear(
     let out_dims = dims(out);
     let (rows, _) = rows_and_last(&out_dims)?;
     let (_, k) = rows_and_last(&dims(x))?;
-    let x = cx.input_as(x, DType::F32)?;
+    let x = cx.input(x)?;
     let x = cx.g.reshape(x, &[rows, k])?;
-    let w = cx.input_as(weight, DType::F32)?;
+    let w = cx.input(weight)?;
     let product = cx.matmul_values(x, w)?;
     let product = cx.g.reshape(product, &out_dims)?;
     let value = match bias {

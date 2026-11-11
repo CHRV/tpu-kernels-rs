@@ -1,9 +1,9 @@
 //! Cases of `src/lower/numeric.rs`.
 
-use burn_backend::{Backend, BoolStore, FloatDType, IntDType, TensorData};
+use burn_backend::{Backend, BoolStore, DType, FloatDType, IntDType, TensorData};
 use burn_std::PadMode;
 
-use crate::{boolean, float, hashed, int, matrix};
+use crate::{bf16, boolean, float, hashed, int, matrix};
 
 case_list!(
     add_broadcast,
@@ -22,7 +22,10 @@ case_list!(
     means,
     max_min_all,
     arg_extremes,
-    pad
+    pad,
+    bf16_elementwise = 2e-2,
+    f16_elementwise = 2e-2,
+    bf16_reductions = 5e-2,
 );
 
 /// A `[rows, columns]` integer matrix of values in `[-100, 100]`.
@@ -49,6 +52,36 @@ fn ints_nonzero(rows: usize, columns: usize, seed: u32) -> TensorData {
     let values: Vec<i32> =
         ints(rows, columns, seed).iter::<i32>().map(|v| if v == 0 { 3 } else { v }).collect();
     TensorData::new(values, [rows, columns])
+}
+
+/// Elementwise operations on `bf16` tensors: the results are `bf16`, the
+/// comparison a boolean one, and `f16` tensors keep their own path.
+fn bf16_elementwise<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(bf16(matrix(5, 300, 61)), d);
+    let y = B::float_from_data(bf16(nonzero(5, 300, 62)), d);
+    vec![
+        float::<B>(B::float_add(x.clone(), y.clone())),
+        float::<B>(B::float_mul_scalar(x.clone(), (-1.5f32).into())),
+        float::<B>(B::float_div(x.clone(), y.clone())),
+        float::<B>(B::float_exp(x.clone())),
+        boolean::<B>(B::float_lower(x, y, BoolStore::Native)),
+    ]
+}
+
+fn f16_elementwise<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(matrix(5, 300, 63).convert_dtype(DType::F16), d);
+    let y = B::float_from_data(matrix(5, 300, 64).convert_dtype(DType::F16), d);
+    vec![float::<B>(B::float_add(x.clone(), y.clone())), float::<B>(B::float_mul(x, y))]
+}
+
+/// Sums and maxima of `bf16` tensors, along a dimension and over all of them.
+fn bf16_reductions<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(bf16(matrix(33, 300, 65)), d);
+    vec![
+        float::<B>(B::float_sum_dim(x.clone(), 1)),
+        float::<B>(B::float_max_dim(x.clone(), 0)),
+        float::<B>(B::float_sum(x)),
+    ]
 }
 
 fn add_broadcast<B: Backend>(d: &B::Device) -> Vec<TensorData> {

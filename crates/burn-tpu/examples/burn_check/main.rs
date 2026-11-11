@@ -10,7 +10,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use burn_backend::{Backend, TensorData};
+use burn_backend::{Backend, DType, TensorData};
 use burn_tpu::{TpuDevice, take_checked_programs};
 
 // `ready` and `verify` are the tests' own.
@@ -37,6 +37,11 @@ pub(crate) fn matrix(rows: usize, columns: usize, seed: u32) -> TensorData {
     let values: Vec<f32> =
         hashed(rows * columns, seed).map(|h| (h % 4001) as f32 / 1000.0 - 2.0).collect();
     TensorData::new(values, [rows, columns])
+}
+
+/// `data` stored as `bf16`, as Burn keeps a `bf16` tensor.
+pub(crate) fn bf16(data: TensorData) -> TensorData {
+    data.convert_dtype(DType::BF16)
 }
 
 /// `count` pseudo-random `u32`s of `seed` (a multiplicative hash of the

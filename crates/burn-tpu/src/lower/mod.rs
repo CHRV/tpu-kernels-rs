@@ -146,9 +146,11 @@ impl Lowering {
         Ok(())
     }
 
-    /// `out` = `body` applied elementwise to `inputs`, which are converted to
-    /// the dtype of `K` (`f32`, `s32` or `u32`) and broadcast to `out`'s
-    /// dimensions; the result, of the dtype of `O`, is converted to `out`'s.
+    /// `out` = `body` applied elementwise to `inputs`, which are computed in
+    /// the kind of `K` (`f32`, `s32` or `u32`) and broadcast to `out`'s
+    /// dimensions. The kernel stores each input and the result as their own
+    /// dtypes when it takes them ([`Lowering::map_as`]); `out`'s dtype is
+    /// kept then, and otherwise converted here.
     ///
     /// ```ignore
     /// cx.elementwise::<Float, Float>("add", &[&op.lhs, &op.rhs], &op.out, |_, t| t[0] + t[1])
@@ -164,14 +166,14 @@ impl Lowering {
         body: impl for<'c> Fn(Kx<'c>, &[Tile<'c, 2, K>]) -> Tile<'c, 2, O>,
     ) -> Result<(), Error> {
         let values = inputs.iter().map(|t| self.input(t)).collect::<Result<Vec<_>, _>>()?;
-        let result = self.map::<K, O>(key, &values, &dims(out), body)?;
+        let out_dtype = dtype::element(out.dtype)?;
+        let result = self.map_as::<K, O>(key, &values, &dims(out), out_dtype, body)?;
         self.output(out, result)
     }
 
     /// [`Lowering::elementwise`] on values of the program rather than
     /// tensors, for an operation made of several kernels: `values` are
-    /// converted to the dtype of `K` and broadcast to `dims`; the result has
-    /// the dtype of `O`.
+    /// broadcast to `dims`; the result has the dtype of `O`.
     pub(crate) fn map<K: Compute, O: Compute>(
         &mut self,
         key: &str,
@@ -179,12 +181,35 @@ impl Lowering {
         dims: &[i64],
         body: impl for<'c> Fn(Kx<'c>, &[Tile<'c, 2, K>]) -> Tile<'c, 2, O>,
     ) -> Result<Value, Error> {
+        self.map_as::<K, O>(key, values, dims, O::DTYPE, body)
+    }
+
+    /// [`Lowering::map`] with the result stored as `out` when `O` takes that
+    /// dtype (otherwise as `O`'s 32-bit type, which [`Lowering::output`]
+    /// converts). Each value is a storage type of `K`, or else converted to
+    /// `K`'s 32-bit type (`f16`, booleans, 64-bit integers).
+    pub(crate) fn map_as<K: Compute, O: Compute>(
+        &mut self,
+        key: &str,
+        values: &[Value],
+        dims: &[i64],
+        out: DType,
+        body: impl for<'c> Fn(Kx<'c>, &[Tile<'c, 2, K>]) -> Tile<'c, 2, O>,
+    ) -> Result<Value, Error> {
         let mut laid = Vec::with_capacity(values.len());
         for &value in values {
-            let value = self.convert(value, K::DTYPE)?;
+            let value = self.kernel_operand::<K>(value)?;
             laid.push(self.broadcast(value, dims)?);
         }
-        kernels::map::<K, O>(&mut self.g, key, &laid, body)
+        kernels::map::<K, O>(&mut self.g, key, &laid, out, body)
+    }
+
+    /// `value` as a kernel of kind `K` takes it: in its own dtype when `K`
+    /// stores that dtype, else converted to `K`'s 32-bit type.
+    fn kernel_operand<K: Compute>(&mut self, value: Value) -> Result<Value, Error> {
+        let dtype = self.g.spec(value)?.dtype;
+        let to = if K::storage(dtype).is_some() { dtype } else { K::DTYPE };
+        self.convert(value, to)
     }
 
     /// `out` = `input` combined along `axes` by `combine`, computed in the
@@ -202,45 +227,51 @@ impl Lowering {
         self.output(out, result)
     }
 
-    /// [`Lowering::reduce`] on a value of the program: `value` converted to
-    /// the dtype of `K`, combined along `axes`, which keep size 1.
+    /// [`Lowering::reduce`] on a value of the program: combined along `axes`,
+    /// which keep size 1, the value as a kernel of kind `K` takes it. The
+    /// result is of `K`'s 32-bit type.
     pub(crate) fn reduce_value<K: Reducible>(
         &mut self,
         value: Value,
         axes: &[usize],
         combine: Combine,
     ) -> Result<Value, Error> {
-        let value = self.convert(value, K::DTYPE)?;
+        let value = self.kernel_operand::<K>(value)?;
         kernels::reduce::<K>(&mut self.g, value, axes, combine)
     }
 
-    /// `out` = `lhs @ rhs` in `f32`, Burn's matrix product: the last two
-    /// dimensions are the matrices, the others are batches, broadcast.
+    /// `out` = `lhs @ rhs` in `f32` (or `bf16` operands, multiplied as they
+    /// are), Burn's matrix product: the last two dimensions are the matrices,
+    /// the others are batches, broadcast.
     pub(crate) fn matmul(
         &mut self,
         lhs: &TensorIr,
         rhs: &TensorIr,
         out: &TensorIr,
     ) -> Result<(), Error> {
-        let l = self.input_as(lhs, DType::F32)?;
-        let r = self.input_as(rhs, DType::F32)?;
+        let l = self.input(lhs)?;
+        let r = self.input(rhs)?;
         let product = self.matmul_values(l, r)?;
         self.output(out, product)
     }
 
-    /// [`Lowering::matmul`] on values of the program, converted to `f32`:
-    /// of one rank of at least 2, the leading dimensions broadcast.
+    /// [`Lowering::matmul`] on values of the program: both operands `bf16`
+    /// are multiplied as they are, others are converted to `f32`; of one rank
+    /// of at least 2, the leading dimensions broadcast. The result is `f32`.
     pub(crate) fn matmul_values(&mut self, lhs: Value, rhs: Value) -> Result<Value, Error> {
         let (l, r) = (self.g.spec(lhs)?.dims.clone(), self.g.spec(rhs)?.dims.clone());
         let rank = l.len();
         if rank < 2 || r.len() != rank || l[rank - 1] != r[rank - 2] {
             return Err(Error::Lowering(format!("matmul of {l:?} and {r:?}")));
         }
+        let both_bf16 =
+            self.g.spec(lhs)?.dtype == DType::BF16 && self.g.spec(rhs)?.dtype == DType::BF16;
+        let to = if both_bf16 { DType::BF16 } else { DType::F32 };
         let batch_dims: Vec<i64> = (0..rank - 2).map(|d| l[d].max(r[d])).collect();
         let batch: i64 = batch_dims.iter().product();
         let (m, k, n) = (l[rank - 2], l[rank - 1], r[rank - 1]);
         let mut as_batches = |value: Value, rows: i64, columns: i64| -> Result<Value, Error> {
-            let value = self.convert(value, DType::F32)?;
+            let value = self.convert(value, to)?;
             let mut dims = batch_dims.clone();
             dims.extend([rows, columns]);
             let value = self.broadcast(value, &dims)?;

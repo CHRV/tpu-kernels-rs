@@ -2,12 +2,13 @@
 
 use burn_backend::{Backend, BoolStore, IntDType, TensorData};
 
-use crate::{boolean, float, int, matrix};
+use crate::{bf16, boolean, float, int, matrix};
 
 case_list!(
     exp,
     matmul,
     matmul_batched,
+    matmul_bf16 = 2e-2,
     log_sqrt_recip = crate::TRANSCENDENTAL,
     log1p = crate::TRANSCENDENTAL,
     tanh_erf = crate::TRANSCENDENTAL,
@@ -35,6 +36,14 @@ fn exp<B: Backend>(d: &B::Device) -> Vec<TensorData> {
 fn matmul<B: Backend>(d: &B::Device) -> Vec<TensorData> {
     let x = B::float_from_data(matrix(37, 300, 9), d);
     let w = B::float_from_data(matrix(300, 129, 10), d);
+    vec![float::<B>(B::float_matmul(x, w))]
+}
+
+/// `bf16` operands are multiplied as they are, in one `bf16` pass with `f32`
+/// sums; the result is `bf16`.
+fn matmul_bf16<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(bf16(matrix(37, 300, 83)), d);
+    let w = B::float_from_data(bf16(matrix(300, 129, 84)), d);
     vec![float::<B>(B::float_matmul(x, w))]
 }
 
