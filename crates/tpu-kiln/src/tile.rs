@@ -365,85 +365,50 @@ impl<'c, const D: usize> Tile<'c, D, Mask> {
     }
 }
 
-impl<'c, const D: usize> Tile<'c, D, Float> {
+/// The float functions of one tile, each the `tpu-kernel` method it names.
+macro_rules! float_unary {
+    ($($(#[$doc:meta])* $method:ident, $raw:ident;)+) => {
+        impl<'c, const D: usize> Tile<'c, D, Float> {
+            $(
+                $(#[$doc])*
+                #[track_caller]
+                pub fn $method(self) -> Self {
+                    self.map(|b, raw| b.$raw(raw))
+                }
+            )+
+        }
+    };
+}
+float_unary!(
     /// `1 / sqrt(x)`.
-    #[track_caller]
-    pub fn rsqrt(self) -> Self {
-        self.map(|b, raw| b.rsqrt(raw))
-    }
-
+    rsqrt, rsqrt;
     /// `e^x`.
-    #[track_caller]
-    pub fn exp(self) -> Self {
-        self.map(|b, raw| b.exp(raw))
-    }
-
+    exp, exp;
     /// `sqrt(x)`.
-    #[track_caller]
-    pub fn sqrt(self) -> Self {
-        self.map(|b, raw| b.sqrt(raw))
-    }
-
+    sqrt, sqrt;
     /// Hyperbolic tangent.
-    #[track_caller]
-    pub fn tanh(self) -> Self {
-        self.map(|b, raw| b.tanh(raw))
-    }
-
+    tanh, tanh;
     /// Natural logarithm.
-    #[track_caller]
-    pub fn ln(self) -> Self {
-        self.map(|b, raw| b.log(raw))
-    }
-
+    ln, log;
     /// Sine.
-    #[track_caller]
-    pub fn sin(self) -> Self {
-        self.map(|b, raw| b.sin(raw))
-    }
-
+    sin, sin;
     /// Cosine.
-    #[track_caller]
-    pub fn cos(self) -> Self {
-        self.map(|b, raw| b.cos(raw))
-    }
-
+    cos, cos;
     /// Tangent.
-    #[track_caller]
-    pub fn tan(self) -> Self {
-        self.map(|b, raw| b.tan(raw))
-    }
-
+    tan, tan;
     /// The largest integer not above `x`.
-    #[track_caller]
-    pub fn floor(self) -> Self {
-        self.map(|b, raw| b.floor(raw))
-    }
-
+    floor, floor;
     /// The smallest integer not below `x`.
-    #[track_caller]
-    pub fn ceil(self) -> Self {
-        self.map(|b, raw| b.ceil(raw))
-    }
-
+    ceil, ceil;
     /// The nearest integer, halves to even (`jnp.round`).
-    #[track_caller]
-    pub fn round_even(self) -> Self {
-        self.map(|b, raw| b.round_even(raw))
-    }
-
+    round_even, round_even;
     /// The error function.
-    #[track_caller]
-    pub fn erf(self) -> Self {
-        self.map(|b, raw| b.erf(raw))
-    }
-
+    erf, erf;
     /// `ln(1 + x)`, exact near 0.
-    #[track_caller]
-    pub fn ln_1p(self) -> Self {
-        self.map(|b, raw| b.log1p(raw))
-    }
+    ln_1p, log1p;
+);
 
+impl<'c, const D: usize> Tile<'c, D, Float> {
     /// `self` to the power `exponent`.
     #[track_caller]
     pub fn powf(self, exponent: Self) -> Self {
