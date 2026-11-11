@@ -58,8 +58,8 @@ use tpu_kiln::{
 };
 
 use super::linear::{
-    INT4_OUTPUT_BLOCK, INT4_PER_WORD, int4_window, nibble, project_tiles, scaled_product,
-    sigmoid_tile, silu_tile,
+    INT4_OUTPUT_BLOCK, INT4_PER_WORD, block_width, int4_block_width, int4_window, nibble,
+    project_tiles, scaled_product, sigmoid_tile, silu_tile,
 };
 use super::{CHUNK_VMEM_LIMIT, Numerics};
 
@@ -757,21 +757,6 @@ fn check_rows(rows: i64, experts: i64) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// The widest multiple of 128 that divides `n` and keeps a `[block, k]`
-/// block of `bytes`-byte weights within [`MAX_BLOCK_BYTES`] (128 if none
-/// does), or `n` itself when it is not a multiple of 128 and fits.
-fn block_width(n: i64, k: i64, bytes: i64) -> Result<i64, KernelError> {
-    let fits = |b: i64| b * k * bytes <= MAX_BLOCK_BYTES;
-    if n % LANES != 0 {
-        return if fits(n) {
-            Ok(n)
-        } else {
-            Err(KernelError::Shape(format!("no block width for {n} outputs of {k} inputs")))
-        };
-    }
-    Ok((1..=n / LANES).rev().map(|m| m * LANES).find(|&b| n % b == 0 && fits(b)).unwrap_or(LANES))
-}
-
 /// The grouped product: each row tile of `x` (`[rows, k]`, of the `numerics`
 /// type) times the transposed weights of its expert, as the plan says
 /// (`x[tile] @ w[expert].T`); megablox's `gmm` with `transpose_rhs`, XLA's
@@ -798,7 +783,7 @@ pub fn ragged_dot(
     let width = plan_lanes(tiles);
     let (bn, weights) = match format {
         ExpertFormat::Bf16 => {
-            let bn = block_width(n, k, 2)?;
+            let bn = block_width(n, k)?;
             let w =
                 OperandSpec::blocked(spec::bf16([experts, n, k]), [1, bn, k], expert_block(false));
             (bn, vec![w])
@@ -873,7 +858,7 @@ pub fn ragged_swiglu(
     // Two matrices per step: blocks half as wide.
     let (bn, matrix) = match format {
         ExpertFormat::Bf16 => {
-            let bn = block_width(n, 2 * k, 2)?;
+            let bn = block_width(n, 2 * k)?;
             let w =
                 OperandSpec::blocked(spec::bf16([experts, n, k]), [1, bn, k], expert_block(false));
             (bn, vec![w])
@@ -990,16 +975,6 @@ fn check_int4_outputs(k: i64, n: i64, group: i64) -> Result<(), KernelError> {
         return Err(KernelError::Shape(format!("{k} int4 inputs are too many for one block")));
     }
     Ok(())
-}
-
-/// The widest int4 output block (as in `linear.rs`): a multiple of 128 that
-/// divides `n`, at most 512 columns, packed weights within
-/// [`MAX_BLOCK_BYTES`].
-fn int4_block_width(n: i64, k: i64) -> Result<i64, KernelError> {
-    [512, 384, 256, 128]
-        .into_iter()
-        .find(|&b| n % b == 0 && k / INT4_PER_WORD * b * 4 <= MAX_BLOCK_BYTES)
-        .ok_or_else(|| KernelError::Shape(format!("no int4 block for {n} outputs of {k} inputs")))
 }
 
 /// `x @ w` for the block of an expert's int4 matrix packed by inputs

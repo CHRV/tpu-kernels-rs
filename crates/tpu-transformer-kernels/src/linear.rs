@@ -29,7 +29,7 @@ fn block_width_for(n: i64, k: i64, bytes: i64) -> Result<i64, KernelError> {
     Ok((1..=n / 128).rev().map(|m| m * 128).find(|&b| n % b == 0 && fits(b)).unwrap_or(128))
 }
 
-fn block_width(n: i64, k: i64) -> Result<i64, KernelError> {
+pub(super) fn block_width(n: i64, k: i64) -> Result<i64, KernelError> {
     block_width_for(n, k, 2)
 }
 
@@ -312,7 +312,7 @@ pub const INT4_PER_WORD: i64 = 8;
 /// The widest output block of an int4 product: a multiple of 128 that
 /// divides `n`, at most 512 columns (the dequantized slices are `f32[k / 8,
 /// block]` temporaries), and packed weights within [`MAX_BLOCK_BYTES`].
-fn int4_block_width(n: i64, k: i64) -> Result<i64, KernelError> {
+pub(super) fn int4_block_width(n: i64, k: i64) -> Result<i64, KernelError> {
     [512, 384, 256, 128]
         .into_iter()
         .find(|&b| n % b == 0 && k / INT4_PER_WORD * b * 4 <= MAX_BLOCK_BYTES)
@@ -406,11 +406,7 @@ fn project_int4_with<'c>(
             let window_scales = scales.load_at(rows_of_scales).cast(FloatDType::F32);
             let part = x.slice([0, first], [rows, window]);
             let product = if reconstruct {
-                let width = window_scales.dims()[1];
-                let spread: Vec<_> = (0..groups)
-                    .map(|g| window_scales.slice([g, 0], [1, width]).broadcast_to([group, width]))
-                    .collect();
-                let scales = kx.concat(&spread, 0);
+                let scales = spread_scales(kx, window_scales, group);
                 let weights = (weights * scales).cast(FloatDType::BF16);
                 part.dot(weights)
             } else {
@@ -450,16 +446,22 @@ pub(super) fn scaled_product<'c>(
     group: i64,
 ) -> Tile<'c, 2, Float> {
     let (rows, width) = (part.dims()[0], weights.dims()[1]);
-    let groups = scales.dims()[0];
-    if groups == 1 {
+    if scales.dims()[0] == 1 {
         let product = part.dot(weights.cast(FloatDType::BF16));
         return product * scales.broadcast_to([rows, width]);
     }
+    let spread = spread_scales(kx, scales, group);
+    part.dot((weights * spread).cast(FloatDType::BF16))
+}
+
+/// `scales` (`[groups, width]`) with each row repeated over the `group` rows
+/// of its group.
+fn spread_scales<'c>(kx: Kx<'c>, scales: Tile<'c, 2, Float>, group: i64) -> Tile<'c, 2, Float> {
+    let [groups, width] = scales.dims();
     let spread: Vec<_> = (0..groups)
         .map(|g| scales.slice([g, 0], [1, width]).broadcast_to([group, width]))
         .collect();
-    let spread = kx.concat(&spread, 0);
-    part.dot((weights * spread).cast(FloatDType::BF16))
+    kx.concat(&spread, 0)
 }
 
 /// Packs int4 weights `q` (`[k, n]`, row-major, each in `-8..8`) the way
