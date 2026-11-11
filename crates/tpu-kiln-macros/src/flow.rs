@@ -423,15 +423,11 @@ impl Rewrite {
 
     fn while_loop(&mut self, w: &mut ExprWhile) -> syn::Result<Option<Expr>> {
         let device = take_device(&mut w.attrs);
-        if matches!(&*w.cond, Expr::Let(_)) {
-            if device {
-                return Err(syn::Error::new_spanned(
-                    &w.cond,
-                    "`while let` cannot run on the TPU, which tests a computed condition",
-                ));
-            }
-            visit_mut::visit_expr_while_mut(self, w);
-            return Ok(None);
+        if device && matches!(&*w.cond, Expr::Let(_)) {
+            return Err(syn::Error::new_spanned(
+                &w.cond,
+                "`while let` cannot run on the TPU, which tests a computed condition",
+            ));
         }
         if !device {
             visit_mut::visit_expr_while_mut(self, w);
