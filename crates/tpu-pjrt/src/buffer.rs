@@ -77,20 +77,62 @@ impl Buffer {
         Self { client, raw }
     }
 
-    /// Size in bytes of the dense host copy of this buffer.
-    pub fn host_size_in_bytes(&self) -> Result<usize> {
+    /// Number of dimensions of the buffer.
+    fn rank(&self) -> Result<usize> {
+        let mut args = sys::PJRT_Buffer_Dimensions_Args {
+            struct_size: sys::PJRT_Buffer_Dimensions_Args_STRUCT_SIZE as usize,
+            buffer: self.raw,
+            ..Default::default()
+        };
+        pjrt_call!(&self.client.plugin.inner, PJRT_Buffer_Dimensions, &mut args)?;
+        Ok(args.num_dims)
+    }
+
+    /// `PJRT_Buffer_ToHostBuffer` into `dst` (null: only the size), the host
+    /// copy dense and row-major. Without a host layout PJRT copies in the
+    /// buffer's own layout, which XLA chooses for a program's results (a
+    /// transpose's result can come out column-major). Returns the size and
+    /// the event of the copy.
+    fn to_host_buffer(
+        &self,
+        dst: *mut std::ffi::c_void,
+        dst_size: usize,
+    ) -> Result<(usize, *mut sys::PJRT_Event)> {
+        let rank = self.rank()?;
+        let minor_to_major: Vec<i64> = (0..rank as i64).rev().collect();
+        let tiled = sys::PJRT_Buffer_MemoryLayout_Tiled {
+            struct_size: sys::PJRT_Buffer_MemoryLayout_Tiled_STRUCT_SIZE as usize,
+            minor_to_major: minor_to_major.as_ptr(),
+            minor_to_major_size: minor_to_major.len(),
+            ..Default::default()
+        };
+        let mut layout = sys::PJRT_Buffer_MemoryLayout {
+            struct_size: sys::PJRT_Buffer_MemoryLayout_STRUCT_SIZE as usize,
+            extension_start: ptr::null_mut(),
+            __bindgen_anon_1: sys::PJRT_Buffer_MemoryLayout__bindgen_ty_1 { tiled },
+            type_: sys::PJRT_Buffer_MemoryLayout_Type::PJRT_Buffer_MemoryLayout_Type_Tiled,
+        };
         let mut args = sys::PJRT_Buffer_ToHostBuffer_Args {
             struct_size: sys::PJRT_Buffer_ToHostBuffer_Args_STRUCT_SIZE as usize,
             src: self.raw,
-            dst: ptr::null_mut(),
+            host_layout: &mut layout,
+            dst,
+            dst_size,
             ..Default::default()
         };
-        // A null `dst` only queries the size; no event is produced.
+        // `layout` and `minor_to_major` outlive the call, as PJRT requires.
         pjrt_call!(&self.client.plugin.inner, PJRT_Buffer_ToHostBuffer, &mut args)?;
-        Ok(args.dst_size)
+        Ok((args.dst_size, args.event))
     }
 
-    /// Copies the buffer into `dst` and waits for the copy to finish.
+    /// Size in bytes of the dense host copy of this buffer.
+    pub fn host_size_in_bytes(&self) -> Result<usize> {
+        // A null `dst` only queries the size; no event is produced.
+        Ok(self.to_host_buffer(ptr::null_mut(), 0)?.0)
+    }
+
+    /// Copies the buffer into `dst` (dense, row-major) and waits for the copy
+    /// to finish.
     pub fn copy_to_host<T: NativeType>(&self, dst: &mut [T]) -> Result<()> {
         let needed = self.host_size_in_bytes()?;
         let given = size_of_val(dst);
@@ -99,17 +141,9 @@ impl Buffer {
                 "device buffer needs {needed} bytes, destination has {given}"
             )));
         }
-        let mut args = sys::PJRT_Buffer_ToHostBuffer_Args {
-            struct_size: sys::PJRT_Buffer_ToHostBuffer_Args_STRUCT_SIZE as usize,
-            src: self.raw,
-            dst: dst.as_mut_ptr().cast(),
-            dst_size: given,
-            ..Default::default()
-        };
-        let plugin = &self.client.plugin.inner;
-        pjrt_call!(plugin, PJRT_Buffer_ToHostBuffer, &mut args)?;
+        let (_, event) = self.to_host_buffer(dst.as_mut_ptr().cast(), given)?;
         // `dst` is borrowed only for this call: wait for the copy.
-        plugin.await_event(args.event)
+        self.client.plugin.inner.await_event(event)
     }
 
     /// Copies the buffer into a new byte vector (dense, row-major).
