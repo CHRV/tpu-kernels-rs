@@ -40,7 +40,7 @@ impl CompileOptions {
     /// libtpu rejects empty options (`replica_count=0`), so replicas and
     /// partitions are always set explicitly.
     pub fn single_device() -> Self {
-        Self { num_replicas: 1, num_partitions: 1, device_ordinal: -1, device_assignment: None }
+        Self::replicated(1)
     }
 
     /// Options for the same program running on `devices` devices, one

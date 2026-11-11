@@ -4,7 +4,7 @@ use std::ptr;
 use std::rc::Rc;
 
 use tpu_pjrt_sys as sys;
-use tpu_types::DType;
+use tpu_types::{DType, TensorSpec};
 
 use crate::buffer::{Buffer, NativeType, pjrt_type};
 use crate::compile_options::CompileOptions;
@@ -34,19 +34,12 @@ pub struct Device {
 impl Device {
     /// Hardware kind reported by PJRT, used to separate compilation caches.
     pub fn kind(&self) -> Result<String> {
-        let plugin = &self.client.plugin.inner;
-        let mut description = sys::PJRT_Device_GetDescription_Args {
-            struct_size: sys::PJRT_Device_GetDescription_Args_STRUCT_SIZE as usize,
-            device: self.raw,
-            ..Default::default()
-        };
-        pjrt_call!(plugin, PJRT_Device_GetDescription, &mut description)?;
         let mut args = sys::PJRT_DeviceDescription_Kind_Args {
             struct_size: sys::PJRT_DeviceDescription_Kind_Args_STRUCT_SIZE as usize,
-            device_description: description.device_description,
+            device_description: self.description()?,
             ..Default::default()
         };
-        pjrt_call!(plugin, PJRT_DeviceDescription_Kind, &mut args)?;
+        pjrt_call!(&self.client.plugin.inner, PJRT_DeviceDescription_Kind, &mut args)?;
         if args.device_kind_size == 0 {
             return Ok(String::new());
         }
@@ -63,21 +56,24 @@ impl Device {
 
     /// The device's global id: what a device assignment names it by.
     pub fn id(&self) -> Result<i32> {
-        let plugin = &self.client.plugin.inner;
-        let mut get_args = sys::PJRT_Device_GetDescription_Args {
+        let mut args = sys::PJRT_DeviceDescription_Id_Args {
+            struct_size: sys::PJRT_DeviceDescription_Id_Args_STRUCT_SIZE as usize,
+            device_description: self.description()?,
+            ..Default::default()
+        };
+        pjrt_call!(&self.client.plugin.inner, PJRT_DeviceDescription_Id, &mut args)?;
+        Ok(args.id)
+    }
+
+    /// The device's description, owned by the device and living as long as it.
+    fn description(&self) -> Result<*mut sys::PJRT_DeviceDescription> {
+        let mut args = sys::PJRT_Device_GetDescription_Args {
             struct_size: sys::PJRT_Device_GetDescription_Args_STRUCT_SIZE as usize,
             device: self.raw,
             ..Default::default()
         };
-        pjrt_call!(plugin, PJRT_Device_GetDescription, &mut get_args)?;
-        // The description is owned by the device and lives as long as it.
-        let mut id_args = sys::PJRT_DeviceDescription_Id_Args {
-            struct_size: sys::PJRT_DeviceDescription_Id_Args_STRUCT_SIZE as usize,
-            device_description: get_args.device_description,
-            ..Default::default()
-        };
-        pjrt_call!(plugin, PJRT_DeviceDescription_Id, &mut id_args)?;
-        Ok(id_args.id)
+        pjrt_call!(&self.client.plugin.inner, PJRT_Device_GetDescription, &mut args)?;
+        Ok(args.device_description)
     }
 }
 
@@ -211,7 +207,7 @@ impl Client {
         dims: &[i64],
         device: &Device,
     ) -> Result<Buffer> {
-        if num_elements(dims) != Some(data.len()) {
+        if TensorSpec::new(T::DTYPE, dims).num_elements() != Some(data.len()) {
             return Err(Error::InvalidHostBuffer(format!(
                 "{} elements given for dimensions {dims:?}",
                 data.len()
@@ -238,8 +234,7 @@ impl Client {
         if !Rc::ptr_eq(&self.inner, &device.client) {
             return Err(Error::InvalidArguments("device belongs to another PJRT client".into()));
         }
-        let expected = num_elements(dims).and_then(|n| n.checked_mul(dtype.size_in_bytes()));
-        if expected != Some(data.len()) {
+        if TensorSpec::new(dtype, dims).size_in_bytes() != Some(data.len()) {
             return Err(Error::InvalidHostBuffer(format!(
                 "{} bytes given for a {dtype} array of dimensions {dims:?}",
                 data.len()
@@ -272,10 +267,6 @@ impl Client {
     pub fn plugin(&self) -> &Plugin {
         &self.inner.plugin
     }
-}
-
-fn num_elements(dims: &[i64]) -> Option<usize> {
-    dims.iter().try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))
 }
 
 impl Drop for ClientInner {

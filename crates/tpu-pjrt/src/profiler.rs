@@ -1,8 +1,11 @@
 //! Optional PJRT profiler extension. Output is a serialized XSpace protobuf.
-use crate::{Error, Plugin, Result};
+
 use std::mem::{offset_of, size_of};
 use std::ptr::{self, NonNull};
+
 use tpu_pjrt_sys as sys;
+
+use crate::{Error, Plugin, Result};
 
 /// A running device trace. Wait for outstanding device work before calling `finish`.
 /// Dropping a session stops and destroys it without saving the trace.
@@ -112,9 +115,9 @@ impl Profiler {
             options_size: options.len(),
             ..Default::default()
         };
-        // SAFETY: Function was validated; options and args live for the call.
         let create = api.create.ok_or(Error::MissingFunction("profiler.create"))?;
-        // SAFETY: The validated callback receives live, initialized plugin-owned arguments.
+        // SAFETY: The callback comes from the validated table; `options` and
+        // `args` live for the call.
         let err = unsafe { create(&mut args) };
         check(&api, err, "profiler.create")?;
         let handle = NonNull::new(args.profiler)
@@ -124,9 +127,9 @@ impl Profiler {
             struct_size: sys::PLUGIN_Profiler_Start_Args_STRUCT_SIZE as usize,
             profiler: handle.as_ptr(),
         };
-        // SAFETY: The handle is live and the callback is validated.
         let start_fn = result.api.start.ok_or(Error::MissingFunction("profiler.start"))?;
-        // SAFETY: The validated callback receives live, initialized plugin-owned arguments.
+        // SAFETY: The handle is live and the callback comes from the
+        // validated table.
         let err = unsafe { start_fn(&mut start) };
         check(&result.api, err, "profiler.start")?;
         result.running = true;
@@ -151,10 +154,10 @@ impl Profiler {
             profiler: self.handle.as_ptr(),
             ..Default::default()
         };
-        // SAFETY: The profiler is stopped and live; first call queries size.
         let collect =
             self.api.collect_data.ok_or(Error::MissingFunction("profiler.collect_data"))?;
-        // SAFETY: The validated callback receives live, initialized plugin-owned arguments.
+        // SAFETY: The profiler is stopped and live; this first call queries
+        // the size.
         let err = unsafe { collect(&mut args) };
         check(&self.api, err, "profiler.collect_data")?;
         if args.buffer_size_in_bytes > isize::MAX as usize {
@@ -177,8 +180,7 @@ impl Profiler {
         let mut bytes = vec![0u8; args.buffer_size_in_bytes];
         if !bytes.is_empty() {
             args.buffer = bytes.as_mut_ptr();
-            // SAFETY: Buffer is allocated to the size returned by the first call.
-            // SAFETY: The validated callback receives live, initialized plugin-owned arguments.
+            // SAFETY: `args.buffer` has the size the first call returned.
             let err = unsafe { collect(&mut args) };
             check(&self.api, err, "profiler.collect_data")?;
             if args.buffer_size_in_bytes > bytes.len() {
@@ -194,9 +196,9 @@ impl Profiler {
                 struct_size: sys::PLUGIN_Profiler_Stop_Args_STRUCT_SIZE as usize,
                 profiler: self.handle.as_ptr(),
             };
-            // SAFETY: Profiler handle is live; stop is called at most once.
             let stop = self.api.stop.ok_or(Error::MissingFunction("profiler.stop"))?;
-            // SAFETY: The validated callback receives live, initialized plugin-owned arguments.
+            // SAFETY: The profiler handle is live; `running` makes this the only
+            // stop.
             let err = unsafe { stop(&mut args) };
             self.running = false;
             check(&self.api, err, "profiler.stop")?;
@@ -211,9 +213,9 @@ impl Drop for Profiler {
             struct_size: sys::PLUGIN_Profiler_Destroy_Args_STRUCT_SIZE as usize,
             profiler: self.handle.as_ptr(),
         };
-        // SAFETY: The owned handle is destroyed once, while the plugin is loaded.
         if let Some(destroy) = self.api.destroy {
-            // SAFETY: The validated callback receives live, initialized plugin-owned arguments.
+            // SAFETY: The owned handle is destroyed once, while the plugin is
+            // loaded.
             let err = unsafe { destroy(&mut args) };
             let _ = check(&self.api, err, "profiler.destroy");
         }
@@ -232,9 +234,8 @@ fn check(
         error: err,
         ..Default::default()
     };
-    // SAFETY: The plugin returned a live error and message callback exists.
     let message_fn = api.error_message.ok_or(Error::MissingFunction("profiler.error_message"))?;
-    // SAFETY: The validated callback receives live, initialized plugin-owned arguments.
+    // SAFETY: The plugin returned a live error, and the callback exists.
     unsafe { message_fn(&mut args) };
     let message = if args.message.is_null() {
         String::new()
@@ -250,9 +251,8 @@ fn check(
         error: err,
         ..Default::default()
     };
-    // SAFETY: This error is destroyed exactly once while the plugin is alive.
     let destroy_fn = api.error_destroy.ok_or(Error::MissingFunction("profiler.error_destroy"))?;
-    // SAFETY: The validated callback receives live, initialized plugin-owned arguments.
+    // SAFETY: This error is destroyed exactly once while the plugin is alive.
     unsafe { destroy_fn(&mut destroy) };
     Err(Error::Profiler { function, message })
 }
