@@ -131,10 +131,12 @@ fn replay(state: &mut State, engine: &dyn Engine, keyed: &Run, entry: &Entry) ->
     let Some(program) = &entry.program else {
         return Ok(());
     };
-    let mut inputs = Vec::with_capacity(entry.arguments.len());
-    for &position in &entry.arguments {
-        inputs.push(buffer(state, engine, keyed.tensor(position)?)?);
-    }
+    let arguments = entry
+        .arguments
+        .iter()
+        .map(|&position| keyed.tensor(position).cloned())
+        .collect::<Result<Vec<_>, _>>()?;
+    let inputs = argument_buffers(state, engine, &arguments)?;
     let buffers = engine.run(program, &inputs)?;
     let tensors = entry
         .results

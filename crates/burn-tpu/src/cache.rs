@@ -218,7 +218,7 @@ mod tests {
 
     #[test]
     fn a_run_of_the_same_structure_is_a_hit() {
-        let device = TpuDevice::Check;
+        let device = TpuDevice::Check(0);
         // The first run has no drop before it, the second and third both start
         // with the drop of the previous result: they have one structure, and
         // the third is a hit.
