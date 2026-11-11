@@ -171,6 +171,12 @@ impl KvLayout {
     fn spec(self, pages: usize) -> TensorSpec {
         TensorSpec::new(self.dtype, vec![(pages * self.page_rows) as i64, self.width as i64])
     }
+
+    /// The page holding `token`, and the token's row in it.
+    fn locate(self, token: &KvToken) -> (PageId, usize) {
+        let index = token.position / self.page_rows;
+        (PageId { scope: token.scope, index }, token.position % self.page_rows)
+    }
 }
 
 /// A page to be copied into an accelerator slot. Inputs are packed in this
@@ -338,8 +344,7 @@ impl<B: HotKvStore> HierarchicalKvCache<B> {
         let (keys, values) =
             encoded.as_ref().map_or((keys, values), |(k, v)| (k.as_slice(), v.as_slice()));
         let bytes = layout.stored_row_bytes();
-        let id = PageId { scope: token.scope, index: token.position / layout.page_rows };
-        let row = token.position % layout.page_rows;
+        let (id, row) = layout.locate(&token);
         let valid = self.host.get(&id).map_or(0, |p| p.valid_rows);
         if row > valid {
             return Err(bad("KV token write leaves a gap in its page"));
@@ -391,10 +396,10 @@ impl<B: HotKvStore> HierarchicalKvCache<B> {
         let mut ids = Vec::new();
         let mut protected = HashSet::new();
         for token in selected {
-            let id = PageId { scope: token.scope, index: token.position / layout.page_rows };
+            let (id, row) = layout.locate(token);
             let page =
                 self.host.get(&id).ok_or_else(|| bad("selected KV page is absent from RAM"))?;
-            if token.position % layout.page_rows >= page.valid_rows {
+            if row >= page.valid_rows {
                 return Err(bad("selected KV token is padding"));
             }
             if protected.insert(id) {
@@ -448,8 +453,8 @@ impl<B: HotKvStore> HierarchicalKvCache<B> {
         let physical_rows = selected
             .iter()
             .map(|t| {
-                let id = PageId { scope: t.scope, index: t.position / layout.page_rows };
-                (mapping[&id] * layout.page_rows + t.position % layout.page_rows) as i32
+                let (id, row) = layout.locate(t);
+                (mapping[&id] * layout.page_rows + row) as i32
             })
             .collect();
         self.slots = slots;
