@@ -217,7 +217,16 @@ impl KernelBuilder<'_> {
         rhs: Tile,
     ) -> Result<Mask, KernelError> {
         self.check_same("compare_tiles", lhs, rhs)?;
-        let value = if lhs.dtype.is_float() {
+        let value = if lhs.dtype.is_float() && comparison == Comparison::Ne {
+            // libtpu 0.0.50 cannot legalize `cmpf une` on vectors ("Unsupported
+            // comparison direction"); `not(oeq)` is the same predicate, NaN
+            // included.
+            let op = CmpFOp::new(self.ctx, CmpFPredicate::Oeq, lhs.value, rhs.value);
+            let equal = self.push(op).result(self.ctx);
+            let i1 = scalar_type(self.ctx, DType::Pred);
+            let equal = Mask { value: equal, ty: same_shape(self.ctx, lhs.ty, i1) };
+            return Ok(self.mask_not(equal));
+        } else if lhs.dtype.is_float() {
             let op = CmpFOp::new(self.ctx, comparison.float(), lhs.value, rhs.value);
             self.push(op).result(self.ctx)
         } else if lhs.dtype.is_integer() {
