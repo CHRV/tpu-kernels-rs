@@ -80,10 +80,7 @@ fn execute(
     if results.is_empty() {
         return Ok(());
     }
-    let mut inputs = Vec::with_capacity(cx.arguments.len());
-    for tensor in &cx.arguments {
-        inputs.push(buffer(state, engine, tensor)?);
-    }
+    let inputs = argument_buffers(state, engine, &cx.arguments)?;
     for tensor in &results {
         // `defined` holds every output once (`Lowering::output`).
         let value = cx.values_of(tensor)?;
@@ -113,22 +110,43 @@ fn fail(state: &mut State, op: &OperationIr, reason: &str) {
     }
 }
 
-/// The engine's array of the argument `tensor`, uploading its value if it
-/// is still on the host.
-fn buffer(state: &mut State, engine: &dyn Engine, tensor: &TensorIr) -> Result<BufferId, Error> {
-    if let Some(reason) = state.failed.get(&tensor.id) {
-        return Err(Error::Failed(reason.clone()));
-    }
-    let stored = state
-        .stored
-        .get_mut(&tensor.id)
-        .ok_or_else(|| Error::Lowering(format!("tensor {} is read but has no value", tensor.id)))?;
-    match &stored.place {
-        Place::Engine(buffer) => Ok(*buffer),
-        Place::Host(data) => {
-            let buffer = engine.upload(dtype::to_host(data)?)?;
-            stored.place = Place::Engine(buffer);
-            Ok(buffer)
+/// The engine's arrays of the arguments `tensors`. The values still on the
+/// host are uploaded together, in one call; each keeps its host place until
+/// that upload has succeeded.
+fn argument_buffers(
+    state: &mut State,
+    engine: &dyn Engine,
+    tensors: &[TensorIr],
+) -> Result<Vec<BufferId>, Error> {
+    let mut hosted = Vec::new();
+    for tensor in tensors {
+        if let Some(reason) = state.failed.get(&tensor.id) {
+            return Err(Error::Failed(reason.clone()));
+        }
+        let stored = state.stored.get(&tensor.id).ok_or_else(|| missing(tensor))?;
+        if let Place::Host(data) = &stored.place {
+            hosted.push((tensor.id, dtype::to_host(data)?));
         }
     }
+    if !hosted.is_empty() {
+        let (ids, arrays): (Vec<_>, Vec<_>) = hosted.into_iter().unzip();
+        let buffers = engine.upload_all(arrays)?;
+        for (id, buffer) in ids.into_iter().zip(buffers) {
+            if let Some(stored) = state.stored.get_mut(&id) {
+                stored.place = Place::Engine(buffer);
+            }
+        }
+    }
+    tensors
+        .iter()
+        .map(|tensor| match state.stored.get(&tensor.id).map(|stored| &stored.place) {
+            Some(Place::Engine(buffer)) => Ok(*buffer),
+            _ => Err(missing(tensor)),
+        })
+        .collect()
+}
+
+/// The error of an argument that has no value.
+fn missing(tensor: &TensorIr) -> Error {
+    Error::Lowering(format!("tensor {} is read but has no value", tensor.id))
 }

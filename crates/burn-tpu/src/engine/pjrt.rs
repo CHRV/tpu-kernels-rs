@@ -18,6 +18,7 @@ use crate::Error;
 
 enum Command {
     Upload(BufferId, usize, HostArray, Sender<Result<(), Error>>),
+    UploadAll(usize, Vec<(BufferId, HostArray)>, Sender<Result<(), Error>>),
     Download(BufferId, Sender<Result<HostArray, Error>>),
     Free(BufferId),
     Run(usize, Arc<Program>, Vec<BufferId>, Vec<BufferId>, Sender<Result<(), Error>>),
@@ -90,6 +91,13 @@ impl Engine for Pjrt {
         Ok(id)
     }
 
+    fn upload_all(&self, arrays: Vec<HostArray>) -> Result<Vec<BufferId>, Error> {
+        let ids: Vec<BufferId> = arrays.iter().map(|_| self.fresh()).collect();
+        let uploads = ids.iter().copied().zip(arrays).collect();
+        self.send(|reply| Command::UploadAll(self.core, uploads, reply))?;
+        Ok(ids)
+    }
+
     fn download(&self, buffer: BufferId) -> Result<HostArray, Error> {
         self.send(|reply| Command::Download(buffer, reply))
     }
@@ -133,6 +141,18 @@ fn serve(commands: &Receiver<Command>, ready: &Sender<Result<usize, String>>) {
             Command::Upload(id, core, array, reply) => {
                 let result = cores[core].upload(&array).map(|a| {
                     arrays.insert(id, a);
+                });
+                let _ = reply.send(result.map_err(Error::from));
+            }
+            Command::UploadAll(core, uploads, reply) => {
+                // All or none: the arrays of a failed upload are dropped with
+                // the partial results.
+                let devices = uploads
+                    .iter()
+                    .map(|(_, array)| cores[core].upload(array))
+                    .collect::<Result<Vec<_>, _>>();
+                let result = devices.map(|devices| {
+                    arrays.extend(uploads.iter().map(|(id, _)| *id).zip(devices));
                 });
                 let _ = reply.send(result.map_err(Error::from));
             }

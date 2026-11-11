@@ -31,6 +31,24 @@ pub(crate) struct Program {
 pub(crate) trait Engine: Send + Sync {
     /// Copies `array` into the engine.
     fn upload(&self, array: HostArray) -> Result<BufferId, Error>;
+    /// Copies every array of `arrays` into the engine, one call for all of
+    /// them (an engine across threads pays one round trip). On an error, none
+    /// of them stays.
+    fn upload_all(&self, arrays: Vec<HostArray>) -> Result<Vec<BufferId>, Error> {
+        let mut ids = Vec::with_capacity(arrays.len());
+        for array in arrays {
+            match self.upload(array) {
+                Ok(id) => ids.push(id),
+                Err(error) => {
+                    for id in ids {
+                        self.free(id);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(ids)
+    }
     /// Copies an array out of the engine.
     fn download(&self, buffer: BufferId) -> Result<HostArray, Error>;
     /// Forgets an array. Unknown ids are ignored.
