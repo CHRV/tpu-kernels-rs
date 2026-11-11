@@ -387,27 +387,21 @@ impl Runtime {
                 self.devices.len()
             )));
         }
-        let stablehlo = graph.to_stablehlo(name);
-        let options = CompileOptions::on_devices(&self.ids[..devices]);
-        let executable = self.compile_text(&stablehlo, &options)?;
-        Ok(CompiledProgram {
-            executable: Executable {
-                client: self.client.clone(),
-                devices: self.devices[..devices].to_vec(),
-                executable,
-                inputs: graph.arguments().to_vec(),
-                outputs: graph.output_specs(),
-                aliases: graph.donations().to_vec(),
-            },
-            stablehlo,
-        })
+        self.compile_module(
+            graph.to_stablehlo(name),
+            devices,
+            graph.arguments().to_vec(),
+            graph.output_specs(),
+            graph.donations().to_vec(),
+        )
     }
 
-    /// Compiles a StableHLO module written by something else than a [`Graph`]
-    /// (`burn-tpu`'s programs), for the [`Runtime::cores`]. `inputs` and
-    /// `outputs` are the types of `@main`'s arguments and results, and
-    /// `donations` the pairs `(argument, output)` its `tf.aliasing_output`
-    /// attributes declare, which [`Arg::Donate`] may then give up.
+    /// Compiles a StableHLO module already printed (a [`Graph`]'s, which the
+    /// caller keeps as text, as `burn-tpu` does to look its programs up), for
+    /// the [`Runtime::cores`]. `inputs` and `outputs` are the types of
+    /// `@main`'s arguments and results, and `donations` the pairs
+    /// `(argument, output)` its `tf.aliasing_output` attributes declare,
+    /// which [`Arg::Donate`] may then give up.
     pub fn compile_stablehlo(
         &self,
         stablehlo: String,
@@ -415,12 +409,24 @@ impl Runtime {
         outputs: Vec<TensorSpec>,
         donations: Vec<(usize, usize)>,
     ) -> Result<CompiledProgram> {
-        let options = CompileOptions::on_devices(&self.ids[..self.cores]);
+        self.compile_module(stablehlo, self.cores, inputs, outputs, donations)
+    }
+
+    /// Compiles `stablehlo` for the first `devices` cores.
+    fn compile_module(
+        &self,
+        stablehlo: String,
+        devices: usize,
+        inputs: Vec<TensorSpec>,
+        outputs: Vec<TensorSpec>,
+        donations: Vec<(usize, usize)>,
+    ) -> Result<CompiledProgram> {
+        let options = CompileOptions::on_devices(&self.ids[..devices]);
         let executable = self.compile_text(&stablehlo, &options)?;
         Ok(CompiledProgram {
             executable: Executable {
                 client: self.client.clone(),
-                devices: self.devices[..self.cores].to_vec(),
+                devices: self.devices[..devices].to_vec(),
                 executable,
                 inputs,
                 outputs,

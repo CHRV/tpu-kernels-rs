@@ -141,7 +141,13 @@ impl Buffer {
                 "device buffer needs {needed} bytes, destination has {given}"
             )));
         }
-        let (_, event) = self.to_host_buffer(dst.as_mut_ptr().cast(), given)?;
+        self.copy_into(dst.as_mut_ptr().cast(), given)
+    }
+
+    /// Copies the buffer into the `size` bytes at `dst`, its size as
+    /// [`Buffer::host_size_in_bytes`] gave it, and waits for the copy.
+    fn copy_into(&self, dst: *mut std::ffi::c_void, size: usize) -> Result<()> {
+        let (_, event) = self.to_host_buffer(dst, size)?;
         // `dst` is borrowed only for this call: wait for the copy.
         self.client.plugin.inner.await_event(event)
     }
@@ -149,7 +155,7 @@ impl Buffer {
     /// Copies the buffer into a new byte vector (dense, row-major).
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut out = vec![0u8; self.host_size_in_bytes()?];
-        self.copy_to_host(&mut out)?;
+        self.copy_into(out.as_mut_ptr().cast(), out.len())?;
         Ok(out)
     }
 
