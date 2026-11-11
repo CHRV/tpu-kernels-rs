@@ -178,12 +178,22 @@ impl MosaicCall {
                 .collect();
             aliases = format!(", output_operand_aliases = [{}]", pairs.join(", "));
         }
+        // Row-major layouts for every operand and result, as JAX writes them:
+        // without them XLA may hand the kernel an operand in another layout
+        // (the result of a transpose, say), which Mosaic reads as row-major.
+        let layouts = |specs: &[TensorSpec]| {
+            let each: Vec<String> = specs.iter().map(|s| row_major_layout(s.dims.len())).collect();
+            format!("[{}]", each.join(", "))
+        };
         format!(
             "{defined} = stablehlo.custom_call @{TPU_CUSTOM_CALL_TARGET}({}) \
-             {{backend_config = {}, kernel_name = {}{aliases}}} : ({}) -> {}",
+             {{backend_config = {}, kernel_name = {}, operand_layouts = {}{aliases}, \
+             result_layouts = {}}} : ({}) -> {}",
             operands.join(", "),
             mlir_string(&self.backend_config()),
             mlir_string(&self.kernel_name),
+            layouts(&self.operands),
+            layouts(&self.results),
             operand_types.join(", "),
             result_list(&result_types),
         )
@@ -196,6 +206,20 @@ impl MosaicCall {
             vec![format!("%{name}")]
         } else {
             (0..self.results.len()).map(|i| format!("%{name}#{i}")).collect()
+        }
+    }
+}
+
+/// The row-major layout of a rank-`rank` array as a custom call's
+/// `operand_layouts` entry: its dimensions from minor to major, as JAX prints
+/// them (`dense<[1, 0]> : tensor<2xindex>`, `dense<0> : tensor<1xindex>`).
+fn row_major_layout(rank: usize) -> String {
+    match rank {
+        0 => "dense<> : tensor<0xindex>".to_owned(),
+        1 => "dense<0> : tensor<1xindex>".to_owned(),
+        _ => {
+            let dims: Vec<String> = (0..rank).rev().map(|d| d.to_string()).collect();
+            format!("dense<[{}]> : tensor<{rank}xindex>", dims.join(", "))
         }
     }
 }
@@ -321,7 +345,7 @@ mod tests {
         assert!(text.contains("%arg1: tensor<64x128xf32> {tf.aliasing_output = 1 : i32})"));
         assert!(text.contains(
             "output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = \
-             [1], operand_index = 1, operand_tuple_indices = []>]}"
+             [1], operand_index = 1, operand_tuple_indices = []>], result_layouts = "
         ));
     }
 
@@ -335,7 +359,10 @@ mod tests {
              -> tensor<8x128xf32> {"
         ));
         assert!(text.contains("stablehlo.custom_call @tpu_custom_call(%arg0, %arg1)"));
-        assert!(text.contains(r#"kernel_name = "mul"}"#));
+        // Operand and result layouts as JAX writes them (`reference/mosaic/add.stablehlo.mlir`).
+        assert!(text.contains(
+            r#"kernel_name = "mul", operand_layouts = [dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>], result_layouts = [dense<[1, 0]> : tensor<2xindex>]}"#
+        ));
         assert!(text.contains("return %0 : tensor<8x128xf32>"));
     }
 }

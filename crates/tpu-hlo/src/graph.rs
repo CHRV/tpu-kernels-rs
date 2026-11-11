@@ -1330,7 +1330,10 @@ mod tests {
              -> (tensor<64x128xf32>, tensor<8x128xf32>) {\n    %0:2 = stablehlo.custom_call \
              @tpu_custom_call(%arg0, %arg1)"
         ));
-        assert!(text.contains("operand_index = 1, operand_tuple_indices = []>]}"));
+        assert!(text.contains(
+            "operand_index = 1, operand_tuple_indices = []>], result_layouts = [dense<[1, 0]> : \
+             tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>]}"
+        ));
         assert!(text.contains("    return %0#0, %0#1 : tensor<64x128xf32>, tensor<8x128xf32>\n"));
     }
 
