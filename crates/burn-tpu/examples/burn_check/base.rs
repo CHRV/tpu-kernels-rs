@@ -1,6 +1,7 @@
 //! Cases of `src/lower/base.rs`.
 
 use burn_backend::{Backend, BoolStore, Shape, Slice, TensorData};
+use burn_std::IndexingUpdateOp;
 
 use crate::{boolean, float, int, matrix};
 
@@ -15,7 +16,8 @@ case_list!(
     equal_elem,
     mask_where,
     mask_fill,
-    all_any
+    all_any,
+    gather_scatter
 );
 
 /// A `[a, b, c]` float array of the values of [`matrix`].
@@ -216,5 +218,77 @@ fn all_any<B: Backend>(d: &B::Device) -> Vec<TensorData> {
         boolean::<B>(B::int_any(n.clone(), BoolStore::Native)),
         boolean::<B>(B::int_all_dim(n.clone(), 1, BoolStore::Native)),
         boolean::<B>(B::int_any_dim(n, 0, BoolStore::Native)),
+    ]
+}
+
+/// Indices in `0..bound` (of the values of [`matrix`], so repeats are common
+/// when `bound` is small).
+fn indices(shape: &[usize], bound: i32, seed: u32) -> TensorData {
+    let count: usize = shape.iter().product();
+    let values = matrix(count, 1, seed).try_into_vec::<f32>().expect("floats");
+    let values: Vec<i32> = values
+        .iter()
+        .map(|x| (((x + 2.0) / 4.0 * bound as f32) as i32).clamp(0, bound - 1))
+        .collect();
+    TensorData::new(values, shape.to_vec())
+}
+
+fn gather_scatter<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(matrix(4, 6, 60), d);
+    let n = B::int_from_data(ints(&[4, 6], 61), d);
+    let x3 = B::float_from_data(cube([3, 4, 5], 62), d);
+    let rows = B::int_from_data(indices(&[3, 6], 4, 63), d);
+    let columns = B::int_from_data(indices(&[4, 5], 6, 64), d);
+    let planes = B::int_from_data(indices(&[3, 2, 5], 4, 65), d);
+    let depths = B::int_from_data(indices(&[3, 4, 2], 5, 66), d);
+    // Few targets, so that the sources repeat them.
+    let repeated = B::int_from_data(indices(&[3, 6], 2, 67), d);
+    let repeated_columns = B::int_from_data(indices(&[4, 3], 2, 68), d);
+    let updates = B::float_from_data(matrix(3, 6, 69), d);
+    let updates_columns = B::float_from_data(matrix(4, 3, 70), d);
+    let counts = B::int_from_data(ints(&[3, 6], 71), d);
+    vec![
+        float::<B>(B::float_gather(0, x.clone(), rows.clone())),
+        float::<B>(B::float_gather(1, x.clone(), columns)),
+        int::<B>(B::int_gather(0, n.clone(), rows)),
+        float::<B>(B::float_gather(1, x3.clone(), planes)),
+        float::<B>(B::float_gather(2, x3, depths)),
+        // Repeated indices: `Add` sums the values, `Assign` keeps the last.
+        float::<B>(B::float_scatter(
+            0,
+            x.clone(),
+            repeated.clone(),
+            updates.clone(),
+            IndexingUpdateOp::Add,
+        )),
+        float::<B>(B::float_scatter(
+            1,
+            x.clone(),
+            repeated_columns.clone(),
+            updates_columns.clone(),
+            IndexingUpdateOp::Add,
+        )),
+        float::<B>(B::float_scatter(
+            0,
+            x.clone(),
+            repeated.clone(),
+            updates.clone(),
+            IndexingUpdateOp::Assign,
+        )),
+        float::<B>(B::float_scatter(
+            1,
+            x,
+            repeated_columns.clone(),
+            updates_columns,
+            IndexingUpdateOp::Assign,
+        )),
+        int::<B>(B::int_scatter(0, n.clone(), repeated, counts.clone(), IndexingUpdateOp::Add)),
+        int::<B>(B::int_scatter(
+            0,
+            n,
+            repeated_columns.clone().swap_dims(0, 0),
+            counts.clone(),
+            IndexingUpdateOp::Assign,
+        )),
     ]
 }
