@@ -3,7 +3,7 @@
 //! [`tpu_hlo::Graph`].
 //!
 //! One file per family of Burn's IR (`base`, `numeric`, `float`, `int`,
-//! `bool`, `activation`, `module`); each has a `lower` that matches the
+//! `bool`, `activation`, `module`, `conv`); each has a `lower` that matches the
 //! operations it knows and refuses the others with [`unsupported`]. They
 //! work through [`Lowering`]: [`Lowering::input`] and [`Lowering::output`]
 //! for the tensors, [`Lowering::elementwise`], [`Lowering::reduce`] and
@@ -14,6 +14,7 @@
 mod activation;
 mod base;
 mod bool;
+mod conv;
 mod float;
 mod indexing;
 mod int;

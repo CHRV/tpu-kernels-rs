@@ -1,6 +1,9 @@
 //! Cases of `src/lower/module.rs`.
 
-use burn_backend::{Backend, TensorData, ops::AttentionModuleOptions};
+use burn_backend::{
+    Backend, TensorData,
+    ops::{AttentionModuleOptions, ConvOptions},
+};
 
 use crate::{float, matrix};
 
@@ -14,6 +17,15 @@ case_list!(
     // The softcap is a `tanh`.
     attention_causal = crate::TRANSCENDENTAL,
     attention_masked,
+    conv2d,
+    conv2d_padded_strided,
+    conv2d_dilated,
+    conv2d_x_backward,
+    conv2d_x_backward_dilated,
+    conv2d_weight_backward,
+    // Sums of 72 products of up to 4 in magnitude.
+    conv2d_weight_backward_dilated = 1e-4,
+    conv2d_bias_backward,
 );
 
 /// A float tensor of `shape` with the values of [`matrix`].
@@ -101,4 +113,90 @@ fn attention_masked<B: Backend>(d: &B::Device) -> Vec<TensorData> {
     let masked =
         B::attention(query, key, value, Some(mask), Some(bias), options(None, None, false));
     vec![float::<B>(masked)]
+}
+
+/// Options of a convolution with per-side padding, `[(begin, end); 2]`.
+fn conv_options(
+    stride: [usize; 2],
+    padding: [(usize, usize); 2],
+    dilation: [usize; 2],
+) -> ConvOptions<2> {
+    ConvOptions::new_with_padding(stride, padding, dilation, 1)
+}
+
+/// The MNIST-like layer: one input channel, eight output channels, 3x3
+/// kernels, stride 1 and no padding; with and without bias.
+fn conv2d<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(tensor([2, 1, 12, 10], 30), d);
+    let weight = B::float_from_data(tensor([8, 1, 3, 3], 31), d);
+    let bias = B::float_from_data(tensor([8], 32), d);
+    let options = conv_options([1, 1], [(0, 0), (0, 0)], [1, 1]);
+    let with_bias = B::conv2d(x.clone(), weight.clone(), Some(bias), options.clone());
+    vec![float::<B>(with_bias), float::<B>(B::conv2d(x, weight, None, options))]
+}
+
+/// Three input channels, asymmetric padding (one row before, two columns
+/// after) and stride 2: the padding side and the stride offsets both show.
+fn conv2d_padded_strided<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(tensor([2, 3, 9, 8], 33), d);
+    let weight = B::float_from_data(tensor([4, 3, 3, 3], 34), d);
+    let bias = B::float_from_data(tensor([4], 35), d);
+    let options = conv_options([2, 2], [(1, 0), (0, 2)], [1, 1]);
+    vec![float::<B>(B::conv2d(x, weight, Some(bias), options))]
+}
+
+/// Dilation 2 on both axes, with padding on both sides of one axis and one
+/// side of the other, and a stride of 2 on the width only.
+fn conv2d_dilated<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(tensor([2, 2, 11, 9], 36), d);
+    let weight = B::float_from_data(tensor([3, 2, 3, 2], 37), d);
+    let bias = B::float_from_data(tensor([3], 38), d);
+    let options = conv_options([1, 2], [(1, 1), (0, 1)], [2, 2]);
+    vec![float::<B>(B::conv2d(x, weight, Some(bias), options))]
+}
+
+/// The input gradient of the padded, strided case (same geometry).
+fn conv2d_x_backward<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(tensor([2, 3, 9, 8], 39), d);
+    let weight = B::float_from_data(tensor([4, 3, 3, 3], 40), d);
+    let grad = B::float_from_data(tensor([2, 4, 4, 4], 41), d);
+    let options = conv_options([2, 2], [(1, 0), (0, 2)], [1, 1]);
+    vec![float::<B>(B::conv2d_x_backward(x, weight, grad, options))]
+}
+
+/// The input gradient of the dilated case: the windows overlap and the
+/// padding is cropped on both sides.
+fn conv2d_x_backward_dilated<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(tensor([2, 2, 11, 9], 42), d);
+    let weight = B::float_from_data(tensor([3, 2, 3, 2], 43), d);
+    let grad = B::float_from_data(tensor([2, 3, 9, 4], 44), d);
+    let options = conv_options([1, 2], [(1, 1), (0, 1)], [2, 2]);
+    vec![float::<B>(B::conv2d_x_backward(x, weight, grad, options))]
+}
+
+/// The weight gradient of the padded, strided case.
+fn conv2d_weight_backward<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(tensor([2, 3, 9, 8], 45), d);
+    let weight = B::float_from_data(tensor([4, 3, 3, 3], 46), d);
+    let grad = B::float_from_data(tensor([2, 4, 4, 4], 47), d);
+    let options = conv_options([2, 2], [(1, 0), (0, 2)], [1, 1]);
+    vec![float::<B>(B::conv2d_weight_backward(x, weight, grad, options))]
+}
+
+/// The weight gradient of the dilated case.
+fn conv2d_weight_backward_dilated<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(tensor([2, 2, 11, 9], 48), d);
+    let weight = B::float_from_data(tensor([3, 2, 3, 2], 49), d);
+    let grad = B::float_from_data(tensor([2, 3, 9, 4], 50), d);
+    let options = conv_options([1, 2], [(1, 1), (0, 1)], [2, 2]);
+    vec![float::<B>(B::conv2d_weight_backward(x, weight, grad, options))]
+}
+
+/// The bias gradient: the sum of the output gradient over the batch and
+/// the spatial dimensions (the input is only read for its shape).
+fn conv2d_bias_backward<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(tensor([2, 3, 9, 8], 51), d);
+    let bias = B::float_from_data(tensor([4], 52), d);
+    let grad = B::float_from_data(tensor([2, 4, 4, 4], 53), d);
+    vec![float::<B>(B::conv2d_bias_backward(x, bias, grad))]
 }
