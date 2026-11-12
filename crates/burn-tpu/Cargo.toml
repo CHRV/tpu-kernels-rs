@@ -20,6 +20,7 @@ tpu-runtime.workspace = true
 tpu-types.workspace = true
 
 [dev-dependencies]
+burn-autodiff.workspace = true
 burn-flex.workspace = true
 burn-remote.workspace = true
 # `BackendIr` for the router, which `burn_server` serves.

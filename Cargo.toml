@@ -35,6 +35,7 @@ tpu-transformer-kernels = { path = "crates/tpu-transformer-kernels" }
 base64 = "0.22"
 # Burn changes its backend API between releases: keep these on one exact version.
 burn-backend = { version = "=0.22.1", default-features = false, features = ["std"] }
+burn-autodiff = { version = "=0.22.1" }
 burn-flex = { version = "=0.22.1" }
 burn-ir = { version = "=0.22.1" }
 burn-remote = { version = "=0.22.1", default-features = false, features = ["server", "websocket"] }
