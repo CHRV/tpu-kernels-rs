@@ -1,11 +1,11 @@
 //! Cases of `src/lower/module.rs`.
 
 use burn_backend::{
-    Backend, TensorData,
+    Backend, IntDType, TensorData,
     ops::{AttentionModuleOptions, ConvOptions},
 };
 
-use crate::{float, matrix};
+use crate::{float, int, matrix};
 
 case_list!(
     linear,
@@ -26,7 +26,115 @@ case_list!(
     // Sums of 72 products of up to 4 in magnitude.
     conv2d_weight_backward_dilated = 1e-4,
     conv2d_bias_backward,
+    max_pool_2x2,
+    max_pool_3x3,
+    max_pool_ceil,
+    max_pool_dilated,
+    max_pool_plain,
+    max_pool_backward_2x2,
+    max_pool_backward_3x3,
+    max_pool_backward_ceil,
+    max_pool_backward_dilated,
 );
+
+/// A window of max pooling: kernel, stride, padding and dilation.
+type Window = ([usize; 2], [usize; 2], [usize; 2], [usize; 2]);
+
+/// A float tensor of `shape` whose values are multiples of a half, so that
+/// windows hold ties: the first maximum of a window must win.
+fn tied<const N: usize>(shape: [usize; N], seed: u32) -> TensorData {
+    let count: usize = shape.iter().product();
+    let values: Vec<f32> = matrix(count, 1, seed)
+        .try_into_vec::<f32>()
+        .expect("float values")
+        .into_iter()
+        .map(|v| (v * 2.0).round() / 2.0)
+        .collect();
+    TensorData::new(values, shape)
+}
+
+/// Max pooling of `x` with `window` and ceil mode: the values and the
+/// indices (`i64`).
+fn pool<B: Backend>(
+    x: B::FloatTensorPrimitive,
+    window: Window,
+    ceil_mode: bool,
+) -> (B::FloatTensorPrimitive, B::IntTensorPrimitive) {
+    let (kernel, stride, padding, dilation) = window;
+    let pooled =
+        B::max_pool2d_with_indices(x, kernel, stride, padding, dilation, ceil_mode, IntDType::I64);
+    (pooled.output, pooled.indices)
+}
+
+fn max_pool_2x2<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    // MNIST's pooling: 2x2 windows, stride 2.
+    let x = B::float_from_data(tied([2, 3, 6, 6], 30), d);
+    let (values, indices) = pool::<B>(x, ([2, 2], [2, 2], [0, 0], [1, 1]), false);
+    vec![float::<B>(values), int::<B>(indices)]
+}
+
+fn max_pool_3x3<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    // Overlapping windows with padding: the padding never wins.
+    let x = B::float_from_data(tied([2, 3, 7, 8], 33), d);
+    let (values, indices) = pool::<B>(x, ([3, 3], [1, 1], [1, 1], [1, 1]), false);
+    vec![float::<B>(values), int::<B>(indices)]
+}
+
+fn max_pool_ceil<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    // Ceil mode: 8 to 5, the last window reaching past the input.
+    let x = B::float_from_data(tied([2, 3, 8, 8], 36), d);
+    let (values, indices) = pool::<B>(x, ([3, 3], [2, 2], [1, 1], [1, 1]), true);
+    vec![float::<B>(values), int::<B>(indices)]
+}
+
+fn max_pool_dilated<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    // Dilation 2: the window's taps are two apart, padding among them.
+    let x = B::float_from_data(tied([2, 3, 7, 8], 39), d);
+    let (values, indices) = pool::<B>(x, ([3, 3], [1, 1], [1, 1], [2, 2]), true);
+    vec![float::<B>(values), int::<B>(indices)]
+}
+
+fn max_pool_plain<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(tied([2, 3, 8, 8], 42), d);
+    let values = B::max_pool2d(x, [3, 3], [2, 2], [1, 1], [1, 1], true);
+    vec![float::<B>(values)]
+}
+
+/// The gradient of max pooling of an input of `x_shape`: the output gradient
+/// placed at the indices the forward pass chose, summed where windows overlap.
+fn backward<B: Backend>(
+    x_shape: [usize; 2],
+    grad_shape: [usize; 4],
+    window: Window,
+    ceil_mode: bool,
+    seeds: (u32, u32),
+    d: &B::Device,
+) -> Vec<TensorData> {
+    let (kernel, stride, padding, dilation) = window;
+    let x = B::float_from_data(tied([2, 3, x_shape[0], x_shape[1]], seeds.0), d);
+    let grad = B::float_from_data(tensor(grad_shape, seeds.1), d);
+    let (_, indices) = pool::<B>(x.clone(), window, ceil_mode);
+    let x_grad = B::max_pool2d_with_indices_backward(
+        x, kernel, stride, padding, dilation, ceil_mode, grad, indices,
+    );
+    vec![float::<B>(x_grad.x_grad)]
+}
+
+fn max_pool_backward_2x2<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    backward::<B>([6, 6], [2, 3, 3, 3], ([2, 2], [2, 2], [0, 0], [1, 1]), false, (43, 44), d)
+}
+
+fn max_pool_backward_3x3<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    backward::<B>([7, 8], [2, 3, 7, 8], ([3, 3], [1, 1], [1, 1], [1, 1]), false, (45, 46), d)
+}
+
+fn max_pool_backward_ceil<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    backward::<B>([8, 8], [2, 3, 5, 5], ([3, 3], [2, 2], [1, 1], [1, 1]), true, (47, 48), d)
+}
+
+fn max_pool_backward_dilated<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    backward::<B>([7, 8], [2, 3, 5, 6], ([3, 3], [1, 1], [1, 1], [2, 2]), true, (49, 50), d)
+}
 
 /// A float tensor of `shape` with the values of [`matrix`].
 fn tensor<const N: usize>(shape: [usize; N], seed: u32) -> TensorData {
