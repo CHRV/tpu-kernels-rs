@@ -12,6 +12,7 @@ use burn_router::{Graph, MultiBackendBridge, RouterChannel, RouterClient, Router
 use burn_std::future::DynFut;
 
 use crate::engine::{self, BufferId, Engine};
+use crate::schedule::Pending;
 use crate::{Error, TpuDevice, dtype, lock, trace};
 
 /// Ids of tensors, unique in the process (router tensors of every client).
@@ -99,8 +100,8 @@ pub(crate) struct Stored {
 /// tensors.
 #[derive(Debug, Default)]
 pub(crate) struct State {
-    /// Operations registered since the last run, in order.
-    pub(crate) pending: Vec<OperationIr>,
+    /// Operations registered and not run yet, in order.
+    pub(crate) pending: Vec<Pending>,
     /// Values of the tensors that have one.
     pub(crate) stored: HashMap<TensorId, Stored>,
     /// Why tensors have no value: their program failed.
@@ -154,19 +155,19 @@ impl TpuClient {
         opened.clone().map_err(Error::Engine)
     }
 
-    /// Runs the waiting operations.
-    fn run_pending(&self) -> Result<(), Error> {
+    /// Runs the waiting operations, or only those `target` depends on.
+    fn run_pending(&self, target: Option<TensorId>) -> Result<(), Error> {
         let mut state = lock(&self.inner.state);
         if state.pending.is_empty() {
             return Ok(());
         }
         let engine = self.engine()?;
-        trace::run(&mut state, engine.as_ref())
+        trace::run(&mut state, engine.as_ref(), target)
     }
 
     /// The value of `tensor`, after running what it waits for.
     fn read(&self, tensor: &TensorIr) -> Result<TensorData, Error> {
-        self.run_pending()?;
+        self.run_pending(Some(tensor.id))?;
         let state = lock(&self.inner.state);
         let id = state.resolve(tensor.id);
         if let Some(reason) = state.failed.get(&id) {
@@ -196,7 +197,7 @@ impl RouterClient for TpuClient {
     type Device = TpuDevice;
 
     fn register_op(&self, op: OperationIr) {
-        lock(&self.inner.state).pending.push(op);
+        lock(&self.inner.state).pending.push(Pending::new(op));
     }
 
     fn read_tensor_async(&self, tensor: TensorIr) -> DynFut<Result<TensorData, ExecutionError>> {
@@ -205,12 +206,12 @@ impl RouterClient for TpuClient {
     }
 
     fn sync(&self) -> Result<(), ExecutionError> {
-        self.run_pending().map_err(execution)
+        self.run_pending(None).map_err(execution)
     }
 
     fn flush(&self) {
         // Errors surface at the next read or sync, which runs nothing new.
-        let _ = self.run_pending();
+        let _ = self.run_pending(None);
     }
 
     fn create_empty_handle(&self) -> TensorId {
@@ -250,7 +251,7 @@ impl RouterClient for TpuClient {
         let bound = graph.bind(bindings);
         let mut state = lock(&self.inner.state);
         state.graphs.insert(graph_id, graph);
-        state.pending.extend(bound.operations);
+        state.pending.extend(bound.operations.into_iter().map(Pending::new));
     }
 
     fn execute_graph(&self, graph_id: GraphId, bindings: GraphBindings) {
@@ -259,7 +260,7 @@ impl RouterClient for TpuClient {
         let Some(graph) = state.graphs.get(&graph_id).cloned() else {
             panic!("burn-tpu: graph {graph_id:?} was not registered");
         };
-        state.pending.extend(graph.bind(bindings).operations);
+        state.pending.extend(graph.bind(bindings).operations.into_iter().map(Pending::new));
     }
 
     fn register_alias(&self, new_id: TensorId, src_id: TensorId) {

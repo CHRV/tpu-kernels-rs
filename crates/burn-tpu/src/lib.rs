@@ -35,6 +35,7 @@ mod engine;
 mod kernels;
 mod lower;
 mod operands;
+mod schedule;
 mod trace;
 
 pub use client::{TpuBridge, TpuChannel, TpuClient};

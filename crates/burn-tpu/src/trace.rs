@@ -1,4 +1,5 @@
-//! Running the operations a client has collected: they become one program
+//! Running the operations a client has collected (those a read needs, in
+//! canonical order: [`crate::schedule`]): they become one program
 //! ([`crate::lower`]), whose arguments are the tensors they read that have a
 //! value, and whose results are the tensors they compute that are still
 //! alive; then the tensors they dropped are freed. An operation that cannot
@@ -20,6 +21,7 @@ use crate::client::{Place, State, Stored};
 use crate::engine::{BufferId, Engine, Program, note_stand_in};
 use crate::lower::{self, Lowering};
 use crate::operands::Operands;
+use crate::schedule;
 use crate::{Error, dtype};
 
 /// Replaces aliases by the tensors they stand for.
@@ -31,12 +33,26 @@ impl IrVisitorMut for Resolve<'_> {
     }
 }
 
-/// Runs `state.pending` on `engine`.
-pub(crate) fn run(state: &mut State, engine: &dyn Engine) -> Result<(), Error> {
-    let mut operations = std::mem::take(&mut state.pending);
-    for op in &mut operations {
-        op.visit_mut(&mut Resolve(state));
+/// Runs `state.pending` on `engine`: all of it, or only what `target`
+/// depends on, the rest waiting for a later run.
+pub(crate) fn run(
+    state: &mut State,
+    engine: &dyn Engine,
+    target: Option<TensorId>,
+) -> Result<(), Error> {
+    let mut pending = std::mem::take(&mut state.pending);
+    for entry in &mut pending {
+        entry.op.visit_mut(&mut Resolve(state));
     }
+    let now = match target {
+        Some(target) => {
+            let (now, later) = schedule::split(pending, &[state.resolve(target)]);
+            state.pending = later;
+            now
+        }
+        None => pending,
+    };
+    let mut operations = schedule::canonical(now);
     let dropped: HashSet<TensorId> = operations
         .iter()
         .filter_map(|op| match op {
