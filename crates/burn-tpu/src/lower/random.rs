@@ -153,7 +153,8 @@ fn int_draw<'c>(
     key: Tile<'c, 2, Float>,
 ) -> Tile<'c, 2, UInt> {
     match distribution {
-        Distribution::Default => bits(index, key, 0),
+        // `int` refuses normal integers before building a kernel.
+        Distribution::Default | Distribution::Normal(..) => bits(index, key, 0),
         Distribution::Uniform(low, high) => {
             // `low + bits mod (high - low)`, in wrapping 32-bit arithmetic:
             // the modulo biases the draws by less than `width / 2^32`.
@@ -166,7 +167,6 @@ fn int_draw<'c>(
             let u = uniform(index, key, 0);
             u.lt(u.splat(p)).to_uint()
         }
-        Distribution::Normal(..) => unreachable!("refused by `int`"),
     }
 }
 
