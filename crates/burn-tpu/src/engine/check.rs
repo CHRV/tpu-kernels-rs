@@ -10,21 +10,23 @@ use tpu_types::HostArray;
 use super::{BufferId, Engine, Program};
 use crate::{Error, lock};
 
-/// The most programs a thread keeps for [`take_checked_programs`]: a long
-/// run that never takes them (a server, a training loop) keeps the last
-/// ones only.
-const KEPT: usize = 1024;
+/// The most text a thread keeps for [`take_checked_programs`]: a long run
+/// that never takes its programs (a server, a training loop) keeps the last
+/// ones only, which a model's programs, of megabytes each, would otherwise
+/// fill the memory with.
+const KEPT: usize = 256 << 20;
 
 thread_local! {
     /// Programs this thread had a [`Check`] engine run since the last
-    /// [`take_checked_programs`], at most [`KEPT`]: the engine runs on the
+    /// [`take_checked_programs`], at most [`KEPT`] bytes: the engine runs on the
     /// thread that reads or syncs, so tests running side by side keep their
     /// own.
     static PROGRAMS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The StableHLO modules the [`crate::TpuDevice::Check`] device was asked
-/// to run, on this thread, since the last call, in order (the last 1024).
+/// to run, on this thread, since the last call, in order (the last 256 MiB
+/// of them).
 pub fn take_checked_programs() -> Vec<String> {
     PROGRAMS.with(|programs| std::mem::take(&mut *programs.borrow_mut()))
 }
@@ -92,10 +94,11 @@ impl Engine for Check {
         }
         PROGRAMS.with(|programs| {
             let mut programs = programs.borrow_mut();
-            if programs.len() == KEPT {
-                programs.remove(0);
-            }
             programs.push(program.text.clone());
+            let mut kept: usize = programs.iter().map(String::len).sum();
+            while kept > KEPT && programs.len() > 1 {
+                kept -= programs.remove(0).len();
+            }
         });
         program
             .outputs
