@@ -1,12 +1,13 @@
 //! Neural-network modules (`ModuleOperationIr`): linear layers, layer
-//! normalization and attention. Convolutions, pooling, interpolation,
-//! embeddings and the rest stay unsupported.
+//! normalization and attention; max pooling is in `pool`. Convolutions,
+//! interpolation, embeddings and the rest stay unsupported.
 
 use burn_ir::{AttentionOpIr, LayerNormOpIr, ModuleOperationIr as Op, TensorIr};
 use tpu_kiln::{Float, FloatDType, Tile};
 use tpu_types::{DType, TensorSpec};
 
 use super::activation::softmax;
+use super::pool;
 use super::{Lowering, dims, key, scalar, unsupported};
 use crate::Error;
 use crate::kernels::{self, Combine};
@@ -19,6 +20,9 @@ pub(crate) fn lower(cx: &mut Lowering, op: &Op) -> Result<(), Error> {
         Op::LinearBiasBackward(op) => linear_bias_backward(cx, &op.output_grad, &op.out),
         Op::LayerNorm(op) => layer_norm(cx, op),
         Op::Attention(op) => attention(cx, op),
+        Op::MaxPool2d(op) => pool::max_pool2d(cx, op),
+        Op::MaxPool2dWithIndices(op) => pool::max_pool2d_with_indices(cx, op),
+        Op::MaxPool2dWithIndicesBackward(op) => pool::max_pool2d_with_indices_backward(cx, op),
         _ => Err(unsupported(op)),
     }
 }

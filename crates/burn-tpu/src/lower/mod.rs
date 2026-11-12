@@ -18,6 +18,7 @@ mod float;
 mod int;
 mod module;
 mod numeric;
+mod pool;
 
 use std::collections::HashMap;
 
