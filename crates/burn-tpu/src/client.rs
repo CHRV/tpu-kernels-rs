@@ -2,12 +2,12 @@
 //! [`OperationIr`] and wait until a tensor is read (or the device synced);
 //! then the waiting ones run as one program ([`crate::trace`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use burn_backend::{DType, DTypeUsage, DTypeUsageSet, ExecutionError, Shape, TensorData};
-use burn_ir::{GraphBindings, GraphId, OperationIr, TensorId, TensorIr};
+use burn_ir::{GraphBindings, GraphId, OperationIr, TensorId, TensorIr, TensorStatus};
 use burn_router::{Graph, MultiBackendBridge, RouterChannel, RouterClient, RouterTensor};
 use burn_std::future::DynFut;
 
@@ -107,6 +107,10 @@ pub(crate) struct State {
     pub(crate) stored: HashMap<TensorId, Stored>,
     /// Why tensors have no value: their program failed.
     pub(crate) failed: HashMap<TensorId, String>,
+    /// Tensors whose last use ran (a drop, a `ReadWrite` read) that an
+    /// operation of another stream still waiting reads: they are freed once
+    /// it has run ([`crate::schedule`]).
+    pub(crate) dead: HashSet<TensorId>,
     /// Tensors that stand for others (fusion aliases).
     pub(crate) aliases: HashMap<TensorId, TensorId>,
     /// Graphs registered by `register_and_execute_graph`.
@@ -171,22 +175,31 @@ impl TpuClient {
         self.run_pending(Some(tensor.id))?;
         let state = lock(&self.inner.state);
         let id = state.resolve(tensor.id);
-        if let Some(reason) = state.failed.get(&id) {
-            return Err(Error::Failed(reason.clone()));
-        }
-        let stored = state
-            .stored
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| Error::Engine(format!("tensor {id} has no value")))?;
+        let value = match state.failed.get(&id) {
+            Some(reason) => Err(Error::Failed(reason.clone())),
+            None => state
+                .stored
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| Error::Engine(format!("tensor {id} has no value"))),
+        };
         drop(state);
-        match stored.place {
+        let data = value.and_then(|stored| match stored.place {
             Place::Host(data) => Ok(data),
             Place::Engine(buffer) => {
                 let array = self.engine()?.download(buffer)?;
                 dtype::from_host(array, stored.shape, stored.dtype)
             }
+        });
+        // A read that consumes the tensor (`ReadWrite`: `into_data`) is its
+        // last use, which no `Drop` follows.
+        if tensor.status == TensorStatus::ReadWrite {
+            let mut state = lock(&self.inner.state);
+            state.dead.insert(id);
+            let freeable = trace::freeable(&mut state);
+            trace::free(&mut state, self.engine()?.as_ref(), freeable);
         }
+        data
     }
 }
 

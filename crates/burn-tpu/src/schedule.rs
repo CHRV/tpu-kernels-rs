@@ -4,8 +4,14 @@
 //! data loader's threads building the next batches, a thread computing
 //! metrics. Their operations interleave differently at every step, and a
 //! run that took them as they came would be a new program each time
-//! ([`crate::cache`]). So a read runs only what the tensor read depends on
-//! ([`split`]): the batch a loader is still building waits. And a run's
+//! ([`crate::cache`]). So a read runs the operations of its own stream and,
+//! of the other streams, what they and the tensor read depend on, each
+//! stream in its order ([`split`]): the batch a loader's thread is still
+//! building waits. The reading stream's operations all run, even those
+//! nothing reads yet (a batch norm's running statistics, updated at each step
+//! and read only at the end), else they would wait forever and keep their
+//! tensors. A tensor whose last use ran while another stream's operation
+//! that reads it waits is freed after that one (`State::dead`). And a run's
 //! operations are put in an order that does not depend on how the streams
 //! interleaved ([`canonical`]): each stream's operations keep their order,
 //! the streams go by their number, and an operation still comes after those
@@ -36,33 +42,46 @@ impl Pending {
     }
 }
 
-/// The operations of `pending` that computing `targets` takes, and the
-/// others, each in their order. A drop goes with the first unless an
-/// operation of the others reads its tensor; uploads go with the operations
-/// that read them.
-pub(crate) fn split(pending: Vec<Pending>, targets: &[TensorId]) -> (Vec<Pending>, Vec<Pending>) {
-    let mut wanted: HashSet<TensorId> = targets.iter().copied().collect();
-    let mut taken = vec![false; pending.len()];
-    for (index, entry) in pending.iter().enumerate().rev() {
-        if matches!(entry.op, OperationIr::Drop(_)) {
-            continue;
+/// The operations of `pending` that a read of `targets` on `stream` runs,
+/// and the others, each in their order. Each stream's operations run in
+/// order, as in Burn's other backends: those of `stream` all, those of
+/// another stream up to the last one that a target or an operation run
+/// depends on (a stream's prefix, as `burn-fusion` drains the stream that
+/// produced a tensor another stream reads).
+pub(crate) fn split(
+    pending: Vec<Pending>,
+    targets: &[TensorId],
+    stream: u64,
+) -> (Vec<Pending>, Vec<Pending>) {
+    // The last position each stream runs to, inclusive.
+    let mut until: HashMap<u64, usize> = HashMap::new();
+    if let Some(last) = pending.iter().rposition(|entry| entry.stream == stream) {
+        until.insert(stream, last);
+    }
+    let runs = |until: &HashMap<u64, usize>, index: usize, entry: &Pending| {
+        until.get(&entry.stream).is_some_and(|&last| index <= last)
+    };
+    loop {
+        let wanted: HashSet<TensorId> = pending
+            .iter()
+            .enumerate()
+            .filter(|&(index, entry)| runs(&until, index, entry))
+            .flat_map(|(_, entry)| entry.op.inputs().map(|t| t.id))
+            .chain(targets.iter().copied())
+            .collect();
+        let mut grew = false;
+        for (index, entry) in pending.iter().enumerate() {
+            if !runs(&until, index, entry) && entry.op.outputs().any(|t| wanted.contains(&t.id)) {
+                until.insert(entry.stream, index);
+                grew = true;
+            }
         }
-        if entry.op.outputs().any(|t| wanted.contains(&t.id)) {
-            taken[index] = true;
-            wanted.extend(entry.op.inputs().map(|t| t.id));
+        if !grew {
+            break;
         }
     }
-    let read_later: HashSet<TensorId> = pending
-        .iter()
-        .zip(&taken)
-        .filter(|(entry, taken)| !**taken && !matches!(entry.op, OperationIr::Drop(_)))
-        .flat_map(|(entry, _)| entry.op.inputs().chain(entry.op.outputs()).map(|t| t.id))
-        .collect();
-    for (entry, taken) in pending.iter().zip(&mut taken) {
-        if let OperationIr::Drop(tensor) = &entry.op {
-            *taken = !read_later.contains(&tensor.id);
-        }
-    }
+    let taken: Vec<bool> =
+        pending.iter().enumerate().map(|(index, entry)| runs(&until, index, entry)).collect();
     let (now, later): (Vec<_>, Vec<_>) =
         pending.into_iter().zip(taken).partition(|(_, taken)| *taken);
     (now.into_iter().map(|(p, _)| p).collect(), later.into_iter().map(|(p, _)| p).collect())
@@ -165,11 +184,12 @@ mod tests {
     }
 
     #[test]
-    fn a_read_runs_only_what_it_needs() {
+    fn a_read_leaves_other_streams_waiting() {
         let device = TpuDevice::Check(102);
         let x = Tpu::float_from_data(TensorData::from([1.0f32, 2.0]), &device);
         let needed = Tpu::float_exp(x.clone());
-        let _waiting = Tpu::float_log(x);
+        let other = StreamId { value: (1 << 40) + 2 };
+        let _waiting = other.executes(|| Tpu::float_log(x));
         take_checked_programs();
         ready(Tpu::float_into_data(needed)).expect("read");
         let programs = take_checked_programs();

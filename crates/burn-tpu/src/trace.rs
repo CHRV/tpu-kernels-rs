@@ -13,7 +13,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use burn_ir::{IrVisitorMut, OperationIr, TensorId, TensorIr};
+use burn_ir::{IrVisitorMut, OperationIr, TensorId, TensorIr, TensorStatus};
+use burn_std::id::StreamId;
 use tpu_types::{DType, HostArray, TensorSpec};
 
 use crate::cache::{self, Entry, Run};
@@ -33,8 +34,9 @@ impl IrVisitorMut for Resolve<'_> {
     }
 }
 
-/// Runs `state.pending` on `engine`: all of it, or only what `target`
-/// depends on, the rest waiting for a later run.
+/// Runs `state.pending` on `engine`: all of it, or what a read of `target`
+/// on the current stream runs ([`schedule::split`]), the rest waiting for a
+/// later run.
 pub(crate) fn run(
     state: &mut State,
     engine: &dyn Engine,
@@ -46,20 +48,28 @@ pub(crate) fn run(
     }
     let now = match target {
         Some(target) => {
-            let (now, later) = schedule::split(pending, &[state.resolve(target)]);
+            let stream = StreamId::current().value;
+            let (now, later) = schedule::split(pending, &[state.resolve(target)], stream);
             state.pending = later;
             now
         }
         None => pending,
     };
     let mut operations = schedule::canonical(now);
-    let dropped: HashSet<TensorId> = operations
-        .iter()
-        .filter_map(|op| match op {
-            OperationIr::Drop(tensor) => Some(tensor.id),
-            _ => None,
-        })
-        .collect();
+    // The tensors whose last use these operations are: those they drop, and
+    // those they read for the last time (`ReadWrite`), which no `Drop`
+    // follows (Burn's `HandleContainer` frees them at that read too).
+    for op in &operations {
+        match op {
+            OperationIr::Drop(tensor) => {
+                state.dead.insert(tensor.id);
+            }
+            _ => state
+                .dead
+                .extend(op.inputs().filter(|t| t.status == TensorStatus::ReadWrite).map(|t| t.id)),
+        }
+    }
+    let dropped = freeable(state);
     let operands = Operands::of(&mut operations, &mut state.keys);
     let result = execute(state, engine, &operations, &operands, &dropped);
     if let Err(error) = &result {
@@ -69,13 +79,33 @@ pub(crate) fn run(
             fail(state, op, &reason);
         }
     }
-    for id in dropped {
+    free(state, engine, dropped);
+    result
+}
+
+/// The dead tensors (`State::dead`) that no waiting operation reads, which
+/// leave `State::dead`: they can be freed. The others stay dead until the
+/// operations that read them have run.
+pub(crate) fn freeable(state: &mut State) -> HashSet<TensorId> {
+    let waited_for: HashSet<TensorId> = state
+        .pending
+        .iter()
+        .flat_map(|entry| entry.op.inputs().chain(entry.op.outputs()).map(|t| t.id))
+        .collect();
+    let (freeable, kept) =
+        std::mem::take(&mut state.dead).into_iter().partition(|id| !waited_for.contains(id));
+    state.dead = kept;
+    freeable
+}
+
+/// Forgets `tensors` and frees their arrays.
+pub(crate) fn free(state: &mut State, engine: &dyn Engine, tensors: HashSet<TensorId>) {
+    for id in tensors {
         state.failed.remove(&id);
         if let Some(Stored { place: Place::Engine(buffer), .. }) = state.stored.remove(&id) {
             engine.free(buffer);
         }
     }
-    result
 }
 
 fn execute(
