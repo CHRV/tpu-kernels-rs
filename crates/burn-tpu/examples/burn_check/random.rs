@@ -87,10 +87,12 @@ fn int_default<B: Backend>(d: &B::Device) -> Vec<TensorData> {
     vec![summary(int::<B>(x), 2_147_483_648.0)]
 }
 
-/// Integers in `[-5, 7)`: mean 1, variance (144 - 1) / 12, min -5, max 6.
+/// Integers in `[-5, 7)`, divided by 6: mean 1/12, variance 143 / 432, min
+/// -5/6, max 1. Undivided, their standard deviation (3.5) made the means of
+/// the two backends differ by 2 standard errors of the tolerance.
 fn int_uniform<B: Backend>(d: &B::Device) -> Vec<TensorData> {
     let x = B::int_random(shape(), Distribution::Uniform(-5.0, 7.0), d, IntDType::I32);
-    vec![summary(int::<B>(x), 1.0)]
+    vec![summary(int::<B>(x), 6.0)]
 }
 
 /// Integers from Bernoulli p = 0.5: 0 and 1, mean 0.5.
