@@ -21,6 +21,7 @@ mod int;
 mod module;
 mod numeric;
 mod pool;
+mod random;
 
 use std::collections::HashMap;
 

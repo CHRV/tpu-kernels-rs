@@ -6,7 +6,9 @@ use burn_ir::{NumericOperationIr as Op, PadModeIr, TensorIr};
 use tpu_hlo::Value;
 use tpu_kiln::{Arith, Float, Int, Signed, Tile, UInt};
 
-use super::{Class, Lowering, all_axes, arith, class, compare, dims, key, scalar, unsupported};
+use super::{
+    Class, Lowering, all_axes, arith, class, compare, dims, key, random, scalar, unsupported,
+};
 use crate::Error;
 use crate::kernels::{Combine, Reducible};
 
@@ -184,6 +186,7 @@ pub(crate) fn lower(cx: &mut Lowering, dtype: DType, op: &Op) -> Result<(), Erro
                 _ => Err(Error::Unsupported(format!("integer power {p} of {dtype:?} tensors"))),
             }
         }
+        Op::IntRandom(op) => random::int(cx, op),
         _ => Err(unsupported(op)),
     }
 }
