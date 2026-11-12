@@ -21,6 +21,9 @@ tpu-types.workspace = true
 
 [dev-dependencies]
 burn-flex.workspace = true
+burn-remote.workspace = true
+# `BackendIr` for the router, which `burn_server` serves.
+burn-router = { workspace = true, features = ["fusion"] }
 
 [lints]
 workspace = true

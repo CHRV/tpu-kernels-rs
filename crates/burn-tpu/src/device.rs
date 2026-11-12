@@ -23,6 +23,11 @@ pub enum TpuDevice {
     /// For tests of the lowering without a TPU. Each number is a device of
     /// its own, with its own client: tests running side by side each take
     /// one, so that one test's sync does not run another's operations.
+    ///
+    /// With `BURN_TPU_CHECK_STAND_INS=1`, an operation the backend does not
+    /// have yet gives zeros too, instead of an error, and its name is printed
+    /// once on stderr: a whole model or training loop then runs through,
+    /// listing everything it lacks.
     Check(u16),
 }
 

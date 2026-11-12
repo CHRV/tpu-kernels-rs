@@ -10,6 +10,7 @@ use tpu_types::{HostArray, TensorSpec};
 
 use crate::{Error, TpuDevice};
 
+pub(crate) use check::note_stand_in;
 pub use check::take_checked_programs;
 
 /// An array an [`Engine`] holds, until [`Engine::free`].
@@ -56,12 +57,19 @@ pub(crate) trait Engine: Send + Sync {
     /// Runs `program` on `inputs` (one array per argument, which stay
     /// valid) and keeps its results, returned in order.
     fn run(&self, program: &Arc<Program>, inputs: &[BufferId]) -> Result<Vec<BufferId>, Error>;
+    /// Whether operations the backend does not have give zeros instead of an
+    /// error (`BURN_TPU_CHECK_STAND_INS`, check devices only).
+    fn stands_in(&self) -> bool {
+        false
+    }
 }
 
 /// The engine of `device`.
 pub(crate) fn open(device: TpuDevice) -> Result<Arc<dyn Engine>, Error> {
     Ok(match device {
         TpuDevice::Tpu(core) => Arc::new(pjrt::Pjrt::start(usize::from(core))?),
-        TpuDevice::Check(_) => Arc::new(check::Check::default()),
+        TpuDevice::Check(_) => Arc::new(check::Check::new(
+            std::env::var_os("BURN_TPU_CHECK_STAND_INS").is_some_and(|v| v == "1"),
+        )),
     })
 }

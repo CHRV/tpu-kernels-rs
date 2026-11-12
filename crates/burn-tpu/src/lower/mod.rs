@@ -299,6 +299,18 @@ impl Lowering {
         let value = self.input(input)?;
         self.output(out, value)
     }
+
+    /// Zeros for each result of `op` that has no value yet: what a check
+    /// device's stand-in for an operation it cannot lower computes.
+    pub(crate) fn zeros_for(&mut self, op: &OperationIr) -> Result<(), Error> {
+        for out in op.outputs() {
+            if !self.values.contains_key(&out.id) {
+                let zeros = self.g.constant(dtype::spec(&out.shape, out.dtype)?, 0.0)?;
+                self.output(out, zeros)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Adds `op` to the program. `Init` and `Drop` are the tracer's business

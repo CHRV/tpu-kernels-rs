@@ -16,7 +16,7 @@ use burn_ir::{IrVisitorMut, OperationIr, TensorId, TensorIr};
 
 use crate::cache::{self, Entry, Run};
 use crate::client::{Place, State, Stored};
-use crate::engine::{BufferId, Engine, Program};
+use crate::engine::{BufferId, Engine, Program, note_stand_in};
 use crate::lower::{self, Lowering};
 use crate::{Error, dtype};
 
@@ -84,6 +84,13 @@ fn execute(
             Some(reason) => reason,
             None => match lower::lower(&mut cx, op) {
                 Ok(()) => continue,
+                Err(Error::Unsupported(what)) if engine.stands_in() => {
+                    note_stand_in(&what);
+                    cx.zeros_for(op)?;
+                    // Not kept: the cache is shared with TPU devices.
+                    run = None;
+                    continue;
+                }
                 Err(error) => error.to_string(),
             },
         };

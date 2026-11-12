@@ -37,6 +37,7 @@ base64 = "0.22"
 burn-backend = { version = "=0.22.1", default-features = false, features = ["std"] }
 burn-flex = { version = "=0.22.1" }
 burn-ir = { version = "=0.22.1" }
+burn-remote = { version = "=0.22.1", default-features = false, features = ["server", "websocket"] }
 burn-router = { version = "=0.22.1" }
 burn-std = { version = "=0.22.1" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
