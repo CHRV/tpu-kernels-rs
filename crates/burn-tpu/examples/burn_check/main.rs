@@ -67,6 +67,12 @@ pub(crate) const TRANSCENDENTAL: f64 = 2e-4;
 /// products of many factors), whose error grows with the exponent.
 pub(crate) const POWER: f64 = 1e-3;
 
+/// Tolerance of statistics of random draws (`random.rs`): the two backends
+/// draw different numbers, so their means and variances over 4096 draws
+/// differ by a few standard errors (0.02 to 0.1 in these cases), and the
+/// tolerance is `0.1` relative to the magnitude plus `0.1` absolute.
+pub(crate) const RANDOM: f64 = 0.1;
+
 /// The cases of the functions named, each generic over the backend:
 /// `fn name<B: Backend>(device: &B::Device) -> Vec<TensorData>`, with
 /// `name = tolerance` for float results less exact than [`EXACT`].
@@ -91,6 +97,7 @@ mod int;
 mod logic;
 mod module;
 mod numeric;
+mod random;
 
 fn cases() -> Vec<Case> {
     [
@@ -101,6 +108,7 @@ fn cases() -> Vec<Case> {
         logic::cases(),
         activation::cases(),
         module::cases(),
+        random::cases(),
     ]
     .concat()
 }
