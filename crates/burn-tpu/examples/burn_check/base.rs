@@ -247,6 +247,7 @@ fn gather_scatter<B: Backend>(d: &B::Device) -> Vec<TensorData> {
     let updates = B::float_from_data(matrix(3, 6, 69), d);
     let updates_columns = B::float_from_data(matrix(4, 3, 70), d);
     let counts = B::int_from_data(ints(&[3, 6], 71), d);
+    let counts_columns = B::int_from_data(ints(&[4, 3], 72), d);
     vec![
         float::<B>(B::float_gather(0, x.clone(), rows.clone())),
         float::<B>(B::float_gather(1, x.clone(), columns)),
@@ -282,13 +283,14 @@ fn gather_scatter<B: Backend>(d: &B::Device) -> Vec<TensorData> {
             updates_columns,
             IndexingUpdateOp::Assign,
         )),
-        int::<B>(B::int_scatter(0, n.clone(), repeated, counts.clone(), IndexingUpdateOp::Add)),
         int::<B>(B::int_scatter(
             0,
-            n,
-            repeated_columns.clone().swap_dims(0, 0),
+            n.clone(),
+            repeated.clone(),
             counts.clone(),
-            IndexingUpdateOp::Assign,
+            IndexingUpdateOp::Add,
         )),
+        int::<B>(B::int_scatter(0, n.clone(), repeated, counts, IndexingUpdateOp::Assign)),
+        int::<B>(B::int_scatter(1, n, repeated_columns, counts_columns, IndexingUpdateOp::Assign)),
     ]
 }
