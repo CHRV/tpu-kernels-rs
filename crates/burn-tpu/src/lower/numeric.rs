@@ -13,18 +13,27 @@ use crate::kernels::{Combine, Reducible};
 pub(crate) fn lower(cx: &mut Lowering, dtype: DType, op: &Op) -> Result<(), Error> {
     match op {
         Op::Add(op) => arith!(cx, dtype, "add", &[&op.lhs, &op.rhs], &op.out, |_, t| t[0] + t[1]),
+        Op::AddScalar(op) if class(dtype) == Class::Float => {
+            cx.scalar_elementwise("add_scalar", &op.lhs, scalar(op.rhs), &op.out, |x, s| x + s)
+        }
         Op::AddScalar(op) => {
             let value = scalar(op.rhs);
             let key = key("add_scalar", &[value]);
             arith!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0] + t[0].splat(value))
         }
         Op::Sub(op) => arith!(cx, dtype, "sub", &[&op.lhs, &op.rhs], &op.out, |_, t| t[0] - t[1]),
+        Op::SubScalar(op) if class(dtype) == Class::Float => {
+            cx.scalar_elementwise("sub_scalar", &op.lhs, scalar(op.rhs), &op.out, |x, s| x - s)
+        }
         Op::SubScalar(op) => {
             let value = scalar(op.rhs);
             let key = key("sub_scalar", &[value]);
             arith!(cx, dtype, &key, &[&op.lhs], &op.out, |_, t| t[0] - t[0].splat(value))
         }
         Op::Mul(op) => arith!(cx, dtype, "mul", &[&op.lhs, &op.rhs], &op.out, |_, t| t[0] * t[1]),
+        Op::MulScalar(op) if class(dtype) == Class::Float => {
+            cx.scalar_elementwise("mul_scalar", &op.lhs, scalar(op.rhs), &op.out, |x, s| x * s)
+        }
         Op::MulScalar(op) => {
             let value = scalar(op.rhs);
             let key = key("mul_scalar", &[value]);
@@ -32,6 +41,9 @@ pub(crate) fn lower(cx: &mut Lowering, dtype: DType, op: &Op) -> Result<(), Erro
         }
         // Integer division truncates toward zero, as Burn's (Rust's) does.
         Op::Div(op) => arith!(cx, dtype, "div", &[&op.lhs, &op.rhs], &op.out, |_, t| t[0] / t[1]),
+        Op::DivScalar(op) if class(dtype) == Class::Float => {
+            cx.scalar_elementwise("div_scalar", &op.lhs, scalar(op.rhs), &op.out, |x, s| x / s)
+        }
         Op::DivScalar(op) => {
             let value = scalar(op.rhs);
             let key = key("div_scalar", &[value]);

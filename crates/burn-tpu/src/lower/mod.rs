@@ -24,8 +24,8 @@ use std::collections::HashMap;
 use burn_backend::DType as BurnDType;
 use burn_ir::{OperationIr, TensorId, TensorIr};
 use tpu_hlo::{Graph, Value};
-use tpu_kiln::{Kx, Tile};
-use tpu_types::DType;
+use tpu_kiln::{Float, Kx, Tile};
+use tpu_types::{DType, TensorSpec};
 
 use crate::kernels::{self, Combine, Compute, Reducible};
 use crate::{Error, dtype};
@@ -58,9 +58,13 @@ pub(crate) fn class(dtype: BurnDType) -> Class {
 
 /// The error of an operation this backend does not lower yet.
 pub(crate) fn unsupported(op: &impl std::fmt::Debug) -> Error {
+    Error::Unsupported(name(op))
+}
+
+/// The name of `op`'s variant (`Gather`, `NumericFloat`).
+pub(crate) fn name(op: &impl std::fmt::Debug) -> String {
     let text = format!("{op:?}");
-    let name = text.split(['(', ' ', '{']).next().unwrap_or("operation").to_owned();
-    Error::Unsupported(name)
+    text.split(['(', ' ', '{']).next().unwrap_or("operation").to_owned()
 }
 
 /// The axes of `tensor`, all of them.
@@ -84,9 +88,71 @@ pub(crate) struct Lowering {
     pub(crate) arguments: Vec<TensorIr>,
     /// Tensors the operations computed, in order.
     pub(crate) defined: Vec<TensorIr>,
+    /// The program's scalar operands ([`crate::operands`]), its first
+    /// argument, if it has any.
+    operands: Option<Value>,
+    /// The position of the scalar operand of the operation being lowered,
+    /// until [`Lowering::take_operand`] takes it.
+    pub(crate) slot: Option<usize>,
 }
 
 impl Lowering {
+    /// A program taking `count` scalar operands, as an `f32[count]` first
+    /// argument when `count` is not zero.
+    pub(crate) fn with_operands(count: usize) -> Self {
+        let mut cx = Self::default();
+        if count > 0 {
+            cx.operands = Some(cx.g.argument(TensorSpec::new(DType::F32, vec![count as i64])));
+        }
+        cx
+    }
+
+    /// The scalar operand of the operation being lowered, as an `f32[1]`
+    /// part of the program's operands; `None` if its scalar is not one
+    /// ([`crate::operands::operand_mut`]), and is then baked in.
+    pub(crate) fn take_operand(&mut self) -> Result<Option<Value>, Error> {
+        let Some(slot) = self.slot.take() else {
+            return Ok(None);
+        };
+        let operands = self
+            .operands
+            .ok_or_else(|| Error::Lowering(format!("scalar operand {slot} of no operands")))?;
+        let at = slot as i64;
+        Ok(Some(self.g.slice(operands, &[at], &[at + 1], &[1])?))
+    }
+
+    /// `out` = `body(x, s)` elementwise, in `f32`, `x` from `input` and `s`
+    /// the scalar `value`: a scalar operand of the program when the
+    /// operation has one, else baked into the kernel. `name` names `body`.
+    pub(crate) fn scalar_elementwise(
+        &mut self,
+        name: &str,
+        input: &TensorIr,
+        value: f64,
+        out: &TensorIr,
+        body: impl for<'c> Fn(Tile<'c, 2, Float>, Tile<'c, 2, Float>) -> Tile<'c, 2, Float>,
+    ) -> Result<(), Error> {
+        let Some(scalar) = self.take_operand()? else {
+            let key = key(name, &[value]);
+            return self.elementwise::<Float, Float>(&key, &[input], out, |_, t| {
+                body(t[0], t[0].splat(value))
+            });
+        };
+        let x = self.input(input)?;
+        let x = self.kernel_operand::<Float>(x)?;
+        let x = self.broadcast(x, &dims(out))?;
+        let out_dtype = dtype::element(out.dtype)?;
+        let result = kernels::map_with::<Float, Float>(
+            &mut self.g,
+            name,
+            &[x],
+            &[scalar],
+            out_dtype,
+            |_, t, s| body(t[0], s[0]),
+        )?;
+        self.output(out, result)
+    }
+
     /// The value of the operand `tensor`: computed by an earlier operation of
     /// the program, or else a new argument, in its storage type (`bf16`,
     /// `i1`...).

@@ -5,9 +5,11 @@
 //! program: the cache gives it back, so the run lowers and prints nothing and
 //! only feeds the program its own arrays ([`crate::trace`]).
 //!
-//! Known limit: scalars are part of the key, because kernels bake their
-//! constants in. A run whose scalar changes at each step (`x + lr` with a new
-//! learning rate) is a new program each time, lowered and printed again.
+//! Scalars are part of the key, because kernels bake their constants in,
+//! except those the program takes as an operand ([`crate::operands`]): the
+//! scalars of float `+`, `-`, `*` and `/`, which a training loop changes at
+//! each step. Another scalar that changes is a new program each time, lowered
+//! and printed again.
 //!
 //! The cache is process-wide: a program is text, whichever device runs it.
 //! It holds at most [`CAPACITY`] programs, so shapes that keep changing
@@ -16,9 +18,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use burn_ir::{IrVisitorMut, OperationIr, TensorId, TensorIr, TensorStatus};
+use burn_ir::{IrVisitorMut, OperationIr, ScalarIr, TensorId, TensorIr, TensorStatus};
 
 use crate::engine::Program;
+use crate::operands::operand_mut;
 use crate::{Error, lock};
 
 /// The most programs kept. The least recently used one is dropped to make
@@ -67,6 +70,11 @@ impl Run {
         let mut renumbered: Vec<OperationIr> = computing.iter().map(|&op| op.clone()).collect();
         for op in &mut renumbered {
             op.visit_mut(&mut numbering);
+            // The program takes these as an argument: their values do not make
+            // another program.
+            if let Some(scalar) = operand_mut(op) {
+                *scalar = ScalarIr::Float(0.0);
+            }
         }
         let mut results = Vec::new();
         for op in computing {
@@ -258,5 +266,20 @@ mod tests {
         let before = super::hits();
         let _second = run(false);
         assert_eq!(super::hits() - before, 1, "the order of uploads and drops does not matter");
+    }
+
+    #[test]
+    fn another_scalar_of_float_arithmetic_is_a_hit() {
+        let device = TpuDevice::Check(2);
+        let run = |scale: f32| {
+            let x = Tpu::float_from_data(TensorData::from([1.0f32, 2.0, 3.0]), &device);
+            let y = Tpu::float_div_scalar(Tpu::float_mul_scalar(x, scale.into()), 7.0.into());
+            Tpu::sync(&device).expect("sync");
+            y
+        };
+        let _first = run(2.0);
+        let before = super::hits();
+        let _second = run(3.0);
+        assert_eq!(super::hits() - before, 1, "the scale is an operand of the program");
     }
 }

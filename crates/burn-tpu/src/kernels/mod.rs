@@ -23,7 +23,7 @@ use tpu_kiln::{Data, Float, FloatDType, Int, IntDType, KilnError, Target, Tile, 
 use tpu_runtime::ExportOptions;
 use tpu_types::DType;
 
-pub(crate) use elementwise::map;
+pub(crate) use elementwise::{map, map_with};
 pub(crate) use matmul::matmul;
 pub(crate) use reduce::{Combine, Reducible, reduce};
 

@@ -3,7 +3,7 @@
 use tpu_hlo::{Graph, Value};
 use tpu_kernel::DimensionSemantics::Parallel;
 use tpu_kernel::Grid;
-use tpu_kiln::{In, KilnError, Kx, Signature, Spec, Target, Tile};
+use tpu_kiln::{Float, FloatDType, In, KilnError, Kx, Signature, SmemIn, Spec, Target, Tile};
 use tpu_types::{DType, TensorSpec};
 
 use super::{Compute, LANES, Lanes, cached, kernel_name, rows_map};
@@ -27,6 +27,29 @@ pub(crate) fn map<K: Compute, O: Compute>(
     out: DType,
     body: impl for<'c> Fn(Kx<'c>, &[Tile<'c, 2, K>]) -> Tile<'c, 2, O>,
 ) -> Result<Value, Error> {
+    map_with::<K, O>(g, key, inputs, &[], out, |kx, tiles, _| body(kx, tiles))
+}
+
+/// [`map`] with `scalars` too: `f32[1]` arrays the kernel takes in SMEM,
+/// which `body` gets as `f32` tiles of the shape of the others, after the
+/// tiles of `inputs`. Their values are not in the kernel, which is the same
+/// for every value: `key` must not name them.
+pub(crate) fn map_with<K: Compute, O: Compute>(
+    g: &mut Graph,
+    key: &str,
+    inputs: &[Value],
+    scalars: &[Value],
+    out: DType,
+    body: impl for<'c> Fn(Kx<'c>, &[Tile<'c, 2, K>], &[Tile<'c, 2, Float>]) -> Tile<'c, 2, O>,
+) -> Result<Value, Error> {
+    for &scalar in scalars {
+        let spec = g.spec(scalar)?;
+        if spec.dtype != DType::F32 || spec.dims != [1] {
+            return Err(Error::Lowering(format!(
+                "elementwise `{key}`: scalar operand {spec:?}, expected f32[1]"
+            )));
+        }
+    }
     let Some(&first) = inputs.first() else {
         return Err(Error::Lowering(format!("elementwise `{key}` without operands")));
     };
@@ -59,7 +82,7 @@ pub(crate) fn map<K: Compute, O: Compute>(
     // StableHLO's names tell signed from unsigned (`i32`, `ui32`); MLIR's
     // (`DType`'s `Display`) do not.
     let names: Vec<&str> = dtypes.iter().map(|d| d.stablehlo_name()).collect();
-    let full_key = format!("map_{key}_{}_{}", names.join("_"), lanes.rows);
+    let full_key = format!("map_{key}_{}_{}_s{}", names.join("_"), lanes.rows, scalars.len());
     let call = cached(&full_key, || {
         let mut kernel = Signature::new(kernel_name(&full_key));
         kernel.grid(Grid::new([lanes.rows / lanes.block]).semantics([Parallel]));
@@ -70,6 +93,8 @@ pub(crate) fn map<K: Compute, O: Compute>(
                 kernel.input_blocked(Spec::new(storage, [lanes.rows, LANES]), block, rows_map())
             })
             .collect();
+        let smem: Vec<SmemIn<1, Float>> =
+            scalars.iter().map(|_| kernel.input_smem(Spec::new(FloatDType::F32, [1]))).collect();
         let out =
             kernel.output_blocked(Spec::new(out_name, [lanes.rows, LANES]), block, rows_map());
         kernel.build(|kx, args| {
@@ -85,13 +110,21 @@ pub(crate) fn map<K: Compute, O: Compute>(
                     })
                 })
                 .collect::<Result<Vec<_>, KilnError>>()?;
-            let result = body(kx, &tiles);
+            let scalars = smem
+                .iter()
+                .map(|&input| {
+                    let zeros = kx.full(block, FloatDType::F32, 0.0);
+                    Ok(kx.open_smem(args, input)?.load([kx.int(0).into()]).broadcast_like(zeros))
+                })
+                .collect::<Result<Vec<_>, KilnError>>()?;
+            let result = body(kx, &tiles, &scalars);
             let result =
                 if out_dtype == O::DTYPE { result } else { O::cast_tile(result, out_name) };
             kx.open_out(args, out)?.store(result);
             Ok(())
         })
     })?;
-    let result = g.call(&call, &laid)?[0];
+    let operands: Vec<Value> = laid.iter().chain(scalars).copied().collect();
+    let result = g.call(&call, &operands)?[0];
     lanes.gather(g, result, &dims)
 }
