@@ -5,7 +5,7 @@ use burn_backend::DType;
 use burn_ir::FloatOperationIr as Op;
 use tpu_kiln::{Float, FloatDType, Int, IntDType, Tile, UInt, UIntDType};
 
-use super::{Class, Lowering, class, key, scalar, unsupported};
+use super::{Class, Lowering, class, key, random, scalar, unsupported};
 use crate::Error;
 
 pub(crate) fn lower(cx: &mut Lowering, _dtype: DType, op: &Op) -> Result<(), Error> {
@@ -123,6 +123,7 @@ pub(crate) fn lower(cx: &mut Lowering, _dtype: DType, op: &Op) -> Result<(), Err
             })
         }
         Op::Matmul(op) => cx.matmul(&op.lhs, &op.rhs, &op.out),
+        Op::Random(op) => random::float(cx, op),
         _ => Err(unsupported(op)),
     }
 }
