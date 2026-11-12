@@ -6,7 +6,7 @@ use crate::{bf16, boolean, float, int, matrix};
 
 case_list!(
     exp,
-    matmul,
+    matmul = 1e-4,
     matmul_batched,
     matmul_bf16 = 2e-2,
     log_sqrt_recip = crate::TRANSCENDENTAL,
@@ -33,6 +33,10 @@ fn exp<B: Backend>(d: &B::Device) -> Vec<TensorData> {
     vec![float::<B>(B::float_exp(B::float_from_data(matrix(5, 300, 1), d)))]
 }
 
+/// Sums of 300 products of up to 4 in magnitude, which cancel: their `f32`
+/// rounding grows with the sum of the products' magnitudes, not with the
+/// result. On a v5e, element 26 (0.66834, 310 in magnitudes) is within 1.2e-6
+/// of its `f64` value on the TPU and 2.7e-5 on `burn-flex`.
 fn matmul<B: Backend>(d: &B::Device) -> Vec<TensorData> {
     let x = B::float_from_data(matrix(37, 300, 9), d);
     let w = B::float_from_data(matrix(300, 129, 10), d);

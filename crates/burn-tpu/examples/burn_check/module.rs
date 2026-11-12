@@ -11,7 +11,8 @@ case_list!(
     linear_bias_backward,
     layer_norm,
     attention,
-    attention_causal,
+    // The softcap is a `tanh`.
+    attention_causal = crate::TRANSCENDENTAL,
     attention_masked,
 );
 
@@ -54,8 +55,9 @@ fn linear_bias_backward<B: Backend>(d: &B::Device) -> Vec<TensorData> {
 
 fn layer_norm<B: Backend>(d: &B::Device) -> Vec<TensorData> {
     let x = B::float_from_data(tensor([2, 5, 37], 9), d);
-    let gamma = B::float_from_data(matrix(1, 37, 10), d);
-    let beta = B::float_from_data(matrix(1, 37, 11), d);
+    // Burn's `gamma` and `beta` are 1-D, of the length of the last dimension.
+    let gamma = B::float_from_data(tensor([37], 10), d);
+    let beta = B::float_from_data(tensor([37], 11), d);
     let with_beta = B::layer_norm(x.clone(), gamma.clone(), Some(beta), 1e-5);
     vec![float::<B>(with_beta), float::<B>(B::layer_norm(x, gamma, None, 1e-5))]
 }
