@@ -28,11 +28,13 @@ const CAPACITY: usize = 256;
 /// The structure of a run, which the cache looks programs up by.
 #[derive(Clone, Debug, Hash, PartialEq)]
 pub(crate) struct Key {
-    /// Every operation of the run, in order, its tensors renumbered. `Drop`s
-    /// are kept too: a drop of a tensor the run computes is what keeps it out
-    /// of the results, and the others only free arrays, which the program
-    /// does not depend on. Keeping them can make a loop miss when its drops
-    /// change, which is cheaper than working out which drops matter.
+    /// The operations of the run that compute something, in order, their
+    /// tensors renumbered. `Init`s and `Drop`s are left out: an `Init` gives
+    /// an argument, which the operations that read it name; a drop of a
+    /// tensor the run computes is in [`Key::results`], and the others only
+    /// free arrays. Both arrive in an order that changes from one step of a
+    /// loop to the next (a data loader's threads upload batches, tensors are
+    /// dropped as they go out of scope), and the program depends on neither.
     operations: Vec<OperationIr>,
     /// Renumbered tensors that the run computes and keeps, in order.
     results: Vec<usize>,
@@ -57,13 +59,17 @@ pub(crate) struct Run {
 impl Run {
     /// The run of `operations`, which frees the tensors of `dropped`.
     pub(crate) fn new(operations: &[OperationIr], dropped: &HashSet<TensorId>) -> Self {
+        let computing: Vec<&OperationIr> = operations
+            .iter()
+            .filter(|op| !matches!(op, OperationIr::Init(_) | OperationIr::Drop(_)))
+            .collect();
         let mut numbering = Numbering::default();
-        let mut renumbered = operations.to_vec();
+        let mut renumbered: Vec<OperationIr> = computing.iter().map(|&op| op.clone()).collect();
         for op in &mut renumbered {
             op.visit_mut(&mut numbering);
         }
         let mut results = Vec::new();
-        for op in operations {
+        for op in computing {
             for tensor in op.outputs() {
                 if !dropped.contains(&tensor.id) {
                     results.push(numbering.position(tensor));
@@ -229,5 +235,28 @@ mod tests {
             counted.push(super::hits() - before);
         }
         assert_eq!(counted[2], 1, "the third run has the structure of the second");
+    }
+
+    #[test]
+    fn uploads_and_drops_in_another_order_are_a_hit() {
+        let device = TpuDevice::Check(1);
+        let run = |early: bool| {
+            // The same product; the operand that is not used is uploaded and
+            // dropped before it in one run, after it in the other.
+            let x = Tpu::float_from_data(TensorData::from([1.0f32, 2.0]), &device);
+            if early {
+                drop(Tpu::float_from_data(TensorData::from([0.0f32]), &device));
+            }
+            let y = Tpu::float_exp(x);
+            if !early {
+                drop(Tpu::float_from_data(TensorData::from([0.0f32]), &device));
+            }
+            Tpu::sync(&device).expect("sync");
+            y
+        };
+        let _first = run(true);
+        let before = super::hits();
+        let _second = run(false);
+        assert_eq!(super::hits() - before, 1, "the order of uploads and drops does not matter");
     }
 }
