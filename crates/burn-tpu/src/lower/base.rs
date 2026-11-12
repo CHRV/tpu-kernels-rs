@@ -7,7 +7,7 @@ use tpu_hlo::Value;
 use tpu_kiln::{Float, Int, IntDType, UInt};
 use tpu_types::{DType, TensorSpec};
 
-use super::{Class, Lowering, all_axes, class, compare, dims, key, scalar, unsupported};
+use super::{Class, Lowering, all_axes, class, compare, dims, indexing, key, scalar, unsupported};
 use crate::kernels::Combine;
 use crate::{Error, dtype};
 
@@ -182,6 +182,8 @@ pub(crate) fn lower(cx: &mut Lowering, op: &Op) -> Result<(), Error> {
                     .select(t[1].splat(value), t[1]))?;
             cx.output(&op.out, filled)
         }
+        Op::Gather(op) => indexing::gather(cx, op),
+        Op::Scatter(op) => indexing::scatter(cx, op),
         Op::All(op) => all_any(cx, &op.input, &op.out, &all_axes(&op.input), Combine::Min),
         Op::Any(op) => all_any(cx, &op.input, &op.out, &all_axes(&op.input), Combine::Max),
         Op::AllDim(op) => all_any(cx, &op.input, &op.out, &[op.axis], Combine::Min),

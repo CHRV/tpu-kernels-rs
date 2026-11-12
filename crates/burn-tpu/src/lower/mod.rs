@@ -15,6 +15,7 @@ mod activation;
 mod base;
 mod bool;
 mod float;
+mod indexing;
 mod int;
 mod module;
 mod numeric;
