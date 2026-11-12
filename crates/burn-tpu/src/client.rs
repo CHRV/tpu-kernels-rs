@@ -12,6 +12,7 @@ use burn_router::{Graph, MultiBackendBridge, RouterChannel, RouterClient, Router
 use burn_std::future::DynFut;
 
 use crate::engine::{self, BufferId, Engine};
+use crate::operands::Keys;
 use crate::schedule::Pending;
 use crate::{Error, TpuDevice, dtype, lock, trace};
 
@@ -110,8 +111,8 @@ pub(crate) struct State {
     pub(crate) aliases: HashMap<TensorId, TensorId>,
     /// Graphs registered by `register_and_execute_graph`.
     graphs: HashMap<GraphId, Graph>,
-    /// The seed of random operations, if one was given.
-    pub(crate) seed: Option<u64>,
+    /// Where the keys of random operations come from.
+    pub(crate) keys: Keys,
 }
 
 impl State {
@@ -231,7 +232,7 @@ impl RouterClient for TpuClient {
     }
 
     fn seed(&self, seed: u64) {
-        lock(&self.inner.state).seed = Some(seed);
+        lock(&self.inner.state).keys = Keys::seeded(seed);
     }
 
     fn dtype_usage(&self, dtype: DType) -> DTypeUsageSet {

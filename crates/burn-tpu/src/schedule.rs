@@ -156,7 +156,8 @@ mod tests {
 
     #[test]
     fn streams_interleaved_otherwise_are_one_program() {
-        let device = TpuDevice::Check(1);
+        // Numbers no other test takes: a device's client is shared.
+        let device = TpuDevice::Check(101);
         let _first = interleaved(&device, true);
         let before = crate::cache::hits();
         let _second = interleaved(&device, false);
@@ -165,7 +166,7 @@ mod tests {
 
     #[test]
     fn a_read_runs_only_what_it_needs() {
-        let device = TpuDevice::Check(2);
+        let device = TpuDevice::Check(102);
         let x = Tpu::float_from_data(TensorData::from([1.0f32, 2.0]), &device);
         let needed = Tpu::float_exp(x.clone());
         let _waiting = Tpu::float_log(x);

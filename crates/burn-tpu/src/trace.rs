@@ -60,7 +60,7 @@ pub(crate) fn run(
             _ => None,
         })
         .collect();
-    let operands = Operands::of(&mut operations);
+    let operands = Operands::of(&mut operations, &mut state.keys);
     let result = execute(state, engine, &operations, &operands, &dropped);
     if let Err(error) = &result {
         // Nothing these operations compute has a value: later reads say why.
