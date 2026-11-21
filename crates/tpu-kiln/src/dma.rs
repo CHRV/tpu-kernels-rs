@@ -248,8 +248,13 @@ impl<'c, const D: usize, K: Data> From<Hbm<'c, D, K>> for HbmView<'c, D, K> {
 impl<'c, const D: usize, K: Data> VmemBuf<'c, D, K> {
     /// The buffer, when it is here: not owned by a DMA, and its scope is open.
     #[track_caller]
-    fn held(&self) -> Option<&VmemBuffer> {
+    pub(crate) fn held(&self) -> Option<&VmemBuffer> {
         if self.kx.check_open(self.scope) { self.buffer.as_ref() } else { None }
+    }
+
+    /// Whether a DMA owns the buffer (one dropped without a wait leaves it so).
+    pub(crate) fn is_taken(&self) -> bool {
+        self.buffer.is_none()
     }
 
     /// Takes the buffer for a DMA, under the same conditions as [`Self::held`].

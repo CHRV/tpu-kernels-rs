@@ -119,18 +119,117 @@ impl<'c> Kx<'c> {
     }
 
     /// Starts copying `source` to `target` on `peer`: both have one shape and element type, each
-    /// in HBM or VMEM. `send` counts what leaves, `receive` what arrives from the peers running
-    /// the same kernel. The semaphores and the sides are borrowed until [`RemoteCopy::wait`].
+    /// in HBM (`&HbmView`) or VMEM (`&mut VmemBuf`). `send` counts what leaves, `receive` what
+    /// arrives from the peers running the same kernel. The semaphores and the sides are borrowed
+    /// until [`RemoteCopy::wait`], a VMEM side exclusively: the DMA reads the source and the
+    /// peers write the target meanwhile, so the kernel may neither store into one nor load the
+    /// other. HBM sides stay shared views, as for local DMAs.
+    ///
+    /// A copy dropped without a wait is reported with its line and leaves the semaphores taken;
+    /// unlike a local [`crate::Dma`], it does not leave its VMEM sides taken (`tpu-kernel`'s
+    /// remote DMA borrows them rather than owning them), but the kernel is poisoned already.
+    ///
+    /// ```
+    /// # use tpu_kernel::{Kernel, OperandSpec, ScratchSpec};
+    /// # use tpu_kiln::{Float, build};
+    /// # use tpu_types::spec;
+    /// # let def = Kernel::builder("remote")
+    /// #     .collective_id(0)
+    /// #     .output(OperandSpec::hbm(spec::f32([8, 128])))
+    /// #     .scratch(ScratchSpec::Vmem(spec::f32([8, 128])))
+    /// #     .scratch(ScratchSpec::DmaSemaphore)
+    /// #     .scratch(ScratchSpec::DmaSemaphore);
+    /// # build(def, |kx, args| {
+    /// #     let out = kx.hbm_output::<2, Float>(args, 0)?;
+    /// #     let mut buffer = kx.scratch_vmem::<2, Float>(args, 0)?;
+    /// #     let (mut send, mut receive) = (kx.dma_semaphore(args, 1)?, kx.dma_semaphore(args, 2)?);
+    /// #     let tile = buffer.zeros();
+    /// let copy = kx.copy_remote(&mut buffer, &out.all(), &mut send, &mut receive, 1);
+    /// copy.wait();
+    /// buffer.store(tile); // the copy has left: the buffer can be written again
+    /// #     Ok(())
+    /// # }).unwrap();
+    /// ```
+    ///
+    /// Writing a VMEM source while the copy reads it does not compile:
+    ///
+    /// ```compile_fail,E0502
+    /// # use tpu_kernel::{Kernel, OperandSpec, ScratchSpec};
+    /// # use tpu_kiln::{Float, build};
+    /// # use tpu_types::spec;
+    /// # let def = Kernel::builder("remote")
+    /// #     .collective_id(0)
+    /// #     .output(OperandSpec::hbm(spec::f32([8, 128])))
+    /// #     .scratch(ScratchSpec::Vmem(spec::f32([8, 128])))
+    /// #     .scratch(ScratchSpec::DmaSemaphore)
+    /// #     .scratch(ScratchSpec::DmaSemaphore);
+    /// # build(def, |kx, args| {
+    /// #     let out = kx.hbm_output::<2, Float>(args, 0)?;
+    /// #     let mut buffer = kx.scratch_vmem::<2, Float>(args, 0)?;
+    /// #     let (mut send, mut receive) = (kx.dma_semaphore(args, 1)?, kx.dma_semaphore(args, 2)?);
+    /// #     let tile = buffer.zeros();
+    /// let copy = kx.copy_remote(&mut buffer, &out.all(), &mut send, &mut receive, 1);
+    /// buffer.store(tile); // the copy still reads the buffer
+    /// copy.wait();
+    /// #     Ok(())
+    /// # }).unwrap();
+    /// ```
+    ///
+    /// Nor does reading a VMEM target before the peers' data has arrived:
+    ///
+    /// ```compile_fail,E0502
+    /// # use tpu_kernel::{Kernel, OperandSpec, ScratchSpec};
+    /// # use tpu_kiln::{Float, build};
+    /// # use tpu_types::spec;
+    /// # let def = Kernel::builder("remote")
+    /// #     .collective_id(0)
+    /// #     .input(OperandSpec::hbm(spec::f32([8, 128])))
+    /// #     .scratch(ScratchSpec::Vmem(spec::f32([8, 128])))
+    /// #     .scratch(ScratchSpec::DmaSemaphore)
+    /// #     .scratch(ScratchSpec::DmaSemaphore);
+    /// # build(def, |kx, args| {
+    /// #     let x = kx.hbm_input::<2, Float>(args, 0)?;
+    /// #     let mut buffer = kx.scratch_vmem::<2, Float>(args, 0)?;
+    /// #     let (mut send, mut receive) = (kx.dma_semaphore(args, 1)?, kx.dma_semaphore(args, 2)?);
+    /// let copy = kx.copy_remote(&x.all(), &mut buffer, &mut send, &mut receive, 1);
+    /// let early = buffer.load(); // the peers may still be writing it
+    /// copy.wait();
+    /// # let _ = early;
+    /// #     Ok(())
+    /// # }).unwrap();
+    /// ```
+    ///
+    /// A VMEM side lent shared is not a side:
+    ///
+    /// ```compile_fail,E0277
+    /// # use tpu_kernel::{Kernel, OperandSpec, ScratchSpec};
+    /// # use tpu_kiln::{Float, build};
+    /// # use tpu_types::spec;
+    /// # let def = Kernel::builder("remote")
+    /// #     .collective_id(0)
+    /// #     .output(OperandSpec::hbm(spec::f32([8, 128])))
+    /// #     .scratch(ScratchSpec::Vmem(spec::f32([8, 128])))
+    /// #     .scratch(ScratchSpec::DmaSemaphore)
+    /// #     .scratch(ScratchSpec::DmaSemaphore);
+    /// # build(def, |kx, args| {
+    /// #     let out = kx.hbm_output::<2, Float>(args, 0)?;
+    /// #     let buffer = kx.scratch_vmem::<2, Float>(args, 0)?;
+    /// #     let (mut send, mut receive) = (kx.dma_semaphore(args, 1)?, kx.dma_semaphore(args, 2)?);
+    /// kx.copy_remote(&buffer, &out.all(), &mut send, &mut receive, 1).wait();
+    /// #     Ok(())
+    /// # }).unwrap();
+    /// ```
     #[track_caller]
-    pub fn copy_remote<'b, S: RemoteSide<'c>, T: RemoteSide<'c>>(
+    pub fn copy_remote<'b, S: RemoteSide<'b, 'c>, T: RemoteSide<'b, 'c>>(
         self,
-        source: &'b S,
-        target: &'b T,
+        source: S,
+        target: T,
         send: &'b mut DmaSem<'c>,
         receive: &'b mut DmaSem<'c>,
         peer: impl Into<Peer<'c>>,
     ) -> RemoteCopy<'b, 'c> {
         let at = Location::caller();
+        let side_in_flight = source.in_flight() || target.in_flight();
         let parts = (
             source.remote(),
             target.remote(),
@@ -143,8 +242,13 @@ impl<'c> Kx<'c> {
                 self.emit(move |b| b.copy_remote(source, target, send_sem, receive_sem, peer))
             }
             (_, _, send_sem, receive_sem, _) => {
+                // Put back what was not used; an operation was refused or a DMA is in flight,
+                // reported as `VmemBuf::start_copy` reports it.
                 send.semaphore = send_sem;
                 receive.semaphore = receive_sem;
+                if side_in_flight || send.semaphore.is_none() || receive.semaphore.is_none() {
+                    self.fail(KilnError::InFlight { location: at });
+                }
                 None
             }
         };
@@ -152,22 +256,43 @@ impl<'c> Kx<'c> {
     }
 }
 
-/// One side of a remote copy.
-pub trait RemoteSide<'c> {
+/// One side of a remote copy: `&HbmView` (shared, like the HBM side of a local DMA) or
+/// `&mut VmemBuf` (held exclusively until the copy is waited for).
+pub trait RemoteSide<'b, 'c> {
     /// The side as `tpu-kernel` takes it; `None` once an operation was refused.
     #[doc(hidden)]
-    fn remote(&self) -> Option<RemoteView<'_>>;
+    #[track_caller]
+    fn remote(self) -> Option<RemoteView<'b>>;
+
+    /// Whether the side is a buffer still owned by a DMA dropped without a wait.
+    #[doc(hidden)]
+    fn in_flight(&self) -> bool;
 }
 
-impl<'c, const D: usize, K: Data> RemoteSide<'c> for VmemBuf<'c, D, K> {
-    fn remote(&self) -> Option<RemoteView<'_>> {
-        self.as_raw().map(RemoteView::from)
+impl<'b, 'c, const D: usize, K: Data> RemoteSide<'b, 'c> for &'b mut VmemBuf<'c, D, K> {
+    #[track_caller]
+    fn remote(self) -> Option<RemoteView<'b>> {
+        // The shared reborrow lives for 'b, so the caller's exclusive borrow does too: the
+        // buffer cannot be loaded or stored until the `RemoteCopy` is consumed.
+        let buffer: &'b VmemBuf<'c, D, K> = self;
+        buffer.held().map(RemoteView::from)
+    }
+
+    fn in_flight(&self) -> bool {
+        self.is_taken()
     }
 }
 
-impl<'c, const D: usize, K: Data> RemoteSide<'c> for HbmView<'c, D, K> {
-    fn remote(&self) -> Option<RemoteView<'_>> {
+// An HBM view is a cloneable description, not an exclusive resource (local DMAs take it shared
+// too), so the copy need not borrow it for 'b.
+impl<'b, 'c, const D: usize, K: Data> RemoteSide<'b, 'c> for &HbmView<'c, D, K> {
+    #[track_caller]
+    fn remote(self) -> Option<RemoteView<'b>> {
         self.raw().map(RemoteView::from)
+    }
+
+    fn in_flight(&self) -> bool {
+        false
     }
 }
 
