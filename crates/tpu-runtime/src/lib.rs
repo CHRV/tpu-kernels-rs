@@ -41,6 +41,11 @@ use tpu_types::{HostArray, TensorSpec};
 /// Environment variable holding the path of `libtpu.so`.
 pub const TPU_LIBRARY_PATH: &str = tpu_libtpu::TPU_LIBRARY_PATH;
 
+/// Environment variable that, set to anything, makes [`Runtime::load`] print
+/// what it loaded on stderr: the file, its release, its PJRT C API, the
+/// platform version and the attributes the plugin reports.
+pub const TPU_LIBTPU_VERBOSE: &str = "TPU_LIBTPU_VERBOSE";
+
 /// Environment variable naming a directory where [`Runtime::from_env`] keeps
 /// compiled programs ([`Runtime::with_compilation_cache`]).
 pub const TPU_COMPILATION_CACHE_DIR: &str = "TPU_COMPILATION_CACHE_DIR";
@@ -214,6 +219,9 @@ impl Runtime {
         let plugin = Plugin::load(&libtpu.path)?;
         tpu_libtpu::check_api(&libtpu, plugin.api_version(), Plugin::header_version(), &env)?;
         let client = plugin.create_client()?;
+        if env.get(TPU_LIBTPU_VERBOSE).is_some() {
+            print_plugin(&libtpu, &client);
+        }
         let mut devices = client.addressable_devices()?;
         if devices.is_empty() {
             return Err(Error::Arguments("the plugin exposes no device".to_owned()));
@@ -327,6 +335,12 @@ impl Runtime {
     /// The plugin file and what it is.
     pub fn libtpu(&self) -> &Libtpu {
         &self.libtpu
+    }
+
+    /// The platform version the plugin reports (`PJRT_Client_PlatformVersion`;
+    /// its format is libtpu's). [`Runtime::plugin`] gives its attributes.
+    pub fn platform_version(&self) -> Result<String> {
+        Ok(self.client.platform_version()?)
     }
 
     /// The loaded plugin.
@@ -544,6 +558,25 @@ impl Runtime {
             let _ = cache::write_atomic(&path, &bytes);
         }
         Ok(executable)
+    }
+}
+
+/// What [`TPU_LIBTPU_VERBOSE`] prints. The plugin's own reports are only
+/// informational, so a plugin that lacks them is still loaded.
+fn print_plugin(libtpu: &Libtpu, client: &Client) {
+    let (major, minor) = client.plugin().api_version();
+    eprintln!("loaded {}; PJRT C API {major}.{minor}", libtpu.describe());
+    match client.platform_version() {
+        Ok(version) => eprintln!("platform version: {version:?}"),
+        Err(error) => eprintln!("platform version: {error}"),
+    }
+    match client.plugin().attributes() {
+        Ok(attributes) => {
+            for (name, value) in attributes {
+                eprintln!("attribute {name}: {value:?}");
+            }
+        }
+        Err(error) => eprintln!("attributes: {error}"),
     }
 }
 
