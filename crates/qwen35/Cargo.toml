@@ -10,9 +10,11 @@ publish.workspace = true
 [dev-dependencies]
 image = { workspace = true }
 mosaic-export = { workspace = true }
-# The examples' --tokenspeed runs (a dev-dependency only: qwen35-tokenspeed
-# depends on qwen35).
+# The examples' --tokenspeed runs (dev-dependencies only: qwen35-tokenspeed
+# and qwen35-ts-engine depend on qwen35).
 qwen35-tokenspeed = { workspace = true }
+# The examples' --ts-engine runs (TokenSpeed's Rust event loop over the passes).
+qwen35-ts-engine = { workspace = true }
 
 [dependencies]
 tpu-transformer-kernels.workspace = true

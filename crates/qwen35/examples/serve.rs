@@ -8,11 +8,14 @@
 //! their rounds planned by TokenSpeed's scheduler (`qwen35_tokenspeed::TsServer`,
 //! the same passes), `--tokenspeed-only` with that scheduler only; their
 //! "decode rounds" line times the rounds that only step, like the batched
-//! steps after the first.
+//! steps after the first. `--ts-engine` runs them with TokenSpeed's whole Rust
+//! engine instead (`qwen35_ts_engine::TsEngine`: its event loop, ingress and
+//! output processing over the same passes), `--ts-engine-only` with it only.
 //!
 //! ```text
 //! serve DIR [--requests 32] [--tokens 64] [--max-len 1024] [--every 0] [--f32]
 //!           [--slots 32] [--mega] [--mega-only] [--tokenspeed] [--tokenspeed-only]
+//!           [--ts-engine] [--ts-engine-only]
 //!           [--profile-mega FILE]
 //!           [--profile-steps 3] [--profile-compute]
 //!           [--cores N [--xla-sum | --ordered-sum]]
@@ -32,14 +35,19 @@ use std::time::{Duration, Instant};
 
 use qwen35::{Completion, CoreSum, GenerateOptions, Model, Numerics, Request, Server, Tokenizer};
 use qwen35_tokenspeed::TsServer;
+use qwen35_ts_engine::TsEngine;
 use tpu_runtime::{Profiler, Runtime};
 
 type Failure = Box<dyn std::error::Error>;
 
-/// The batching server: qwen35's own, or TokenSpeed's scheduler.
+/// The batching server: qwen35's own, TokenSpeed's scheduler, or its engine.
+// Built once per run: the size of the variants does not matter.
+#[allow(clippy::large_enum_variant)]
 enum Engine<'m> {
     Own(Server<'m>),
     TokenSpeed(TsServer<'m>),
+    /// TokenSpeed's Rust engine (`--ts-engine`).
+    TsEngine(TsEngine<'m>),
 }
 
 impl Engine<'_> {
@@ -47,6 +55,7 @@ impl Engine<'_> {
         match self {
             Engine::Own(server) => server.submit(request)?,
             Engine::TokenSpeed(server) => server.submit(request)?,
+            Engine::TsEngine(server) => server.submit(request)?,
         }
         Ok(())
     }
@@ -55,6 +64,7 @@ impl Engine<'_> {
         Ok(match self {
             Engine::Own(server) => server.step()?,
             Engine::TokenSpeed(server) => server.step()?,
+            Engine::TsEngine(server) => server.step()?,
         })
     }
 
@@ -62,6 +72,7 @@ impl Engine<'_> {
         match self {
             Engine::Own(server) => server.is_idle(),
             Engine::TokenSpeed(server) => server.is_idle(),
+            Engine::TsEngine(server) => server.is_idle(),
         }
     }
 
@@ -69,6 +80,7 @@ impl Engine<'_> {
         match self {
             Engine::Own(server) => server.active(),
             Engine::TokenSpeed(server) => server.active(),
+            Engine::TsEngine(server) => server.active(),
         }
     }
 
@@ -76,6 +88,7 @@ impl Engine<'_> {
         match self {
             Engine::Own(server) => server.slots(),
             Engine::TokenSpeed(server) => server.slots(),
+            Engine::TsEngine(server) => server.slots(),
         }
     }
 
@@ -84,6 +97,10 @@ impl Engine<'_> {
         match self {
             Engine::Own(_) => None,
             Engine::TokenSpeed(server) => {
+                let round = server.last_round();
+                Some(round.stepped && round.chunk_passes == 0)
+            }
+            Engine::TsEngine(server) => {
                 let round = server.last_round();
                 Some(round.stepped && round.chunk_passes == 0)
             }
@@ -258,8 +275,12 @@ fn run() -> Result<bool, Failure> {
     let numerics = if args.iter().any(|a| a == "--f32") { Numerics::F32 } else { Numerics::Bf16 };
     let mega_only = args.iter().any(|a| a == "--mega-only");
     let mega = mega_only || args.iter().any(|a| a == "--mega");
+    let ts_engine_only = args.iter().any(|a| a == "--ts-engine-only");
+    let ts_engine = ts_engine_only || args.iter().any(|a| a == "--ts-engine");
     let tokenspeed_only = args.iter().any(|a| a == "--tokenspeed-only");
     let tokenspeed = tokenspeed_only || args.iter().any(|a| a == "--tokenspeed");
+    // Only the TokenSpeed runs asked for, without Server's.
+    let others_only = tokenspeed_only || ts_engine_only;
 
     let tokenizer = Tokenizer::from_dir(&dir)?;
     let started = Instant::now();
@@ -316,12 +337,12 @@ fn run() -> Result<bool, Failure> {
 
     let mut passed = true;
     let measured = (sequential_tokens, sequential);
-    if !mega_only && !tokenspeed_only {
+    if !mega_only && !others_only {
         let server = Engine::Own(Server::with_slots(&model, slots)?);
         let completions = serve("batched", server, &requests, every, measured, None)?;
         passed &= matching("batched", &completions, &alone) == completions.len() || cores > 1;
     }
-    if mega && !tokenspeed_only {
+    if mega && !others_only {
         let started = Instant::now();
         let server = Engine::Own(Server::mega_with_slots(&model, slots)?);
         println!("megakernel compiled in {:.1}s", started.elapsed().as_secs_f32());
@@ -330,15 +351,27 @@ fn run() -> Result<bool, Failure> {
         let completions = serve("megakernel", server, &requests, every, measured, profile)?;
         passed &= matching("megakernel", &completions, &alone) == completions.len();
     }
-    if tokenspeed && !mega_only {
+    if tokenspeed && !mega_only && !ts_engine_only {
         let server = Engine::TokenSpeed(TsServer::with_slots(&model, slots)?);
         let label = "tokenspeed batched";
         let completions = serve(label, server, &requests, every, measured, None)?;
         passed &= matching(label, &completions, &alone) == completions.len() || cores > 1;
     }
-    if tokenspeed && mega {
+    if tokenspeed && mega && !ts_engine_only {
         let server = Engine::TokenSpeed(TsServer::mega_with_slots(&model, slots)?);
         let label = "tokenspeed megakernel";
+        let completions = serve(label, server, &requests, every, measured, None)?;
+        passed &= matching(label, &completions, &alone) == completions.len();
+    }
+    if ts_engine && !mega_only && !tokenspeed_only {
+        let server = Engine::TsEngine(TsEngine::with_slots(&model, slots)?);
+        let label = "ts-engine batched";
+        let completions = serve(label, server, &requests, every, measured, None)?;
+        passed &= matching(label, &completions, &alone) == completions.len() || cores > 1;
+    }
+    if ts_engine && mega && !tokenspeed_only {
+        let server = Engine::TsEngine(TsEngine::mega_with_slots(&model, slots)?);
+        let label = "ts-engine megakernel";
         let completions = serve(label, server, &requests, every, measured, None)?;
         passed &= matching(label, &completions, &alone) == completions.len();
     }

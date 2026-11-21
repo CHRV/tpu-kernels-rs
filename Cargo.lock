@@ -4423,6 +4423,7 @@ dependencies = [
  "image",
  "mosaic-export",
  "qwen35-tokenspeed",
+ "qwen35-ts-engine",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

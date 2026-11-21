@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! gsm8k DIR TEST.jsonl [--limit 200] [--tokens 768] [--max-len 1024] [--slots 32]
-//!       [--mega] [--tokenspeed] [--show 3] [--in-flight N] [--warmup N] [--json FILE]
+//!       [--mega] [--tokenspeed | --ts-engine] [--show 3] [--in-flight N] [--warmup N] [--json FILE]
 //!       [--record-tokens] [--cores N [--xla-sum | --ordered-sum]]
 //! ```
 //!
@@ -15,7 +15,9 @@
 //! downloads it). `--mega` answers with the megakernel (up to 32 slots);
 //! `--cores N` splits the model over `N` cores (`Model::load`).
 //! `--tokenspeed` plans the rounds with TokenSpeed's scheduler
-//! (`qwen35_tokenspeed::TsServer`) instead of `Server`, over the same passes.
+//! (`qwen35_tokenspeed::TsServer`) instead of `Server`, over the same passes;
+//! `--ts-engine` serves with TokenSpeed's whole Rust engine
+//! (`qwen35_ts_engine::TsEngine`: event loop, ingress, output processing).
 //!
 //! Latencies use a bounded number of submitted requests (`--in-flight`,
 //! default: the server's slots). `--in-flight 0` queues the entire dataset,
@@ -33,14 +35,19 @@ use std::time::{Duration, Instant};
 
 use qwen35::{Completion, CoreSum, Model, Numerics, Request, Sampling, Server, Tokenizer};
 use qwen35_tokenspeed::TsServer;
+use qwen35_ts_engine::TsEngine;
 use tpu_runtime::Runtime;
 
 type Failure = Box<dyn std::error::Error>;
 
-/// The batching server: qwen35's own, or TokenSpeed's scheduler.
+/// The batching server: qwen35's own, TokenSpeed's scheduler, or its engine.
+// Built once per run: the size of the variants does not matter.
+#[allow(clippy::large_enum_variant)]
 enum Engine<'m> {
     Own(Server<'m>),
     TokenSpeed(TsServer<'m>),
+    /// TokenSpeed's Rust engine (`--ts-engine`).
+    TsEngine(TsEngine<'m>),
 }
 
 impl Engine<'_> {
@@ -48,6 +55,7 @@ impl Engine<'_> {
         match self {
             Engine::Own(server) => server.submit(request)?,
             Engine::TokenSpeed(server) => server.submit(request)?,
+            Engine::TsEngine(server) => server.submit(request)?,
         }
         Ok(())
     }
@@ -56,6 +64,7 @@ impl Engine<'_> {
         Ok(match self {
             Engine::Own(server) => server.step()?,
             Engine::TokenSpeed(server) => server.step()?,
+            Engine::TsEngine(server) => server.step()?,
         })
     }
 
@@ -63,6 +72,7 @@ impl Engine<'_> {
         Ok(match self {
             Engine::Own(server) => server.run()?,
             Engine::TokenSpeed(server) => server.run()?,
+            Engine::TsEngine(server) => server.run()?,
         })
     }
 
@@ -70,6 +80,7 @@ impl Engine<'_> {
         match self {
             Engine::Own(server) => server.is_idle(),
             Engine::TokenSpeed(server) => server.is_idle(),
+            Engine::TsEngine(server) => server.is_idle(),
         }
     }
 
@@ -77,6 +88,7 @@ impl Engine<'_> {
         match self {
             Engine::Own(server) => server.active(),
             Engine::TokenSpeed(server) => server.active(),
+            Engine::TsEngine(server) => server.active(),
         }
     }
 
@@ -84,6 +96,7 @@ impl Engine<'_> {
         match self {
             Engine::Own(server) => server.waiting(),
             Engine::TokenSpeed(server) => server.waiting(),
+            Engine::TsEngine(server) => server.waiting(),
         }
     }
 
@@ -91,6 +104,7 @@ impl Engine<'_> {
         match self {
             Engine::Own(server) => server.slots(),
             Engine::TokenSpeed(server) => server.slots(),
+            Engine::TsEngine(server) => server.slots(),
         }
     }
 }
@@ -221,6 +235,10 @@ fn run() -> Result<bool, Failure> {
     let show = flag(&args, "--show", 3usize);
     let mega = args.iter().any(|a| a == "--mega");
     let tokenspeed = args.iter().any(|a| a == "--tokenspeed");
+    let ts_engine = args.iter().any(|a| a == "--ts-engine");
+    if tokenspeed && ts_engine {
+        return Err("--tokenspeed and --ts-engine are two engines: choose one".into());
+    }
     let warmup = flag(&args, "--warmup", 0usize);
     let record_tokens = args.iter().any(|a| a == "--record-tokens");
     let json_path = args.iter().position(|a| a == "--json").and_then(|i| args.get(i + 1));
@@ -259,6 +277,8 @@ fn run() -> Result<bool, Failure> {
     println!("loaded in {model_load_seconds:.1}s");
     let started = Instant::now();
     let mut server = match (tokenspeed, mega) {
+        _ if ts_engine && mega => Engine::TsEngine(TsEngine::mega_with_slots(&model, slots)?),
+        _ if ts_engine => Engine::TsEngine(TsEngine::with_slots(&model, slots)?),
         (false, true) => Engine::Own(Server::mega_with_slots(&model, slots)?),
         (false, false) => Engine::Own(Server::with_slots(&model, slots)?),
         (true, true) => Engine::TokenSpeed(TsServer::mega_with_slots(&model, slots)?),
@@ -366,6 +386,8 @@ fn run() -> Result<bool, Failure> {
          {elapsed:.1}s, {:.0} tokens/s",
         server.slots(),
         match (mega, tokenspeed) {
+            _ if ts_engine && mega => " (megakernel, TokenSpeed engine)",
+            _ if ts_engine => " (TokenSpeed engine)",
             (true, true) => " (megakernel, TokenSpeed scheduler)",
             (true, false) => " (megakernel)",
             (false, true) => " (TokenSpeed scheduler)",
@@ -395,7 +417,7 @@ fn run() -> Result<bool, Failure> {
         let report = serde_json::json!({
             "dataset": "GSM8K test", "selected": "first N questions in file order",
             "engine": if mega { "megakernel" } else { "passes" }, "slots": server.slots(),
-            "scheduler": if tokenspeed { "tokenspeed" } else { "qwen35" },
+            "scheduler": if ts_engine { "ts-engine" } else if tokenspeed { "tokenspeed" } else { "qwen35" },
             "cores": flag(&args, "--cores", 1usize),
             "in_flight": in_flight, "numerics": "bf16", "sampling": "greedy", "thinking": false,
             "max_new_tokens": tokens, "max_len": max_len, "requests": n,
