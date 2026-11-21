@@ -4,6 +4,37 @@
 //! need are encoded by hand, which avoids a protobuf dependency. Field numbers
 //! come from `xla/pjrt/proto/compile_options.proto` and `xla/xla.proto`.
 
+use std::collections::BTreeMap;
+
+/// The value of an XLA option override (`xla.OptionOverrideProto`): the
+/// type must be the option's.
+#[derive(Clone, Debug)]
+pub enum OptionOverride {
+    /// A string option (also enums, by name).
+    String(String),
+    /// A boolean option.
+    Bool(bool),
+    /// An integer option.
+    Int(i64),
+    /// A floating-point option.
+    Double(f64),
+}
+
+impl PartialEq for OptionOverride {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::String(a), Self::String(b)) => a == b,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            // Bitwise, so that equal options encode to equal bytes.
+            (Self::Double(a), Self::Double(b)) => a.to_bits() == b.to_bits(),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for OptionOverride {}
+
 /// Options passed to `PJRT_Client_Compile`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompileOptions {
@@ -16,10 +47,23 @@ pub struct CompileOptions {
     /// The id of the device of each replica ([`crate::Device::id`]), or
     /// `None` for PJRT's default assignment.
     pub device_assignment: Option<Vec<i64>>,
+    /// XLA options to override for this compilation
+    /// (`CompileOptionsProto.env_option_overrides`, as torch_tpu sets
+    /// `xla_tpu_autofdo = false`), by name. None by default.
+    pub env_option_overrides: BTreeMap<String, OptionOverride>,
 }
 
-// CompileOptionsProto.executable_build_options.
+// CompileOptionsProto.executable_build_options and env_option_overrides
+// (map<string, OptionOverrideProto>: entries of key 1 and value 2).
 const COMPILE_OPTIONS_EXECUTABLE_BUILD_OPTIONS: u32 = 3;
+const COMPILE_OPTIONS_ENV_OPTION_OVERRIDES: u32 = 7;
+const MAP_KEY: u32 = 1;
+const MAP_VALUE: u32 = 2;
+// OptionOverrideProto's oneof.
+const OVERRIDE_STRING: u32 = 1;
+const OVERRIDE_BOOL: u32 = 2;
+const OVERRIDE_INT: u32 = 3;
+const OVERRIDE_DOUBLE: u32 = 4;
 // ExecutableBuildOptionsProto fields.
 const BUILD_OPTIONS_DEVICE_ORDINAL: u32 = 1;
 const BUILD_OPTIONS_NUM_REPLICAS: u32 = 4;
@@ -32,6 +76,7 @@ const ASSIGNMENT_COMPUTATION_DEVICES: u32 = 3;
 const COMPUTATION_REPLICA_DEVICE_IDS: u32 = 1;
 
 const WIRE_VARINT: u32 = 0;
+const WIRE_I64: u32 = 1;
 const WIRE_LEN: u32 = 2;
 
 impl CompileOptions {
@@ -52,6 +97,7 @@ impl CompileOptions {
             num_partitions: 1,
             device_ordinal: -1,
             device_assignment: None,
+            env_option_overrides: BTreeMap::new(),
         }
     }
 
@@ -63,7 +109,14 @@ impl CompileOptions {
             num_partitions: 1,
             device_ordinal: -1,
             device_assignment: Some(ids.to_vec()),
+            env_option_overrides: BTreeMap::new(),
         }
+    }
+
+    /// Overrides the XLA option `name` with `value`.
+    pub fn with_override(mut self, name: impl Into<String>, value: OptionOverride) -> Self {
+        self.env_option_overrides.insert(name.into(), value);
+        self
     }
 
     /// Serializes the options as a `CompileOptionsProto`.
@@ -88,6 +141,29 @@ impl CompileOptions {
         }
         let mut out = Vec::new();
         put_len_field(&mut out, COMPILE_OPTIONS_EXECUTABLE_BUILD_OPTIONS, &build);
+        // In name order (a BTreeMap), so that equal options give equal bytes
+        // and equal compilation-cache keys.
+        for (name, value) in &self.env_option_overrides {
+            let mut proto = Vec::new();
+            match value {
+                OptionOverride::String(text) => {
+                    put_len_field(&mut proto, OVERRIDE_STRING, text.as_bytes());
+                }
+                // A oneof member is written even when it is false or zero.
+                OptionOverride::Bool(flag) => {
+                    put_varint_field(&mut proto, OVERRIDE_BOOL, i64::from(*flag));
+                }
+                OptionOverride::Int(int) => put_varint_field(&mut proto, OVERRIDE_INT, *int),
+                OptionOverride::Double(double) => {
+                    put_tag(&mut proto, OVERRIDE_DOUBLE, WIRE_I64);
+                    proto.extend_from_slice(&double.to_le_bytes());
+                }
+            }
+            let mut entry = Vec::new();
+            put_len_field(&mut entry, MAP_KEY, name.as_bytes());
+            put_len_field(&mut entry, MAP_VALUE, &proto);
+            put_len_field(&mut out, COMPILE_OPTIONS_ENV_OPTION_OVERRIDES, &entry);
+        }
         out
     }
 }
@@ -163,6 +239,45 @@ mod tests {
         assert_eq!(usize::from(encoded[1]), plain.len() - 2 + assignment.len());
         assert_eq!(encoded[2..plain.len()], plain[2..]);
         assert_eq!(encoded[plain.len()..], assignment);
+    }
+
+    #[test]
+    fn option_overrides_follow_the_build_options_in_name_order() {
+        let plain = CompileOptions::single_device().encode();
+        let options = CompileOptions::single_device()
+            .with_override("xla_tpu_autofdo", OptionOverride::Bool(false))
+            .with_override("xla_jf_program_hbm_alignment_in_kib", OptionOverride::Int(1))
+            .with_override("m", OptionOverride::String("SAFE".into()))
+            .with_override("d", OptionOverride::Double(0.5))
+            .with_override("z", OptionOverride::Int(-1));
+        let encoded = options.encode();
+        assert_eq!(encoded[..plain.len()], plain);
+        let entry = |name: &str, value: &[u8]| {
+            let mut entry = vec![0x0a, name.len() as u8];
+            entry.extend_from_slice(name.as_bytes());
+            entry.extend_from_slice(&[0x12, value.len() as u8]);
+            entry.extend_from_slice(value);
+            let mut field = vec![0x3a, entry.len() as u8];
+            field.extend(entry);
+            field
+        };
+        let expected = [
+            // d: double_field (4, fixed 64-bit) 0.5.
+            entry("d", &[0x21, 0, 0, 0, 0, 0, 0, 0xe0, 0x3f]),
+            // m: string_field (1).
+            entry("m", b"\x0a\x04SAFE"),
+            // int_field (3) 1.
+            entry("xla_jf_program_hbm_alignment_in_kib", &[0x18, 0x01]),
+            // bool_field (2) false: present, as a oneof member.
+            entry("xla_tpu_autofdo", &[0x10, 0x00]),
+            // int_field -1: ten bytes of two's complement.
+            entry("z", &[0x18, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]),
+        ]
+        .concat();
+        assert_eq!(encoded[plain.len()..], expected);
+        // Without overrides the bytes are those `single_device_encoding` pins.
+        assert_eq!(OptionOverride::Double(f64::NAN), OptionOverride::Double(f64::NAN));
+        assert_ne!(OptionOverride::Int(1), OptionOverride::Bool(true));
     }
 
     #[test]

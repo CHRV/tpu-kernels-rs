@@ -29,7 +29,7 @@ mod profiler;
 
 pub use buffer::{Buffer, NativeType};
 pub use client::{Client, Device};
-pub use compile_options::CompileOptions;
+pub use compile_options::{CompileOptions, OptionOverride};
 pub use error::{Error, Result};
 pub use executable::LoadedExecutable;
 pub use plugin::{NamedValue, Plugin};
