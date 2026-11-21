@@ -3,14 +3,17 @@
 //! two steps. A step is either the batched pass of [`SLOTS`] rows (a program
 //! of one kernel per operation) or, with [`Server::mega`], one kernel for
 //! the whole step ([`crate::kernels::decode_step`], [`MEGA_SLOTS`] rows,
-//! greedy).
+//! greedy). The passes run through an [`Executor`]: [`ModelExecutor`] on a
+//! TPU.
 
 use std::collections::VecDeque;
+use std::marker::PhantomData;
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+use crate::executor::{Executor, ModelExecutor};
 use crate::kernels::{MEGA_SLOTS, ROWS};
-use crate::model::{BatchEngine, BatchKernels, BatchState, Model};
+use crate::model::{CHUNK, Model};
 use crate::sampling::Sampling;
 
 /// Requests decoded at once by [`Server::new`]: one per row of the
@@ -39,26 +42,31 @@ pub struct Request {
     pub stop: Vec<u32>,
 }
 
-fn validate_request(request: &Request, vocab: usize, max_len: usize) -> Result<()> {
-    if request.prompt.is_empty() || request.max_new == 0 {
-        return Err(Error::Request(format!("request {} asks for nothing", request.id)));
+impl Request {
+    /// Checks that the request asks for something, that its prompt and new
+    /// tokens fit `max_len` positions and that its tokens are in a
+    /// vocabulary of `vocab` tokens.
+    pub fn validate(&self, vocab: usize, max_len: usize) -> Result<()> {
+        if self.prompt.is_empty() || self.max_new == 0 {
+            return Err(Error::Request(format!("request {} asks for nothing", self.id)));
+        }
+        let needed = self.prompt.len().checked_add(self.max_new).ok_or_else(|| {
+            Error::Request(format!("request {} context length overflows", self.id))
+        })?;
+        if needed > max_len {
+            return Err(Error::Request(format!(
+                "request {} needs {needed} positions, beyond the context of {max_len}",
+                self.id
+            )));
+        }
+        if self.prompt.iter().any(|&token| token as usize >= vocab) {
+            return Err(Error::Request(format!(
+                "request {} has a token outside the vocabulary",
+                self.id
+            )));
+        }
+        Ok(())
     }
-    let needed = request.prompt.len().checked_add(request.max_new).ok_or_else(|| {
-        Error::Request(format!("request {} context length overflows", request.id))
-    })?;
-    if needed > max_len {
-        return Err(Error::Request(format!(
-            "request {} needs {needed} positions, beyond the context of {max_len}",
-            request.id
-        )));
-    }
-    if request.prompt.iter().any(|&token| token as usize >= vocab) {
-        return Err(Error::Request(format!(
-            "request {} has a token outside the vocabulary",
-            request.id
-        )));
-    }
-    Ok(())
 }
 
 /// A finished request.
@@ -92,13 +100,12 @@ struct Active {
 /// free slots to waiting requests (reading their prompts in chunks, one
 /// request at a time), then decodes one token for every request in a slot,
 /// all in one pass over the layers.
-pub struct Server<'m> {
-    model: &'m Model,
-    kernels: BatchKernels,
-    batch: BatchState,
+pub struct Server<'m, E: Executor = ModelExecutor<'m>> {
+    executor: E,
     slots: Vec<Option<Active>>,
     waiting: VecDeque<(Request, Instant)>,
     completed: Vec<Completion>,
+    _model: PhantomData<&'m Model>,
 }
 
 impl<'m> Server<'m> {
@@ -111,12 +118,7 @@ impl<'m> Server<'m> {
     /// [`Server::new`] with `slots` slots, at most [`SLOTS`]: fewer slots
     /// make each step cheaper (the recurrence and attention go slot by slot).
     pub fn with_slots(model: &'m Model, slots: usize) -> Result<Self> {
-        if slots == 0 || slots > SLOTS {
-            return Err(Error::Request(format!(
-                "{slots} slots: the batched pass has 1 to {SLOTS}"
-            )));
-        }
-        Self::with_engine(model, BatchEngine::Passes { slots })
+        Ok(Self::with_executor(ModelExecutor::passes(model, slots)?))
     }
 
     /// An idle server of [`MEGA_SLOTS`] slots whose steps are one kernel
@@ -127,25 +129,26 @@ impl<'m> Server<'m> {
 
     /// A greedy megakernel server with 1 to 32 concurrent requests.
     pub fn mega_with_slots(model: &'m Model, slots: usize) -> Result<Self> {
-        if slots == 0 || slots > MEGA_SLOTS as usize {
-            return Err(Error::Request(format!(
-                "{slots} slots: the megakernel has 1 to {MEGA_SLOTS}"
-            )));
-        }
-        Self::with_engine(model, BatchEngine::Mega { slots })
+        Ok(Self::with_executor(ModelExecutor::mega(model, slots)?))
     }
+}
 
-    fn with_engine(model: &'m Model, engine: BatchEngine) -> Result<Self> {
-        let kernels = model.compile_batch(engine)?;
-        let slots = kernels.slots();
-        Ok(Self {
-            model,
-            batch: model.new_batch_state(slots)?,
-            kernels,
+impl<E: Executor> Server<'_, E> {
+    /// An idle server over `executor`'s slots.
+    pub fn with_executor(executor: E) -> Self {
+        let slots = executor.slots();
+        Self {
+            executor,
             slots: (0..slots).map(|_| None).collect(),
             waiting: VecDeque::new(),
             completed: Vec::new(),
-        })
+            _model: PhantomData,
+        }
+    }
+
+    /// The executor.
+    pub fn executor(&self) -> &E {
+        &self.executor
     }
 
     /// Requests decoded at once.
@@ -155,8 +158,8 @@ impl<'m> Server<'m> {
 
     /// Queues `request`.
     pub fn submit(&mut self, request: Request) -> Result<()> {
-        validate_request(&request, self.model.config().vocab_size, self.model.max_len())?;
-        if self.kernels.is_greedy_only() && !request.sampling.is_greedy() {
+        request.validate(self.executor.vocab_size(), self.executor.max_len())?;
+        if self.executor.is_greedy_only() && !request.sampling.is_greedy() {
             return Err(Error::Request(format!(
                 "request {} samples, but this server decodes greedily",
                 request.id
@@ -189,8 +192,7 @@ impl<'m> Server<'m> {
         if !done.is_empty() || self.active() == 0 {
             return Ok(done);
         }
-        let model = self.model;
-        let eos = model.config().eos_token_id;
+        let eos = self.executor.eos_token();
         let mut tokens = vec![0; self.slots.len()];
         let mut positions = vec![0; self.slots.len()];
         for (r, slot) in self.slots.iter().enumerate() {
@@ -199,20 +201,17 @@ impl<'m> Server<'m> {
                 positions[r] = active.position;
             }
         }
-        // Text only: the rotary positions are the cache positions.
-        let predicted =
-            match model.step_batch(&self.kernels, &mut self.batch, &tokens, &positions, &positions)
-            {
-                Ok(predicted) => predicted,
-                Err(error) => return Err(self.reset_batch(error, None)),
-            };
+        let predicted = match self.executor.step(&tokens, &positions) {
+            Ok(predicted) => predicted,
+            Err(error) => return Err(self.reset_batch(error, None)),
+        };
         let choices: Vec<Option<(Sampling, u64)>> = self
             .slots
             .iter()
             .map(|slot| slot.as_ref().map(|a| (a.sampling, a.tokens.len() as u64)))
             .collect();
-        let chosen = model.choose_rows(&self.kernels, &predicted, &choices);
-        done.extend(end_step(&mut self.slots, chosen, eos, model.max_len())?);
+        let chosen = self.executor.choose(&predicted, &choices);
+        done.extend(end_step(&mut self.slots, chosen, eos, self.executor.max_len())?);
         Ok(done)
     }
 
@@ -245,13 +244,10 @@ impl<'m> Server<'m> {
     fn reset_batch(&mut self, error: Error, also: Option<u64>) -> Error {
         let mut dropped: Vec<u64> = also.into_iter().collect();
         dropped.extend(empty_slots(&mut self.slots));
-        match self.model.new_batch_state(self.slots.len()) {
-            Ok(batch) => {
-                self.batch = batch;
-                Error::Request(format!(
-                    "{error}; requests {dropped:?} are dropped and the batch was rebuilt"
-                ))
-            }
+        match self.executor.reset() {
+            Ok(()) => Error::Request(format!(
+                "{error}; requests {dropped:?} are dropped and the batch was rebuilt"
+            )),
             Err(rebuild) => Error::Request(format!(
                 "{error}; the batch could not be rebuilt ({rebuild}), requests {dropped:?} are lost"
             )),
@@ -260,19 +256,17 @@ impl<'m> Server<'m> {
 
     /// Reads the prompts of waiting requests into free slots.
     fn admit(&mut self, done: &mut Vec<Completion>) -> Result<()> {
-        let model = self.model;
-        let eos = model.config().eos_token_id;
+        let eos = self.executor.eos_token();
         while let Some(free) = self.slots.iter().position(Option::is_none) {
             if !done.is_empty() {
                 break;
             }
             let Some((request, submitted)) = self.waiting.front().cloned() else { break };
-            let mut state = model.new_state()?;
-            let chunks = model.read_chunks(&mut state, &request.prompt, 0, None)?;
-            let (last, count) =
-                chunks.last().ok_or_else(|| Error::Request("nothing to read".into()))?;
-            let hidden = model.head_of(last, count - 1)?;
-            let first = model.choose_from(&hidden, &request.sampling, 0)?;
+            let mut prefill = self.executor.new_prefill()?;
+            for (n, chunk) in request.prompt.chunks(CHUNK).enumerate() {
+                self.executor.read(&mut prefill, chunk, n * CHUNK)?;
+            }
+            let first = self.executor.first_token(&prefill, &request.sampling)?;
             let active = Active {
                 id: request.id,
                 position: request.prompt.len(),
@@ -288,7 +282,7 @@ impl<'m> Server<'m> {
                 done.push(finish(active));
                 continue;
             }
-            if let Err(error) = model.admit(&self.kernels, &mut self.batch, free, state) {
+            if let Err(error) = self.executor.admit(free, prefill) {
                 self.waiting.pop_front();
                 return Err(self.reset_batch(error, Some(request.id)));
             }
@@ -354,6 +348,149 @@ fn finish(active: Active) -> Completion {
 mod tests {
     use super::*;
 
+    /// A host model: a sequence's memory is a hash of the tokens it read, in
+    /// order, and the next token is a function of it (end of text included).
+    #[derive(Clone, Debug, PartialEq)]
+    struct Memory {
+        hash: u64,
+        len: usize,
+    }
+
+    impl Memory {
+        fn empty() -> Self {
+            Memory { hash: 7, len: 0 }
+        }
+
+        fn absorb(&mut self, token: u32, position: usize) {
+            if position != self.len {
+                // Read at the wrong place: the memory is garbage from now on.
+                self.hash = 0xdead;
+            }
+            self.hash = self.hash.wrapping_mul(1_000_003).wrapping_add(u64::from(token) + 1);
+            self.len = position + 1;
+        }
+
+        fn next(&self) -> u32 {
+            (self.hash >> 7) as u32 % VOCAB
+        }
+    }
+
+    const VOCAB: u32 = 61;
+    const EOS: u32 = 3;
+    const MAX_LEN: usize = 512;
+
+    struct HostExecutor {
+        slots: Vec<Memory>,
+    }
+
+    impl Executor for HostExecutor {
+        type Prefill = Memory;
+        type Predicted = Vec<u32>;
+
+        fn slots(&self) -> usize {
+            self.slots.len()
+        }
+        fn max_len(&self) -> usize {
+            MAX_LEN
+        }
+        fn vocab_size(&self) -> usize {
+            VOCAB as usize
+        }
+        fn eos_token(&self) -> u32 {
+            EOS
+        }
+        fn is_greedy_only(&self) -> bool {
+            false
+        }
+        fn new_prefill(&mut self) -> Result<Memory> {
+            Ok(Memory::empty())
+        }
+        fn read(&mut self, prefill: &mut Memory, tokens: &[u32], start: usize) -> Result<()> {
+            assert!(!tokens.is_empty() && tokens.len() <= CHUNK && start.is_multiple_of(CHUNK));
+            for (i, &t) in tokens.iter().enumerate() {
+                prefill.absorb(t, start + i);
+            }
+            Ok(())
+        }
+        fn first_token(&mut self, prefill: &Memory, _: &Sampling) -> Result<u32> {
+            Ok(prefill.next())
+        }
+        fn admit(&mut self, slot: usize, prefill: Memory) -> Result<()> {
+            self.slots[slot] = prefill;
+            Ok(())
+        }
+        fn step(&mut self, tokens: &[u32], positions: &[usize]) -> Result<Vec<u32>> {
+            for (r, memory) in self.slots.iter_mut().enumerate() {
+                memory.absorb(tokens[r], positions[r]);
+            }
+            Ok(self.slots.iter().map(Memory::next).collect())
+        }
+        fn choose(
+            &mut self,
+            predicted: &Vec<u32>,
+            choices: &[Option<(Sampling, u64)>],
+        ) -> Result<Vec<u32>> {
+            Ok(choices
+                .iter()
+                .zip(predicted)
+                .map(|(c, &t)| if c.is_some() { t } else { 0 })
+                .collect())
+        }
+        fn reset(&mut self) -> Result<()> {
+            self.slots.fill(Memory::empty());
+            Ok(())
+        }
+    }
+
+    /// The tokens `request` gets alone (its prompt and new tokens fit
+    /// `MAX_LEN`, as `submit` checks).
+    fn alone(request: &Request) -> Vec<u32> {
+        let mut memory = Memory::empty();
+        for (i, &t) in request.prompt.iter().enumerate() {
+            memory.absorb(t, i);
+        }
+        let mut tokens = vec![memory.next()];
+        loop {
+            let &last = tokens.last().unwrap();
+            if last == EOS || request.stop.contains(&last) || tokens.len() >= request.max_new {
+                return tokens;
+            }
+            memory.absorb(last, request.prompt.len() + tokens.len() - 1);
+            tokens.push(memory.next());
+        }
+    }
+
+    #[test]
+    fn a_server_over_any_executor_gives_each_request_its_tokens_alone() {
+        let mut seed = 5u64;
+        let mut below = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let requests: Vec<Request> = (0..40)
+            .map(|id| {
+                let len = 1 + below(300) as usize;
+                Request {
+                    id,
+                    prompt: (0..len).map(|_| 4 + below(57) as u32).collect(),
+                    max_new: 1 + below(100) as usize,
+                    sampling: Sampling::greedy(),
+                    stop: if id % 3 == 0 { vec![10, 11] } else { vec![] },
+                }
+            })
+            .collect();
+        let mut server = Server::with_executor(HostExecutor { slots: vec![Memory::empty(); 4] });
+        for request in &requests {
+            server.submit(request.clone()).unwrap();
+        }
+        let completions = server.run().unwrap();
+        assert_eq!(completions.len(), requests.len());
+        for completion in completions {
+            let request = &requests[completion.id as usize];
+            assert_eq!(completion.tokens, alone(request), "request {}", request.id);
+        }
+    }
+
     #[test]
     fn rejects_invalid_token_and_context_overflow_before_admission() {
         let mut request = Request {
@@ -363,12 +500,12 @@ mod tests {
             sampling: Sampling::greedy(),
             stop: vec![],
         };
-        assert!(validate_request(&request, 2, 2).is_ok());
+        assert!(request.validate(2, 2).is_ok());
         request.prompt[0] = 2;
-        assert!(validate_request(&request, 2, 2).is_err());
+        assert!(request.validate(2, 2).is_err());
         request.prompt[0] = 1;
         request.max_new = usize::MAX;
-        assert!(validate_request(&request, 2, 2).is_err());
+        assert!(request.validate(2, 2).is_err());
     }
 
     #[test]
