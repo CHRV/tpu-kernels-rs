@@ -25,6 +25,79 @@
 /// output sits among the inputs does not matter). The calls are those a hand-written kernel
 /// makes, so the Mosaic is the same.
 ///
+/// A parameter with `#[scratch]` is scratch the body owns, taken **by value** (write `mut` to
+/// borrow it mutably, as DMAs do). Its type says what is declared, through its
+/// [`ScratchParam`](crate::ScratchParam) implementation, and the attribute gives that type's
+/// `Spec`:
+///
+/// | type | attribute | declared with |
+/// |---|---|---|
+/// | `VmemBuf<D, K>` | `#[scratch(dtype, dims)]` | `Signature::scratch_vmem` |
+/// | `DmaSem` | `#[scratch]` | `scratch_dma_semaphore` |
+/// | `DmaBuf<D, K>` | `#[scratch(dtype, dims)]` | `scratch_vmem`, then `scratch_dma_semaphore` |
+/// | `Slots<D, K>` | `#[scratch(dtype, [2, rows, ..])]` | `scratch_slots` (a buffer, two semaphores) |
+/// | `Smem<D, K>` | `#[scratch(dtype, dims)]` | `scratch_smem` |
+///
+/// `#[scratch(spec)]` passes one expression as the spec, for a type of your own. Scratch is
+/// one list of its own, in parameter order: a `DmaBuf` takes two entries next to each other,
+/// `Slots` three. Scratch that lives in a scope only stays in the body (`Kx::run_scoped`).
+///
+/// ```
+/// use tpu_kiln::{DmaSem, Float, FloatDType, Hbm, VmemBuf};
+///
+/// /// `x * 2`, through VMEM.
+/// #[tpu_kiln::kernel]
+/// fn double_hbm(
+///     #[hbm(FloatDType::F32, [8, 128])] x: &Hbm<2, Float>,
+///     #[hbm(FloatDType::F32, [8, 128])] out: &mut Hbm<2, Float>,
+///     #[scratch(FloatDType::F32, [8, 128])] mut buffer: VmemBuf<2, Float>,
+///     #[scratch] mut semaphore: DmaSem,
+/// ) {
+///     buffer.fetch(&x.all(), &mut semaphore);
+///     buffer.store(buffer.load() * 2.0);
+///     buffer.write_back(&out.all(), &mut semaphore);
+/// }
+///
+/// double_hbm()?;
+/// # Ok::<(), tpu_kiln::KilnError>(())
+/// ```
+///
+/// A scratch spec is checked like an operand's (here, rustc points at the attribute: expected
+/// `Spec<2, Float>`, found `Spec<2, Int>`):
+///
+/// ```compile_fail,E0308
+/// use tpu_kiln::{Float, IntDType, VmemBuf};
+///
+/// #[tpu_kiln::kernel]
+/// fn bad(#[scratch(IntDType::S32, [8, 128])] _buffer: VmemBuf<2, Float>) {}
+/// ```
+///
+/// and a DMA in flight still borrows its buffer, so the body cannot read it before the wait:
+///
+/// ```compile_fail,E0502
+/// use tpu_kiln::{DmaSem, Float, FloatDType, Hbm, VmemBuf};
+///
+/// #[tpu_kiln::kernel]
+/// fn bad(
+///     #[hbm(FloatDType::F32, [8, 128])] x: &Hbm<2, Float>,
+///     #[scratch(FloatDType::F32, [8, 128])] mut buffer: VmemBuf<2, Float>,
+///     #[scratch] mut semaphore: DmaSem,
+/// ) {
+///     let dma = buffer.copy_in(&x.all(), &mut semaphore);
+///     let _ = buffer.load();
+///     dma.wait();
+/// }
+/// ```
+///
+/// A scratch is not a reference (without the `&`, this compiles):
+///
+/// ```compile_fail
+/// use tpu_kiln::DmaSem;
+///
+/// #[tpu_kiln::kernel]
+/// fn bad(#[scratch] _semaphore: &DmaSem) {}
+/// ```
+///
 /// `#[kernel(..)]` takes `grid = bounds` (anything `Into<Vec<i64>>`; a blocked operand needs
 /// one), `parallel` (every grid axis `Parallel`; otherwise they are `Arbitrary`),
 /// `name = expr` and `configure = f`, an `FnOnce(&mut Signature)` called after the operands
@@ -108,11 +181,12 @@
 /// }
 /// ```
 ///
-/// The twins of the four above, which compile:
+/// The twins of the last four operand examples and of the scratch reference above, which
+/// compile:
 ///
 /// ```
 /// use tpu_kernel::IndexMap;
-/// use tpu_kiln::{Float, FloatDType, Vmem};
+/// use tpu_kiln::{DmaSem, Float, FloatDType, Vmem};
 ///
 /// #[tpu_kiln::kernel]
 /// fn good(#[vmem(FloatDType::F32, [8, 128])] x: &Vmem<2, Float>) {
@@ -128,8 +202,12 @@
 /// ) {
 ///     let _ = x.load();
 /// }
+///
+/// #[tpu_kiln::kernel]
+/// fn good_scratch(#[scratch] _semaphore: DmaSem) {}
 /// # good()?;
 /// # good_blocked()?;
+/// # good_scratch()?;
 /// # Ok::<(), tpu_kiln::KilnError>(())
 /// ```
 pub use tpu_kiln_macros::kernel;

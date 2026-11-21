@@ -2,7 +2,7 @@
 //! semaphores and remote copies, each against the same kernel written with raw calls.
 
 use tpu_kernel::{DmaOptions, Ix, Kernel, OperandSpec, ScratchSpec};
-use tpu_kiln::{Dim, Float, FloatDType, Peer, Signature, Spec, build};
+use tpu_kiln::{Dim, DmaSem, Float, FloatDType, Hbm, Kx, Peer, Signature, Spec, build};
 use tpu_types::spec;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -127,7 +127,23 @@ fn a_remote_copy_records_what_the_raw_remote_copy_records() -> Result {
         kx.copy_remote(&x.all(), &out.all(), &mut send, &mut receive, 3).wait();
         Ok(())
     })?;
-    same(&raw, &typed)
+    same(&raw, &typed)?;
+
+    // The same with `#[tpu_kiln::kernel]`: the two semaphores are scratch parameters.
+    #[tpu_kiln::kernel(configure = |s| s.configure(|def| def.collective_id(0)))]
+    fn remote_copy(
+        kx: Kx,
+        #[hbm(FloatDType::F32, [8, 128])] x: &Hbm<2, Float>,
+        #[hbm(FloatDType::F32, [8, 128])] out: &mut Hbm<2, Float>,
+        #[scratch] mut send: DmaSem,
+        #[scratch] mut receive: DmaSem,
+    ) {
+        let barrier = kx.barrier_semaphore();
+        barrier.signal_remote(1, Peer::from(3));
+        barrier.wait(1);
+        kx.copy_remote(&x.all(), &out.all(), &mut send, &mut receive, 3).wait();
+    }
+    same(&raw, &remote_copy()?)
 }
 
 fn vmem_remote_def(name: &str) -> tpu_kernel::KernelDef {

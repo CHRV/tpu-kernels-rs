@@ -2,8 +2,9 @@
 //!
 //! Only the signature is rewritten. Each operand parameter becomes the `Signature` call a
 //! hand-written kernel makes, in parameter order, and is opened at the start of the body with
-//! the type the parameter declares; every other parameter is a parameter of the function that
-//! builds the kernel. The body is pasted untouched, so rustc checks it and the operations in it
+//! the type the parameter declares; a `#[scratch]` parameter is declared and opened by the
+//! `ScratchParam` implementation of its type; every other parameter is a parameter of the
+//! function that builds the kernel. The body is pasted untouched, so rustc checks it and the operations in it
 //! keep their lines.
 use proc_macro2::{Span, TokenStream};
 use quote::{ToTokens, format_ident, quote, quote_spanned};
@@ -85,6 +86,16 @@ struct Operand {
     alias: Option<Ident>,
 }
 
+/// A `#[scratch]` parameter: a value the body owns, declared by its type.
+struct Scratch {
+    pat: Pat,
+    ty: Type,
+    /// The spec, `()`, one expression or `Spec::new(dtype, dims)`.
+    spec: TokenStream,
+    /// The span of the attribute: declaring and opening errors point there.
+    span: Span,
+}
+
 /// The arguments of `#[kernel(..)]`.
 #[derive(Default)]
 struct Settings {
@@ -136,6 +147,7 @@ fn unknown_setting(arg: &Expr) -> syn::Error {
 enum Param {
     Context(Box<FnArg>),
     Operand(Box<Operand>),
+    Scratch(Box<Scratch>),
     Plain(FnArg),
 }
 
@@ -145,6 +157,7 @@ fn classify(mut arg: FnArg) -> syn::Result<Param> {
     };
     let mut spec = None;
     let mut alias = None;
+    let mut scratch = None;
     let mut kept = Vec::new();
     for attr in std::mem::take(&mut param.attrs) {
         if let Some(place) = Place::of(&attr) {
@@ -152,6 +165,11 @@ fn classify(mut arg: FnArg) -> syn::Result<Param> {
                 return Err(syn::Error::new_spanned(attr, "an operand takes one spec"));
             }
             spec = Some((place, attr));
+        } else if attr.path().is_ident("scratch") {
+            if scratch.is_some() {
+                return Err(syn::Error::new_spanned(attr, "a scratch takes one spec"));
+            }
+            scratch = Some(attr);
         } else if attr.path().is_ident("alias") {
             alias = Some(attr.parse_args::<Ident>()?);
         } else {
@@ -163,6 +181,21 @@ fn classify(mut arg: FnArg) -> syn::Result<Param> {
         Type::Reference(r) => Some(r.mutability.is_some()),
         _ => None,
     };
+    if let Some(attr) = scratch {
+        if let Some((_, spec)) = spec {
+            return Err(syn::Error::new_spanned(spec, "a scratch is not an operand"));
+        }
+        if alias.is_some() {
+            return Err(syn::Error::new_spanned(&param.pat, "`#[alias]` is for operands"));
+        }
+        if reference.is_some() {
+            return Err(syn::Error::new_spanned(
+                &param.ty,
+                "a scratch is owned by the body: take it by value (`mut` to borrow it mutably)",
+            ));
+        }
+        return Ok(Param::Scratch(Box::new(scratch_param(&attr, param)?)));
+    }
     let Some((place, attr)) = spec else {
         if reference.is_some() {
             return Err(syn::Error::new_spanned(
@@ -212,6 +245,34 @@ fn classify(mut arg: FnArg) -> syn::Result<Param> {
     })))
 }
 
+/// The `#[scratch]` parameter `param`, whose attribute is `attr`.
+fn scratch_param(attr: &Attribute, param: &syn::PatType) -> syn::Result<Scratch> {
+    let args: Vec<Expr> = match &attr.meta {
+        syn::Meta::Path(_) => Vec::new(),
+        _ => attr
+            .parse_args_with(Punctuated::<Expr, Token![,]>::parse_terminated)?
+            .into_iter()
+            .collect(),
+    };
+    let span = attr.span();
+    // The spec is the `Spec` associated type of the parameter's type, which the macro does not
+    // know: none (`()`), one expression of that type, or the dtype and the dims of a buffer.
+    // `Spec::new` is written out, so that a dtype of another kind or dims of another rank are
+    // a type mismatch at the attribute.
+    let spec = match args.as_slice() {
+        [] => quote_spanned!(span=> ()),
+        [spec] => spec.to_token_stream(),
+        [dtype, dims] => quote_spanned!(span=> ::tpu_kiln::Spec::new(#dtype, #dims)),
+        _ => {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "expected `#[scratch]`, `#[scratch(spec)]` or `#[scratch(dtype, [dims..])]`",
+            ));
+        }
+    };
+    Ok(Scratch { pat: (*param.pat).clone(), ty: (*param.ty).clone(), spec, span })
+}
+
 /// The `D` and `K` of an operand type `&Vmem<D, K>` (or `Hbm`, `Smem`), if it is written so.
 fn rank_and_kind(ty: &Type) -> Option<(&GenericArgument, &GenericArgument)> {
     let Type::Reference(r) = ty else { return None };
@@ -247,6 +308,7 @@ pub(crate) fn kernel(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
     }
     let mut context = None;
     let mut operands = Vec::new();
+    let mut scratches = Vec::new();
     let mut plain = Vec::new();
     for arg in sig.inputs.iter().cloned() {
         match classify(arg)? {
@@ -255,6 +317,7 @@ pub(crate) fn kernel(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
                 return Err(syn::Error::new_spanned(arg, "the kernel has one context"));
             }
             Param::Operand(operand) => operands.push(*operand),
+            Param::Scratch(scratch) => scratches.push(*scratch),
             Param::Plain(arg) => plain.push(arg),
         }
     }
@@ -323,6 +386,20 @@ pub(crate) fn kernel(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
         let (kx, args) = (at(&kx, o), at(&args, o));
         open.push(quote_spanned! {o.span=>
             let #name: #ty = #borrow #kx.#open_method(#args, #h)?;
+        });
+    }
+    // Scratch is a list of its own in the kernel declaration: in parameter order, wherever the
+    // operands are.
+    for (n, s) in scratches.iter().enumerate() {
+        let at = |name: &Ident| Ident::new(&name.to_string(), mixed_at(s.span));
+        let h = at(&format_ident!("__kiln_scratch_{n}"));
+        let (builder, kx, args) = (at(&builder), at(&kx), at(&args));
+        let (pat, ty, spec) = (&s.pat, &s.ty, &s.spec);
+        declare.push(quote_spanned! {s.span=>
+            let #h = <#ty as ::tpu_kiln::ScratchParam>::declare(&mut #builder, #spec);
+        });
+        open.push(quote_spanned! {s.span=>
+            let #pat: #ty = <#ty as ::tpu_kiln::ScratchParam>::open(#kx, #args, #h)?;
         });
     }
     for o in operands.iter().filter(|o| o.alias.is_some()) {

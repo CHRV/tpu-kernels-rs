@@ -5,7 +5,9 @@
 use tpu_kernel::{
     Comparison, DType, Ix, Kernel, OperandSpec, PipelineOperand, ScratchSpec, StreamSource,
 };
-use tpu_kiln::{Dim, FloatDType, Piped, Signature, Source, Spec, UIntDType};
+use tpu_kiln::{
+    Dim, Float, FloatDType, Hbm, Kx, Piped, Signature, Slots, Source, Spec, UIntDType, Vmem,
+};
 use tpu_types::{TensorSpec, spec};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -75,7 +77,28 @@ fn stream_in_records_what_the_raw_stream_in_records() -> Result {
         total.store(sum);
         Ok(())
     })?;
-    same(&raw, &typed)
+    same(&raw, &typed)?;
+
+    // The same with `#[tpu_kiln::kernel]`: the slots are a scratch parameter.
+    #[tpu_kiln::kernel(configure = |s| s.checked_memory())]
+    fn double_buffer(
+        kx: Kx,
+        #[hbm(FloatDType::F32, [ROWS, COLS])] x: &Hbm<2, Float>,
+        #[vmem(FloatDType::F32, [ROWS, COLS])] doubled: &mut Vmem<2, Float>,
+        #[vmem(FloatDType::F32, [CHUNK, COLS])] total: &mut Vmem<2, Float>,
+        #[scratch(FloatDType::F32, [2, CHUNK, COLS])] mut slots: Slots<3, Float>,
+    ) {
+        let zeros = total.zeros();
+        let sum = kx.stream_in(&x.all(), &mut slots, zeros, |i, chunk, sum| {
+            let value = chunk.load();
+            let twice = value * value.splat(2.0);
+            let start = (i * CHUNK as i32).multiple_of(CHUNK as i32);
+            doubled.store_at([Dim::ds(start, CHUNK)], twice);
+            sum + value
+        });
+        total.store(sum);
+    }
+    same(&raw, &double_buffer()?)
 }
 
 #[test]
@@ -297,5 +320,43 @@ fn chunk_stream_records_what_the_raw_chunk_stream_records() -> Result {
         stream.finish();
         Ok(())
     })?;
-    same(&raw, &typed)
+    same(&raw, &typed)?;
+
+    // The same with `#[tpu_kiln::kernel]`: two slot pairs as scratch parameters.
+    #[tpu_kiln::kernel]
+    fn weight_stream(
+        kx: Kx,
+        #[hbm(FloatDType::F32, [1024, 256])] a: &Hbm<2, Float>,
+        #[hbm(FloatDType::F32, [128, 256])] b: &Hbm<2, Float>,
+        #[hbm(FloatDType::F32, [512, 512])] c: &Hbm<2, Float>,
+        #[hbm(FloatDType::F32, [512, 256])] d: &Hbm<2, Float>,
+        #[vmem(FloatDType::F32, [8, 512])] out: &mut Vmem<2, Float>,
+        #[scratch(FloatDType::F32, [2, 256, 256])] wide: Slots<3, Float>,
+        #[scratch(FloatDType::F32, [2, 128, 512])] deep: Slots<3, Float>,
+    ) {
+        let sources = [a, b, c, d]
+            .iter()
+            .zip(&SOURCES)
+            .map(|(input, &(_, _, rows, pair))| Source::new(&input.all(), pair, rows))
+            .collect();
+        let mut stream = kx.chunk_stream(vec![wide, deep], sources);
+        out.store(out.zeros());
+        let rows = kx.iota([8, 512], 0);
+        for (j, &(_, columns, _, _)) in SOURCES.iter().enumerate() {
+            let target = [Dim::All, Dim::ds(0, columns)];
+            stream.next(|i, chunk| {
+                let sum = chunk.load().sum(0);
+                let weight = (i + 1).to_float().broadcast_like(sum);
+                let sum = (sum * weight).broadcast_to([8, columns]);
+                let picked = rows.slice([0, 0], [8, columns]);
+                let own = picked.eq_tile(picked.splat(j as f64));
+                let sum = own.select(sum, sum.splat(0.0));
+                out.store_at(target, out.load_at(target) + sum);
+            });
+            let old = out.load();
+            out.store(old + kx.full([8, 512], FloatDType::F32, 0.0));
+        }
+        stream.finish();
+    }
+    same(&raw, &weight_stream()?)
 }

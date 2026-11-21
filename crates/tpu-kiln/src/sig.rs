@@ -7,7 +7,7 @@ use tpu_kernel::{Args, Grid, IndexMap, Kernel, KernelDef, OperandSpec, ScratchSp
 use tpu_types::{DType, TensorSpec};
 
 use crate::cx::{KilnError, Kx, build};
-use crate::dma::{DmaSem, Hbm, VmemBuf};
+use crate::dma::{DmaBuf, DmaSem, Hbm, VmemBuf};
 use crate::kind::{Data, Target};
 use crate::mem::Vmem;
 use crate::scalar::{ScalarKind, Smem};
@@ -418,8 +418,8 @@ impl<'c> Kx<'c> {
         args: &mut Args,
         buffer: ScratchVmem<D, K>,
         semaphore: ScratchSem,
-    ) -> Result<crate::DmaBuf<'c, D, K>, KilnError> {
-        Ok(crate::DmaBuf::new(
+    ) -> Result<DmaBuf<'c, D, K>, KilnError> {
+        Ok(DmaBuf::new(
             self.open_scratch_vmem(args, buffer)?,
             self.open_scratch_semaphore(args, semaphore)?,
         ))
@@ -433,5 +433,103 @@ impl<'c> Kx<'c> {
         slots: ScratchSlots<D, K>,
     ) -> Result<Slots<'c, D, K>, KilnError> {
         self.scratch_slots(args, slots.index, slots.index + 1)
+    }
+}
+
+/// A value the body of a kernel owns and the kernel declares as scratch: what a `#[scratch]`
+/// parameter of [`crate::kernel`] is, chosen by its type.
+///
+/// `declare` adds the scratch to a [`Signature`] and `open` takes it back in the body, with
+/// the same calls a hand-written kernel makes, so a kernel declared either way records the
+/// same operations. An implementation for a type of its own (several buffers declared
+/// together, say) calls the `Signature::scratch_*` and `Kx::open_*` methods, never
+/// [`Signature::configure`], which would leave the scratch count behind.
+pub trait ScratchParam<'c>: Sized {
+    /// What declaring it takes: a [`Spec`] for a buffer, `()` for a semaphore.
+    type Spec;
+    /// What the declaration gives back; it outlives the body's context, so it names no `'c`.
+    type Handle;
+
+    /// Declares the scratch.
+    fn declare(signature: &mut Signature, spec: Self::Spec) -> Self::Handle;
+
+    /// Takes the declared scratch in the body.
+    #[track_caller]
+    fn open(kx: Kx<'c>, args: &mut Args, handle: Self::Handle) -> Result<Self, KilnError>;
+}
+
+impl<'c, const D: usize, K: Data> ScratchParam<'c> for VmemBuf<'c, D, K> {
+    type Spec = Spec<D, K>;
+    type Handle = ScratchVmem<D, K>;
+
+    fn declare(signature: &mut Signature, spec: Spec<D, K>) -> ScratchVmem<D, K> {
+        signature.scratch_vmem(spec)
+    }
+
+    #[track_caller]
+    fn open(kx: Kx<'c>, args: &mut Args, handle: ScratchVmem<D, K>) -> Result<Self, KilnError> {
+        kx.open_scratch_vmem(args, handle)
+    }
+}
+
+impl<'c> ScratchParam<'c> for DmaSem<'c> {
+    type Spec = ();
+    type Handle = ScratchSem;
+
+    fn declare(signature: &mut Signature, (): ()) -> ScratchSem {
+        signature.scratch_dma_semaphore()
+    }
+
+    #[track_caller]
+    fn open(kx: Kx<'c>, args: &mut Args, handle: ScratchSem) -> Result<Self, KilnError> {
+        kx.open_scratch_semaphore(args, handle)
+    }
+}
+
+/// A buffer, then the semaphore of its copies, declared one after the other.
+impl<'c, const D: usize, K: Data> ScratchParam<'c> for DmaBuf<'c, D, K> {
+    type Spec = Spec<D, K>;
+    type Handle = (ScratchVmem<D, K>, ScratchSem);
+
+    fn declare(signature: &mut Signature, spec: Spec<D, K>) -> Self::Handle {
+        (signature.scratch_vmem(spec), signature.scratch_dma_semaphore())
+    }
+
+    #[track_caller]
+    fn open(
+        kx: Kx<'c>,
+        args: &mut Args,
+        (buffer, semaphore): Self::Handle,
+    ) -> Result<Self, KilnError> {
+        kx.open_dma_buf(args, buffer, semaphore)
+    }
+}
+
+/// The two slots of a stream: a buffer of `spec` (`[2, rows, ...]`) and two semaphores.
+impl<'c, const D: usize, K: Data> ScratchParam<'c> for Slots<'c, D, K> {
+    type Spec = Spec<D, K>;
+    type Handle = ScratchSlots<D, K>;
+
+    fn declare(signature: &mut Signature, spec: Spec<D, K>) -> ScratchSlots<D, K> {
+        signature.scratch_slots(spec)
+    }
+
+    #[track_caller]
+    fn open(kx: Kx<'c>, args: &mut Args, handle: ScratchSlots<D, K>) -> Result<Self, KilnError> {
+        kx.open_slots(args, handle)
+    }
+}
+
+impl<'c, const D: usize, K: Data + ScalarKind> ScratchParam<'c> for Smem<'c, D, K> {
+    type Spec = Spec<D, K>;
+    type Handle = ScratchSmem<D, K>;
+
+    fn declare(signature: &mut Signature, spec: Spec<D, K>) -> ScratchSmem<D, K> {
+        signature.scratch_smem(spec)
+    }
+
+    #[track_caller]
+    fn open(kx: Kx<'c>, args: &mut Args, handle: ScratchSmem<D, K>) -> Result<Self, KilnError> {
+        kx.open_scratch_smem(args, handle)
     }
 }

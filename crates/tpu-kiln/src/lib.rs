@@ -200,7 +200,7 @@ pub mod __private {
 }
 pub use scalar::{Index, Scalar, ScalarKind, Smem};
 pub use sig::{
-    HbmIn, HbmOut, In, Out, Prefetch, ScratchSem, ScratchSlots, ScratchSmem, ScratchVmem,
-    Signature, SmemIn, SmemOut, Spec,
+    HbmIn, HbmOut, In, Out, Prefetch, ScratchParam, ScratchSem, ScratchSlots, ScratchSmem,
+    ScratchVmem, Signature, SmemIn, SmemOut, Spec,
 };
 pub use tile::{Tile, lift1, lift2};
