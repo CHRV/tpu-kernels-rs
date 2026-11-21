@@ -35,7 +35,14 @@ case_list!(
     max_pool_backward_3x3,
     max_pool_backward_ceil,
     max_pool_backward_dilated,
+    avg_pool_global,
 );
+
+fn avg_pool_global<B: Backend>(d: &B::Device) -> Vec<TensorData> {
+    let x = B::float_from_data(matrix(2 * 3 * 13, 13, 84), d);
+    let x = B::float_reshape(x, [2, 3, 13, 13].into());
+    vec![float::<B>(B::avg_pool2d(x, [13, 13], [13, 13], [0, 0], false, false))]
+}
 
 /// A window of max pooling: kernel, stride, padding and dilation.
 type Window = ([usize; 2], [usize; 2], [usize; 2], [usize; 2]);

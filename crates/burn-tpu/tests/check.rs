@@ -5,7 +5,7 @@
 
 mod common;
 
-use burn_backend::ops::{BoolTensorOps, FloatTensorOps, IntTensorOps};
+use burn_backend::ops::{BoolTensorOps, FloatTensorOps, IntTensorOps, ModuleOps};
 use burn_backend::{Backend, BoolStore, TensorData};
 use burn_tpu::{Tpu, TpuDevice, take_checked_programs};
 use common::{ready, verify};
@@ -45,6 +45,15 @@ fn unsupported_operations_fail_at_the_read() {
     let y = Tpu::float_cumsum(x, 0);
     let error = ready(Tpu::float_into_data(y)).expect_err("cumsum is not lowered yet");
     assert!(error.to_string().contains("does not support CumSum"), "{error}");
+}
+
+#[test]
+fn non_global_average_pool_is_rejected() {
+    let device = TpuDevice::Check(4);
+    let x = Tpu::float_from_data(TensorData::new(vec![1.0f32; 16], [1, 1, 4, 4]), &device);
+    let y = Tpu::avg_pool2d(x, [2, 2], [2, 2], [0, 0], false, false);
+    let error = ready(Tpu::float_into_data(y)).expect_err("non-global pooling is not implemented");
+    assert!(error.to_string().contains("only a single unpadded global window"), "{error}");
 }
 
 #[test]

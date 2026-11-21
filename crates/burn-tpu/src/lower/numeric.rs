@@ -236,13 +236,24 @@ fn mean_of<K: Reducible + Arith>(
     out: &TensorIr,
     axes: &[usize],
 ) -> Result<(), Error> {
-    let count: f64 = axes.iter().map(|&axis| input.shape[axis] as f64).product();
     let x = cx.input(input)?;
+    let mean = mean_value::<K>(cx, x, axes)?;
+    cx.output(out, mean)
+}
+
+/// The mean of `x` over `axes`, kept with size 1, computed as `K`: a sum
+/// stored in `x`'s dtype, divided by the number of elements.
+pub(crate) fn mean_value<K: Reducible + Arith>(
+    cx: &mut Lowering,
+    x: Value,
+    axes: &[usize],
+) -> Result<Value, Error> {
+    let dims = cx.g.spec(x)?.dims.clone();
+    let count: f64 = axes.iter().map(|&axis| dims[axis] as f64).product();
     let sum = cx.reduce_value::<K>(x, axes, Combine::Sum)?;
     let shape = cx.g.spec(sum)?.dims.clone();
     let key = key("mean_of", &[count]);
-    let mean = cx.map::<K, K>(&key, &[sum], &shape, |_, t| t[0] / t[0].splat(count))?;
-    cx.output(out, mean)
+    cx.map::<K, K>(&key, &[sum], &shape, |_, t| t[0] / t[0].splat(count))
 }
 
 /// The largest absolute value of `input` over `axes`, kept with size 1.

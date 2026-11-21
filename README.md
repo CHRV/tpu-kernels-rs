@@ -38,6 +38,11 @@ tpu-kernel → mosaic-ir → mosaic-export → tpu-hlo → tpu-pjrt → libtpu.s
 The execution stack does not depend on pliron. Kernels and programs can be
 lowered and inspected without a TPU or an installed `libtpu.so`.
 
+The Burn backend lowers unpadded global 2-D average pooling (including SqueezeNet's
+13×13 window) to a spatial reduction. Other average-pooling windows and its
+backward pass remain unsupported. Its Mosaic has been verified locally;
+numerical validation on TPU is pending.
+
 ## Rust kernel frontends
 
 `tpu-kiln` writes kernels as ordinary Rust functions over typed tiles (`Tile<D, K>`: a static

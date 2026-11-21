@@ -1,14 +1,15 @@
 //! Neural-network modules (`ModuleOperationIr`): linear layers, layer
 //! normalization, attention, convolutions (in `conv`) and max pooling (in
-//! `pool`). Average pooling, interpolation, embeddings and the rest stay
-//! unsupported.
+//! `pool`). Global average pooling is supported; other average pooling,
+//! interpolation, embeddings and the rest stay unsupported.
 
-use burn_ir::{AttentionOpIr, LayerNormOpIr, ModuleOperationIr as Op, TensorIr};
+use burn_ir::{AttentionOpIr, AvgPool2dOpIr, LayerNormOpIr, ModuleOperationIr as Op, TensorIr};
 use tpu_kiln::{Float, FloatDType, Tile};
 use tpu_types::{DType, TensorSpec};
 
 use super::activation::softmax;
 use super::conv;
+use super::numeric::mean_value;
 use super::pool;
 use super::{Lowering, dims, key, scalar, unsupported};
 use crate::Error;
@@ -29,8 +30,28 @@ pub(crate) fn lower(cx: &mut Lowering, op: &Op) -> Result<(), Error> {
         Op::MaxPool2d(op) => pool::max_pool2d(cx, op),
         Op::MaxPool2dWithIndices(op) => pool::max_pool2d_with_indices(cx, op),
         Op::MaxPool2dWithIndicesBackward(op) => pool::max_pool2d_with_indices_backward(cx, op),
+        Op::AvgPool2d(op) => global_avg_pool2d(cx, op),
         _ => Err(unsupported(op)),
     }
+}
+
+/// A single unpadded window covering the whole spatial plane, the 13x13
+/// average pool of SqueezeNet: a mean over the plane, summed in `f32` and
+/// cast to its declared storage type once. General windows and the backward
+/// are not implemented.
+fn global_avg_pool2d(cx: &mut Lowering, op: &AvgPool2dOpIr) -> Result<(), Error> {
+    let input = dims(&op.x);
+    let &[_, _, h, w] = &input[..] else {
+        return Err(Error::Unsupported(format!("avg_pool2d of {input:?}")));
+    };
+    if op.padding != [0, 0] || op.kernel_size != [h as usize, w as usize] {
+        return Err(Error::Unsupported(
+            "avg_pool2d: only a single unpadded global window is supported".to_owned(),
+        ));
+    }
+    let x = cx.input_as(&op.x, DType::F32)?;
+    let average = mean_value::<Float>(cx, x, &[2, 3])?;
+    cx.output(&op.out, average)
 }
 
 /// The rows of a tensor of `dims` (the product of all but its last
