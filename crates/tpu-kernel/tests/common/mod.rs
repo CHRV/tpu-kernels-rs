@@ -10,7 +10,8 @@ use mosaic_ir::pliron::linked_list::ContainsLinkedList;
 use mosaic_ir::pliron::op::Op;
 use mosaic_ir::pliron::operation::Operation;
 use mosaic_ir::pliron::region::Region;
-use mosaic_ir::pliron::r#type::Typed;
+use mosaic_ir::pliron::r#type::{TypeHandle, Typed};
+use mosaic_ir::syntax::{attr_syntax, type_syntax};
 use mosaic_ir::types::MemRefType;
 use tpu_kernel::Kernel;
 
@@ -85,6 +86,48 @@ pub fn store_targets(kernel: &Kernel) -> Vec<Option<usize>> {
             arguments.iter().position(|argument| *argument == target)
         })
         .collect()
+}
+
+/// The MLIR result types of each op named `name`, in pre-order.
+pub fn result_types(kernel: &Kernel, name: &str) -> Vec<Vec<String>> {
+    let ctx = kernel.context();
+    ops_named(kernel, name)
+        .into_iter()
+        .map(|op| {
+            let op = op.deref(ctx);
+            (0..op.get_num_results())
+                .map(|i| spelled(ctx, op.get_result(i).get_type(ctx)))
+                .collect()
+        })
+        .collect()
+}
+
+/// The MLIR types of the kernel function's arguments.
+pub fn argument_types(kernel: &Kernel) -> Vec<String> {
+    let ctx = kernel.context();
+    let Some(func) = ops_named(kernel, "func.func").first().copied() else {
+        return Vec::new();
+    };
+    let Some(region) = func.deref(ctx).regions().next() else {
+        return Vec::new();
+    };
+    let Some(entry) = region.deref(ctx).iter(ctx).next() else {
+        return Vec::new();
+    };
+    entry.deref(ctx).arguments().map(|argument| spelled(ctx, argument.get_type(ctx))).collect()
+}
+
+/// The MLIR spelling of the kernel function's attribute `key`.
+pub fn kernel_attribute(kernel: &Kernel, key: &str) -> Option<String> {
+    let ctx = kernel.context();
+    let func = ops_named(kernel, "func.func").first().copied()?;
+    let operation = func.deref(ctx);
+    let (_, attr) = operation.attributes.0.iter().find(|(name, _)| name.to_string() == key)?;
+    attr_syntax(&**attr, ctx).ok()
+}
+
+fn spelled(ctx: &Context, ty: TypeHandle) -> String {
+    type_syntax(ty, ctx).unwrap_or_else(|e| e.to_string())
 }
 
 /// Asserts that `expected` occurs in `names` in this order, other names

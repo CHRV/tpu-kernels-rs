@@ -1,12 +1,15 @@
 # Kiln test cases vs this port
 
-Source: `torch_tpu/csrc/internal/mosaic/kiln/kiln_test.cc` (44 tests, IR checked
-with FileCheck) and `kiln_e2e_test.cc` (13 tests, run on a TPU). Status as of
-2026-11-02 (first port 2026-10-22, with 35 and 6 tests); the tests added since
-are ported in `crates/tpu-kernel/tests/kiln_ports.rs`, which checks the same
-ops in the same order on the built module. "Covered" means an example or test here exercises the same
-feature, not that the IR text is identical. Many Kiln checks are C++-only
-(`EXPECT_DEATH` on API misuse, `DType`/`Shape` accessors).
+Source: `torch_tpu/csrc/internal/mosaic/kiln/kiln_test.cc` (68 tests, IR checked
+with FileCheck) and `kiln_e2e_test.cc` (25 tests, run on a TPU), synced with
+torch_tpu `2860c5740` (2026-11-21). Earlier syncs: 2026-10-22 (35 and 6 tests)
+and `4b2709094` (2026-10-30, 44 and 13 tests; this file once dated it
+2026-11-02). The tests added since the first port are ported in
+`crates/tpu-kernel/tests/kiln_ports.rs`, which checks the same ops in the same
+order on the built module. "Covered" means an example or test here exercises
+the same feature, not that the IR text is identical. Many Kiln checks are
+C++-only (`EXPECT_DEATH` on API misuse, `DType`/`Shape` accessors). The second
+table lists the tests added after `4b2709094`.
 
 | Kiln test | Status | Here |
 |---|---|---|
@@ -41,6 +44,35 @@ feature, not that the IR text is identical. Many Kiln checks are C++-only
 | CanonicalizeFoldsMemRefSliceAndEliminatesDeadOps | n/a | no slice/squeeze chains on SMEM scalars are ever emitted |
 | e2e TileAndScalarControlFlowOperations | covered | `control_flow`, `fori_loop` |
 | e2e GridKernelWithHbmAndDma | covered | `dma_options`, `double_buffer` |
+
+Added upstream after `4b2709094` (2026-10-30 to 2026-11-21):
+
+| Kiln test (commit) | Status | Here |
+|---|---|---|
+| OnlyPresentSpecsBecomeOperands, 8 cases (c7693dd11) | covered | operands are declared one by one, so a kernel has only those it declares; `kiln_ports.rs` checks the arguments and `scratch_operands` of all 8 combinations |
+| IfReturnsValues (b41b4ca7b) | covered | `when_else`, `cond_inferred` with an `f32` and with `(f32, tile)` results (`kiln_ports.rs`) |
+| Concat (625bbb86f) | covered | `concatenate`: one tile records nothing, as in Kiln (`kiln_ports.rs`) |
+| WindowedLoad, WindowedLoadDynamicOffset (339220dc4) | covered | `load` of `at([Ix::ds(16, 19), Ix::ds(128, 100)])`: one `vector.load` of `vector<19x100xbf16>`, no `shape_cast` (`kiln_ports.rs`) |
+| e2e WindowedLoadConcatAndValueIf (339220dc4) | IR only, TPU run pending | built in `kiln_ports.rs`; no example runs it yet |
+| EmitPipelineContraction, e2e PipelinedBlockPairSums, PipelinedBlocksInAnyOrder (73a0c4eb0) | not covered | output blocks over several steps |
+| EmitPipelineMultiSlotInput, EmitPipelineRejectsInvalidNumSlots, e2e PipelinedMultiSlotInput, PipelinedMixedSlots1dWithNonZeroBegin (d22dc96a2) | not covered | more than two input slots |
+| EmitPipelineWithSqueezedDim, EmitPipelineWithSqueezedOutputDim, EmitPipelineRejectsSqueezedMinorDims, e2e PipelinedSumOfSqueezedSlices, PipelinedSqueezedInputOutputStreaming (216b47a32) | not covered | squeezed block dimensions (`pl.squeezed`) |
+| ScalesTheSecondMinorDimByTheBitwidthRatio (10 cases), UntypedRefBitcastPreservesMemorySpace, RejectsInvalidShapesAndDTypes, e2e BitcastU8RowsToI32Words (41b084a5c) | not covered | `tpu.memref_bitcast` is not in `mosaic-ir`; it needs the op, a Pallas golden and an example |
+| e2e EqualityOfBoolMasks, InequalityOfBoolMasks (db208e9fd) | not covered | no `==` / `!=` of masks |
+| e2e BoolAndOnes, BoolAndZeros (a83e24984) | not covered | no mask constant (`full` takes no `pred`) |
+| HbmInSpecWithIndexMapIsRejected, HbmOutSpecWithIndexMapIsRejected (9f62e55a6) | covered by the types | `OperandSpec::hbm` takes no index map; only `blocked` (VMEM) does |
+| IndexMapWithoutGridIsRejected | covered | `errors.rs` `blocked_operands_need_a_grid` |
+| HbmRefCannotBeUsedAsVmemRef | covered by the types | an `HbmRef` is not a `Vmem` (`errors.rs` `hbm_operands_cannot_be_loaded_as_vmem`) |
+| InvalidRefAccessesFail | covered | too many indices, empty and out-of-bounds windows, `concatenate` of nothing, of mismatched dtypes, ranks or sizes and out of range axis: `KernelError`s (`kiln_ports.rs`); a masked store takes a `Mask` by type |
+| TileMismatchedTypesFail | covered, one difference | `f32` with `s32`, `&` of floats, `reciprocal` of integers are errors (`kiln_ports.rs`); an `s32` and a `u32` tile go together in tpu-kernel (both `i32` vectors), where tpu-kiln's `Int` and `UInt` kinds keep them apart |
+| SemaphoreArrayIndexingIsValidated | covered | wrong index count or a constant index out of range: `KernelError::Index` (`kiln_ports.rs`) |
+| SmemLoadAndStoreRequire0dRefs | covered, Rust form | `smem_load` / `smem_store` take one index per dimension, checked (`kiln_ports.rs`) |
+| SemaphoreAllocationRequiresStaticPositiveShape, SemaphoreSignalAndWaitAreValidated | not covered | `ScratchSpec::DmaSemaphores(0)`, an empty `SemaphoreGrid` and a `signal` of 0 are not rejected here; a DMA semaphore cannot be signalled (types) and amounts are `i32` (types) |
+| RewrapHandleWithMismatchedTypeFails, DTypePropertiesTest | n/a | C++ handle and `DType` API |
+
+Kiln's 9f62e55a6, e7c97ad21, ae1996edd, f735d6ce8, 750668025, 4c6745694 and
+2f4208ea2 (refs typed by memory space, `ValueHandle`, errors returned instead
+of aborting) bring the C++ API closer to this one and change no IR.
 
 Left out on purpose: Kiln's operator
 overloads, and the `EXPECT_DEATH` messages (our errors are `KernelError`
