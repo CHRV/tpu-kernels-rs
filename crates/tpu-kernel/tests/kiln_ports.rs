@@ -1103,3 +1103,70 @@ fn semaphore_and_smem_indices_are_checked() {
         });
     assert!(kernel.is_ok());
 }
+
+/// Kiln's e2e `EqualityOfBoolMasks` / `InequalityOfBoolMasks` (built here,
+/// not run): `(x > 0) == (x > 1)` and `!=`, as an exclusive or (and a not),
+/// with no `arith.cmpi` on `i1` vectors.
+fn mask_comparison(equal: bool) -> Result<Kernel, KernelError> {
+    let t = OperandSpec::vmem(spec::f32([8, 128]));
+    Kernel::builder(if equal { "bool_mask_eq" } else { "bool_mask_ne" })
+        .grid(Grid::new([1]))
+        .input(t.clone())
+        .output(t)
+        .build(|k, args| {
+            let x = k.load(&args.input(0)?)?;
+            let (zero, one) = (k.splat(0.0, x)?, k.splat(1.0, x)?);
+            let positive = k.compare_tiles(x, Comparison::Gt, zero)?;
+            let above_one = k.compare_tiles(x, Comparison::Gt, one)?;
+            let same = if equal {
+                k.mask_eq(positive, above_one)?
+            } else {
+                k.mask_ne(positive, above_one)?
+            };
+            let out = k.select_tiles(same, one, zero)?;
+            k.store(&args.output(0)?, out)
+        })
+}
+
+#[test]
+fn masks_compare_by_exclusive_or() {
+    for equal in [true, false] {
+        let names = op_names(&mask_comparison(equal).unwrap());
+        assert_eq!(count(&names, "arith.cmpi"), 0);
+        assert_eq!(count(&names, "arith.cmpf"), 2);
+        // `!=` is one `xori`; `==` a second one, with all-true.
+        assert_eq!(count(&names, "arith.xori"), if equal { 2 } else { 1 });
+        assert_in_order(&names, &["arith.cmpf", "arith.cmpf", "arith.xori", "arith.select"]);
+    }
+    let mismatched = Kernel::builder("bad_masks").grid(Grid::new([1])).build(|k, _| {
+        let (a, b) = (k.mask_full(&[8, 128], true), k.mask_full(&[16, 128], true));
+        k.mask_eq(a, b).map(drop)
+    });
+    assert!(matches!(mismatched, Err(KernelError::Shape(_))));
+}
+
+/// Kiln's e2e `BoolAndOnes` / `BoolAndZeros` (built here, not run): a
+/// select on a constant mask.
+fn constant_mask(value: bool) -> Result<Kernel, KernelError> {
+    Kernel::builder(if value { "bool_and_ones" } else { "bool_and_zeros" })
+        .grid(Grid::new([1]))
+        .output(OperandSpec::vmem(spec::f32([8, 128])))
+        .build(|k, args| {
+            let mask = k.mask_full(&[8, 128], value);
+            let ones = k.full(&[8, 128], DType::F32, 1.0)?;
+            let zeros = k.full(&[8, 128], DType::F32, 0.0)?;
+            let out = k.select_tiles(mask, ones, zeros)?;
+            k.store(&args.output(0)?, out)
+        })
+}
+
+#[test]
+fn constant_masks() {
+    for value in [true, false] {
+        let kernel = constant_mask(value).unwrap();
+        let names = op_names(&kernel);
+        assert_in_order(&names, &["arith.constant", "arith.select", "tpu.vector_store"]);
+        let mask = vec!["vector<8x128xi1>".to_owned()];
+        assert!(result_types(&kernel, "arith.constant").contains(&mask));
+    }
+}

@@ -60,8 +60,8 @@ Added upstream after `4b2709094` (2026-10-30 to 2026-11-21):
 | EmitPipelineMultiSlotInput, EmitPipelineRejectsInvalidNumSlots, e2e PipelinedMultiSlotInput, PipelinedMixedSlots1dWithNonZeroBegin (d22dc96a2) | not covered | more than two input slots |
 | EmitPipelineWithSqueezedDim, EmitPipelineWithSqueezedOutputDim, EmitPipelineRejectsSqueezedMinorDims, e2e PipelinedSumOfSqueezedSlices, PipelinedSqueezedInputOutputStreaming (216b47a32) | not covered | squeezed block dimensions (`pl.squeezed`) |
 | ScalesTheSecondMinorDimByTheBitwidthRatio (10 cases), UntypedRefBitcastPreservesMemorySpace, RejectsInvalidShapesAndDTypes, e2e BitcastU8RowsToI32Words (41b084a5c) | not covered | `tpu.memref_bitcast` is not in `mosaic-ir`; it needs the op, a Pallas golden and an example |
-| e2e EqualityOfBoolMasks, InequalityOfBoolMasks (db208e9fd) | not covered | no `==` / `!=` of masks |
-| e2e BoolAndOnes, BoolAndZeros (a83e24984) | not covered | no mask constant (`full` takes no `pred`) |
+| e2e EqualityOfBoolMasks, InequalityOfBoolMasks (db208e9fd) | IR only, TPU run pending | `mask_eq` = `mask_not(mask_xor)`, `mask_ne` = `mask_xor`, as Kiln lowers them (no `arith.cmpi` on `i1` vectors); built in `kiln_ports.rs`, Mosaic accepted by `check.py`; no example runs them yet, and tpu-kiln has no `==` / `!=` of `Mask` tiles yet |
+| e2e BoolAndOnes, BoolAndZeros (a83e24984) | IR only, TPU run pending | `mask_full(dims, value)` (a `dense<true>` / `dense<false>` `i1` constant, where Kiln broadcasts a `Bool` scalar) and `full(.., 1.0)` for `Ones`; built in `kiln_ports.rs`, Mosaic accepted by `check.py`; no `Pred` constant scalar |
 | HbmInSpecWithIndexMapIsRejected, HbmOutSpecWithIndexMapIsRejected (9f62e55a6) | covered by the types | `OperandSpec::hbm` takes no index map; only `blocked` (VMEM) does |
 | IndexMapWithoutGridIsRejected | covered | `errors.rs` `blocked_operands_need_a_grid` |
 | HbmRefCannotBeUsedAsVmemRef | covered by the types | an `HbmRef` is not a `Vmem` (`errors.rs` `hbm_operands_cannot_be_loaded_as_vmem`) |

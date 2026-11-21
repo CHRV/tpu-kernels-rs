@@ -4,7 +4,7 @@
 use mosaic_ir::attributes::CombiningKind;
 use mosaic_ir::dialects::arith::{
     AndIOp, CmpFOp, CmpFPredicate, CmpIOp, CmpIPredicate, ConstantOp, ExtFOp, ExtSIOp, ExtUIOp,
-    FPToSIOp, FPToUIOp, OrIOp, SIToFPOp, SelectOp, TruncFOp, TruncIOp, UIToFPOp,
+    FPToSIOp, FPToUIOp, OrIOp, SIToFPOp, SelectOp, TruncFOp, TruncIOp, UIToFPOp, XOrIOp,
 };
 use mosaic_ir::dialects::math::{
     AbsFOp, Atan2Op, CeilOp, CosOp, ErfOp, ExpOp, FloorOp, Log1pOp, LogOp, PowFOp, RoundEvenOp,
@@ -323,6 +323,33 @@ impl KernelBuilder<'_> {
         self.check_masks(lhs, rhs)?;
         let op = OrIOp::new(self.ctx, lhs.value, rhs.value);
         Ok(Mask { value: self.push(op).result(self.ctx), ..lhs })
+    }
+
+    /// A mask of shape `dims` holding `value` everywhere (Kiln's
+    /// `Splat(Bool(value), dims)`).
+    pub fn mask_full(&mut self, dims: &[i64], value: bool) -> Mask {
+        let ty = self.vector_ty(dims.to_vec(), DType::Pred);
+        let op = ConstantOp::int_splat(self.ctx, i64::from(value), ty);
+        Mask { value: self.push(op).result(self.ctx), ty }
+    }
+
+    /// Elementwise logical exclusive or.
+    pub fn mask_xor(&mut self, lhs: Mask, rhs: Mask) -> Result<Mask, KernelError> {
+        self.check_masks(lhs, rhs)?;
+        let op = XOrIOp::new(self.ctx, lhs.value, rhs.value);
+        Ok(Mask { value: self.push(op).result(self.ctx), ..lhs })
+    }
+
+    /// Where two masks agree (`lhs == rhs` on booleans): `!(lhs ^ rhs)`, as
+    /// Kiln lowers it, which keeps `arith.cmpi` off `i1` vectors.
+    pub fn mask_eq(&mut self, lhs: Mask, rhs: Mask) -> Result<Mask, KernelError> {
+        let differ = self.mask_xor(lhs, rhs)?;
+        Ok(self.mask_not(differ))
+    }
+
+    /// Where two masks differ (`lhs != rhs` on booleans): `lhs ^ rhs`.
+    pub fn mask_ne(&mut self, lhs: Mask, rhs: Mask) -> Result<Mask, KernelError> {
+        self.mask_xor(lhs, rhs)
     }
 
     // Conversions.
