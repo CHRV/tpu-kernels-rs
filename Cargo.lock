@@ -5523,6 +5523,7 @@ version = "0.1.0"
 dependencies = [
  "tpu-kernel",
  "tpu-kiln",
+ "tpu-runtime",
  "tpu-types",
 ]
 

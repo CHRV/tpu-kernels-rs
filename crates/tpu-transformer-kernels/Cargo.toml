@@ -10,5 +10,7 @@ publish.workspace = true
 tpu-kernel.workspace = true
 tpu-kiln.workspace = true
 tpu-types.workspace = true
+[dev-dependencies]
+tpu-runtime.workspace = true
 [lints]
 workspace = true
