@@ -55,7 +55,15 @@ pub(crate) fn run(
         }
         None => pending,
     };
-    let mut operations = schedule::canonical(now);
+    let mut operations = match schedule::canonical(now) {
+        Ok(operations) => operations,
+        Err(selected) => {
+            // Each selected stream is a prefix of the corresponding later
+            // stream. Restore it so an invalid dependency cycle loses no work.
+            state.pending.splice(0..0, selected);
+            return Err(Error::Lowering("cyclic stream or tensor dependencies".to_owned()));
+        }
+    };
     // The tensors whose last use these operations are: those they drop, and
     // those they read for the last time (`ReadWrite`), which no `Drop`
     // follows (Burn's `HandleContainer` frees them at that read too).

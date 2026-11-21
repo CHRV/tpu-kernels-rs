@@ -90,7 +90,7 @@ pub(crate) fn split(
 /// The operations of `pending` in canonical order: among the operations
 /// whose inputs are computed, the first one of the stream with the smallest
 /// number, again and again.
-pub(crate) fn canonical(pending: Vec<Pending>) -> Vec<OperationIr> {
+pub(crate) fn canonical(pending: Vec<Pending>) -> Result<Vec<OperationIr>, Vec<Pending>> {
     let producers: HashMap<TensorId, usize> = pending
         .iter()
         .enumerate()
@@ -99,13 +99,19 @@ pub(crate) fn canonical(pending: Vec<Pending>) -> Vec<OperationIr> {
         .collect();
     let mut waiting = vec![0usize; pending.len()];
     let mut readers: Vec<Vec<usize>> = vec![Vec::new(); pending.len()];
+    let mut previous = HashMap::new();
     for (index, entry) in pending.iter().enumerate() {
-        let sources: HashSet<usize> = entry
+        let mut sources: HashSet<usize> = entry
             .op
             .inputs()
             .filter_map(|t| producers.get(&t.id).copied())
             .filter(|&source| source != index)
             .collect();
+        // Data dependencies alone do not preserve a stream's order: a later
+        // independent op could otherwise pass one waiting on another stream.
+        if let Some(source) = previous.insert(entry.stream, index) {
+            sources.insert(source);
+        }
         waiting[index] = sources.len();
         for source in sources {
             readers[source].push(index);
@@ -127,8 +133,11 @@ pub(crate) fn canonical(pending: Vec<Pending>) -> Vec<OperationIr> {
             }
         }
     }
+    if order.len() != pending.len() {
+        return Err(pending);
+    }
     let mut slots: Vec<Option<OperationIr>> = pending.into_iter().map(|p| Some(p.op)).collect();
-    order.into_iter().filter_map(|index| slots[index].take()).collect()
+    Ok(order.into_iter().filter_map(|index| slots[index].take()).collect())
 }
 
 #[cfg(test)]
@@ -137,13 +146,42 @@ mod tests {
     use std::future::Future;
     use std::task::{Context, Poll, Waker};
 
+    use burn_backend::DType;
     use burn_backend::ops::FloatTensorOps;
     use burn_backend::{Backend, TensorData};
+    use burn_ir::{FloatOperationIr, OperationIr, TensorId, TensorIr, UnaryOpIr};
     use burn_std::id::StreamId;
 
     use crate::{Tpu, TpuDevice, take_checked_programs};
 
     type Tensor = <Tpu as burn_backend::BackendTypes>::FloatTensorPrimitive;
+
+    fn unary(stream: u64, input: u64, output: u64) -> super::Pending {
+        let tensor = |id| TensorIr::uninit(TensorId::new(id), [1].into(), DType::F32);
+        super::Pending {
+            stream,
+            op: OperationIr::Float(
+                DType::F32,
+                FloatOperationIr::Exp(UnaryOpIr { input: tensor(input), out: tensor(output) }),
+            ),
+        }
+    }
+
+    #[test]
+    fn later_independent_operation_does_not_pass_waiting_stream_predecessor() {
+        // Stream 1's first op needs stream 2. Its second op is independent.
+        let ordered = super::canonical(vec![unary(2, 10, 11), unary(1, 11, 12), unary(1, 20, 21)])
+            .expect("acyclic");
+        let outputs: Vec<_> =
+            ordered.iter().flat_map(|op| op.outputs().map(|t| t.id.value())).collect();
+        assert_eq!(outputs, [11, 12, 21]);
+    }
+
+    #[test]
+    fn cycle_is_reported_without_discarding_operations() {
+        let pending = vec![unary(1, 11, 12), unary(1, 10, 11)];
+        assert_eq!(super::canonical(pending).expect_err("cycle").len(), 2);
+    }
 
     /// The output of a read, which is ready at once.
     fn ready<T>(future: impl Future<Output = T>) -> T {
