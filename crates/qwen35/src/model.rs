@@ -16,6 +16,7 @@ use crate::kernels::{self, CACHE_BLOCK, CONV_TAPS, DELTA_CHUNK, DELTA_HEAD_DIM, 
 use crate::loader::{Loader, Part};
 use crate::passes::{self, Calls, Memory, Pass, PassModel};
 use crate::sampling::Sampling;
+use crate::speculative::{self, Limits, Speculated, Verifier};
 use crate::split::{CoreSum, Split};
 use crate::vision::{ImageEmbedding, VisionTower};
 use crate::weights::{Layer, Weights, weight_specs};
@@ -112,6 +113,18 @@ impl State {
                 }
             })
             .sum()
+    }
+
+    /// The rotary position of the text token at cache position `position`.
+    fn rotary(&self, position: usize) -> usize {
+        (position as i64 + self.rope_delta).max(0) as usize
+    }
+
+    /// The M-RoPE positions of row `r` of a chunk of text at cache position
+    /// `at`: its rotary position on every axis, as [`Model::step`] rotates
+    /// the same token.
+    fn text_rotary(&self, at: usize, r: usize) -> [usize; 3] {
+        [self.rotary(at + r); 3]
     }
 }
 
@@ -490,8 +503,10 @@ impl Model {
         Ok(self.runtime.upload(&array)?)
     }
 
-    /// Reads `tokens` at positions `start..`, [`CHUNK`] tokens at a time,
-    /// and returns the hidden state of the last one.
+    /// Reads `tokens` at cache positions `start..`, [`CHUNK`] tokens at a
+    /// time, and returns the hidden state of the last one. After an image
+    /// ([`Self::read_segments`]), the tokens are rotated at their M-RoPE
+    /// positions, as [`Self::step`] rotates them.
     pub fn read(&self, state: &mut State, tokens: &[u32], start: usize) -> Result<Hidden> {
         let chunks = self.read_chunks(state, tokens, start, None)?;
         let (x, count) = chunks.last().ok_or_else(|| Error::Request("nothing to read".into()))?;
@@ -512,7 +527,7 @@ impl Model {
         for (n, chunk) in tokens.chunks(CHUNK).enumerate() {
             let at = start + n * CHUNK;
             let x = self.embed_chunk(chunk)?;
-            let rope = self.rotation(CHUNK, |r| [at + r; 3])?;
+            let rope = self.rotation(CHUNK, |r| state.text_rotary(at, r))?;
             let x = self.read_chunk(state, &x, (at, chunk.len()), &rope, saved.as_deref_mut())?;
             chunks.push((x, chunk.len()));
         }
@@ -539,7 +554,7 @@ impl Model {
         let ids = self.ints(&[(token / 16) as i32, (token % 16) as i32])?;
         let span = self.ints(&[position as i32, 1])?;
         // Every row is the token, at its position.
-        let rotary = (position as i64 + state.rope_delta).max(0) as usize;
+        let rotary = state.rotary(position);
         let [cos, sin_lo, sin_hi] = self.rotation(ROWS as usize, |_| [rotary; 3])?;
         let inputs = [&ids, &span, &cos, &sin_lo, &sin_hi];
         hidden(self.run_pass(&self.passes.step, &inputs, &mut state.layers, None)?)
@@ -623,16 +638,9 @@ impl Model {
         })
     }
 
-    /// [`Self::generate`] with greedy speculative decoding.
-    ///
-    /// The model has read the tokens before position `committed`; `pending`
-    /// are produced tokens it has yet to read, the last of them is followed
-    /// by the guess `draft`. One chunked pass reads `pending + [draft]`: if
-    /// its prediction after `pending` is `draft`, both `draft` and the
-    /// prediction after it are new tokens and the pass is kept; otherwise its
-    /// prediction replaces `draft`, the recurrent states are put back, and
-    /// `pending` grows by that token. The multi-token head then guesses the
-    /// next draft from the hidden states the pass computed.
+    /// [`Self::generate`] with greedy speculative decoding
+    /// ([`speculative::speculate`]): the multi-token head guesses each draft
+    /// from the hidden states of the pass before.
     fn generate_speculative(&self, prompt: &[u32], max_new: usize) -> Result<Generation> {
         let eos = self.config.eos_token_id;
         let started = Instant::now();
@@ -654,44 +662,10 @@ impl Model {
         let prompt_time = started.elapsed();
 
         let started = Instant::now();
-        let mut tokens = vec![first];
-        let (mut committed, mut pending) = (prompt.len(), vec![first]);
-        let (mut drafted, mut accepted) = (0, 0);
-        while tokens.len() < max_new && !tokens.contains(&eos) {
-            if committed + pending.len() + 1 > self.max_len || pending.len() + 1 > CHUNK {
-                break;
-            }
-            let mut block = pending.clone();
-            block.push(draft);
-            let mut saved = Vec::new();
-            let chunks = self.read_chunks(&mut state, &block, committed, Some(&mut saved))?;
-            let (x, _) = chunks.first().ok_or_else(|| Error::Request("nothing read".into()))?;
-            let predicted = self.predictions(x)?;
-            let r = pending.len();
-            drafted += 1;
-            if predicted[r - 1] == draft {
-                accepted += 1;
-                let bonus = predicted[r];
-                tokens.extend([draft, bonus]);
-                let mut next = block[1..].to_vec();
-                next.push(bonus);
-                draft = self.mtp_draft(&mut state, x, &next, committed)?;
-                committed += r + 1;
-                pending = vec![bonus];
-            } else {
-                let correct = predicted[r - 1];
-                tokens.push(correct);
-                self.restore(&mut state, saved);
-                let mut next = pending[1..].to_vec();
-                next.push(correct);
-                draft = self.mtp_draft(&mut state, x, &next, committed)?;
-                pending.push(correct);
-            }
-        }
-        if let Some(end) = tokens.iter().position(|&t| t == eos) {
-            tokens.truncate(end + 1);
-        }
-        tokens.truncate(max_new);
+        let limits = Limits { prompt_len: prompt.len(), max_new, max_len: self.max_len, eos };
+        let mut device = OnDevice { model: self, state: &mut state, saved: Vec::new(), x: None };
+        let Speculated { tokens, drafted, accepted } =
+            speculative::speculate(&mut device, limits, first, draft)?;
         Ok(Generation {
             prompt_tokens: prompt.len(),
             tokens,
@@ -701,12 +675,6 @@ impl Model {
             drafted,
             accepted,
         })
-    }
-
-    /// The greedy prediction after each of the first [`ROWS`] rows of a
-    /// chunk's last-layer output.
-    fn predictions(&self, x: &DeviceArray) -> Result<Vec<u32>> {
-        picks(&self.head_of(x, 0)?.picks)
     }
 
     /// Runs the multi-token head on the chunk `x` of hidden states at
@@ -1290,6 +1258,39 @@ fn hidden(results: Vec<DeviceArray>) -> Result<Hidden> {
 }
 
 /// The token picked for each row (`s32[ROWS, 128]`, lane 0).
+/// Speculative decoding on the device: the chunked pass, the head and the
+/// multi-token head of `model`, on `state`.
+struct OnDevice<'a> {
+    model: &'a Model,
+    state: &'a mut State,
+    /// The recurrent states the last pass replaced.
+    saved: Vec<(DeviceArray, DeviceArray)>,
+    /// The last pass's last-layer output.
+    x: Option<DeviceArray>,
+}
+
+impl Verifier for OnDevice<'_> {
+    fn read(&mut self, block: &[u32], start: usize, row: usize) -> Result<Vec<u32>> {
+        let mut saved = Vec::new();
+        let chunks = self.model.read_chunks(self.state, block, start, Some(&mut saved))?;
+        self.saved = saved;
+        let (x, _) =
+            chunks.into_iter().next().ok_or_else(|| Error::Request("nothing read".into()))?;
+        let predicted = picks(&self.model.head_of(&x, row)?.picks)?;
+        self.x = Some(x);
+        Ok(predicted)
+    }
+
+    fn undo(&mut self) {
+        self.model.restore(self.state, std::mem::take(&mut self.saved));
+    }
+
+    fn draft(&mut self, next: &[u32], start: usize) -> Result<u32> {
+        let x = self.x.as_ref().ok_or_else(lost)?;
+        self.model.mtp_draft(self.state, x, next, start)
+    }
+}
+
 fn picks(array: &DeviceArray) -> Result<Vec<u32>> {
     let values = array.to_host()?.to_f32().map_err(array_error)?;
     Ok(values.chunks(LANES).map(|row| row[0] as u32).collect())
@@ -1354,4 +1355,22 @@ fn compile_passes(
         head: calls.head_of(&model)?.compile(runtime)?,
         mtp: calls.mtp(&model)?.map(|g| g.compile(runtime)).transpose()?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_read_in_chunks_is_rotated_like_text_read_token_by_token() {
+        // `read_segments` leaves a negative delta after an image, whose
+        // tokens take fewer positions than cache rows; `step` clamps at 0.
+        for rope_delta in [0, -667, -2000] {
+            let state = State { rope_delta, layers: Vec::new(), mtp: None };
+            for (at, r) in [(1000, 0), (1000, 5), (1024, 127)] {
+                let stepped = state.rotary(at + r);
+                assert_eq!(state.text_rotary(at, r), [stepped; 3], "delta {rope_delta}");
+            }
+        }
+    }
 }

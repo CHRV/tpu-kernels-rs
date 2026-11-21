@@ -15,6 +15,7 @@ mod loader;
 mod model;
 mod passes;
 mod sampling;
+mod speculative;
 mod split;
 mod tokenizer;
 mod vision;
