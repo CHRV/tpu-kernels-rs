@@ -42,20 +42,21 @@ pub(crate) fn run(
     engine: &dyn Engine,
     target: Option<TensorId>,
 ) -> Result<(), Error> {
-    let mut pending = std::mem::take(&mut state.pending);
-    for entry in &mut pending {
-        entry.op.visit_mut(&mut Resolve(state));
-    }
+    // Waiting operations keep the ids they were registered with: a `Drop` or
+    // a `ReadWrite` read of an alias ends that alias, not its source
+    // (`Views`). Dependencies go through what the ids stand for.
+    let pending = std::mem::take(&mut state.pending);
     let now = match target {
         Some(target) => {
             let stream = StreamId::current().value;
-            let (now, later) = schedule::split(pending, &[state.resolve(target)], stream);
+            let targets = [state.resolve(target)];
+            let (now, later) = schedule::split(pending, &targets, stream, |id| state.resolve(id));
             state.pending = later;
             now
         }
         None => pending,
     };
-    let mut operations = match schedule::canonical(now) {
+    let mut operations = match schedule::canonical(now, |id| state.resolve(id)) {
         Ok(operations) => operations,
         Err(selected) => {
             // Each selected stream is a prefix of the corresponding later
@@ -77,6 +78,11 @@ pub(crate) fn run(
                 .extend(op.inputs().filter(|t| t.status == TensorStatus::ReadWrite).map(|t| t.id)),
         }
     }
+    // The program sees the tensors that have the values, before `freeable`
+    // forgets the aliases that end here.
+    for op in &mut operations {
+        op.visit_mut(&mut Resolve(state));
+    }
     let dropped = freeable(state);
     let operands = Operands::of(&mut operations, &mut state.keys);
     let result = execute(state, engine, &operations, &operands, &dropped);
@@ -91,19 +97,23 @@ pub(crate) fn run(
     result
 }
 
-/// The dead tensors (`State::dead`) that no waiting operation reads, which
-/// leave `State::dead`: they can be freed. The others stay dead until the
-/// operations that read them have run.
+/// The tensors whose values can be freed: the dead handles (`State::dead`)
+/// that no waiting operation reads leave `State::dead` and are forgotten
+/// (`Views::release`), and a value goes when its last handle does. The other
+/// dead handles stay until the operations that read them have run.
+///
+/// Waiting operations have the ids they were registered with, so a handle is
+/// waited for by its own id; an alias that waits keeps its source's value.
 pub(crate) fn freeable(state: &mut State) -> HashSet<TensorId> {
     let waited_for: HashSet<TensorId> = state
         .pending
         .iter()
         .flat_map(|entry| entry.op.inputs().chain(entry.op.outputs()).map(|t| t.id))
         .collect();
-    let (freeable, kept) =
+    let (ended, kept): (HashSet<_>, HashSet<_>) =
         std::mem::take(&mut state.dead).into_iter().partition(|id| !waited_for.contains(id));
     state.dead = kept;
-    freeable
+    ended.into_iter().filter_map(|id| state.views.release(id)).collect()
 }
 
 /// Forgets `tensors` and frees their arrays.
