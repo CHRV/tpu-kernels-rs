@@ -179,8 +179,10 @@ pub enum KernelError {
     /// The body returned while DMAs were still running.
     #[error("{0} DMA(s) started but never waited for")]
     UnawaitedDma(usize),
-    /// A DMA was started inside a `when` region and not waited for in it.
-    #[error("a DMA started inside `when` must be waited for inside it")]
+    /// A DMA was not waited for in the block that started it: started in a
+    /// region (`when`, a branch, a loop body, `run_scoped`) and waited for
+    /// outside it, or started outside and waited for inside one.
+    #[error("a DMA must be waited for in the region (`when`, loop, branch, scope) that started it")]
     DmaCrossesRegion,
     /// StableHLO given to [`KernelBuilder::splice_stablehlo`] cannot be
     /// spliced.

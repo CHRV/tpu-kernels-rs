@@ -16,6 +16,8 @@
 
 use std::marker::PhantomData;
 
+use mosaic_ir::pliron::basic_block::BasicBlock;
+use mosaic_ir::pliron::context::Ptr;
 use mosaic_ir::pliron::r#type::TypeHandle;
 use mosaic_ir::pliron::value::Value;
 use tpu_types::DType;
@@ -337,6 +339,8 @@ pub struct Dma {
     // a view of it cut to the size of a dynamic HBM view.
     pub(crate) vmem: Value,
     pub(crate) direction: Direction,
+    // The block the DMA was started in: it must be waited for there.
+    pub(crate) block: Option<Ptr<BasicBlock>>,
 }
 
 /// A DMA between two VMEM buffers in flight. It owns both buffers and the
@@ -347,6 +351,8 @@ pub struct VmemDma {
     pub(crate) src: VmemBuffer,
     pub(crate) dst: VmemBuffer,
     pub(crate) semaphore: DmaSemaphore,
+    // The block the DMA was started in: it must be waited for there.
+    pub(crate) block: Option<Ptr<BasicBlock>>,
 }
 
 /// A DMA between a VMEM buffer and an SMEM array in flight. It owns the
@@ -359,6 +365,8 @@ pub struct SmemDma {
     pub(crate) semaphore: DmaSemaphore,
     pub(crate) smem: SmemRef,
     pub(crate) to_smem: bool,
+    // The block the DMA was started in: it must be waited for there.
+    pub(crate) block: Option<Ptr<BasicBlock>>,
 }
 
 /// An HBM-to-HBM DMA in flight. It owns the semaphore until
@@ -369,6 +377,8 @@ pub struct HbmDma {
     pub(crate) semaphore: DmaSemaphore,
     pub(crate) src: Value,
     pub(crate) dst: Value,
+    // The block the DMA was started in: it must be waited for there.
+    pub(crate) block: Option<Ptr<BasicBlock>>,
 }
 
 /// Options of a DMA (Kiln's `AsyncCopyOptions`).

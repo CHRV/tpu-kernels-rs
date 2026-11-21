@@ -108,6 +108,43 @@ fn remote_copies_check_shapes() {
     assert!(matches!(result, Err(KernelError::Shape(_))));
 }
 
+/// The error of a handle taken twice, distinct from the one under test.
+fn taken() -> KernelError {
+    KernelError::Operand("handle already taken".to_owned())
+}
+
+#[test]
+fn remote_copies_are_waited_for_where_they_started() {
+    let result = Kernel::builder("swap")
+        .collective_id(0)
+        .input(OperandSpec::hbm(spec::f32([8, 128])))
+        .output(OperandSpec::hbm(spec::f32([8, 128])))
+        .scratch(ScratchSpec::DmaSemaphore)
+        .scratch(ScratchSpec::DmaSemaphore)
+        .scratch(ScratchSpec::DmaSemaphore)
+        .scratch(ScratchSpec::DmaSemaphore)
+        .build(|k, args| {
+            let (x, out) = (args.hbm_input(0)?, args.hbm_output(0)?);
+            let (send, receive) = (args.take_semaphore(0)?, args.take_semaphore(1)?);
+            let mut spare = Some((args.take_semaphore(2)?, args.take_semaphore(3)?));
+            let mut pending = Some(k.copy_remote(x, out, send, receive, 1)?);
+            let me = k.device_id();
+            let even = k.eq(me, 0);
+            k.when(even, |k| {
+                let dma = pending.take().ok_or_else(taken)?;
+                let _ = k.wait_remote(dma);
+                let (send, receive) = spare.take().ok_or_else(taken)?;
+                pending = Some(k.copy_remote(x, out, send, receive, 1)?);
+                Ok(())
+            })?;
+            if let Some(dma) = pending {
+                let _ = k.wait_remote(dma);
+            }
+            Ok(())
+        });
+    assert!(matches!(result, Err(KernelError::DmaCrossesRegion)), "{:?}", result.err());
+}
+
 #[test]
 fn all_reduce_kernels_build() {
     let plain = AllReduce::new(8, 16, 5120).kernel().unwrap();

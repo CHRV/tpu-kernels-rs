@@ -58,6 +58,158 @@ fn awaited_dma_builds() {
     assert!(result.is_ok(), "{:?}", result.err());
 }
 
+/// The error of a handle taken twice, distinct from the one under test.
+fn taken() -> KernelError {
+    KernelError::Operand("handle already taken".to_owned())
+}
+
+/// Two buffers and two semaphores, for DMAs swapped one for another.
+fn swap_kernel() -> tpu_kernel::KernelDef {
+    let t = spec::f32([8, 128]);
+    Kernel::builder("swap")
+        .grid(Grid::new([2]))
+        .input(OperandSpec::hbm(t.clone()))
+        .output(OperandSpec::hbm(t.clone()))
+        .scratch(ScratchSpec::Vmem(t.clone()))
+        .scratch(ScratchSpec::Vmem(t))
+        .scratch(ScratchSpec::DmaSemaphore)
+        .scratch(ScratchSpec::DmaSemaphore)
+}
+
+#[test]
+fn dma_swapped_inside_when_crosses_its_region() {
+    // The count of DMAs in flight is the same before and after the `when`,
+    // but the second copy is started only when the condition holds, and
+    // waited for whether or not it does.
+    let result = swap_kernel().build(|k, args| {
+        let src = args.hbm_input(0)?;
+        let (a, b) = (args.take_vmem(0)?, args.take_vmem(1)?);
+        let (sa, sb) = (args.take_semaphore(2)?, args.take_semaphore(3)?);
+        let mut pending = Some(k.copy_in(src, a, sa)?);
+        let mut spare = Some((b, sb));
+        let step = k.program_id(0)?;
+        let first = k.eq(step, 0);
+        k.when(first, |k| {
+            let dma = pending.take().ok_or_else(taken)?;
+            let _ = k.wait(dma);
+            let (b, sb) = spare.take().ok_or_else(taken)?;
+            pending = Some(k.copy_in(src, b, sb)?);
+            Ok(())
+        })?;
+        if let Some(dma) = pending {
+            let _ = k.wait(dma);
+        }
+        Ok(())
+    });
+    assert!(matches!(result, Err(KernelError::DmaCrossesRegion)), "{:?}", result.err());
+}
+
+#[test]
+fn dma_swapped_inside_fori_loop_crosses_its_region() {
+    // Hand-written double buffering: each iteration would wait for the copy
+    // of the previous one, but the body is recorded once, so every iteration
+    // waits for the same start and restarts a copy still in flight.
+    let result = swap_kernel().build(|k, args| {
+        let src = args.hbm_input(0)?;
+        let (a, b) = (args.take_vmem(0)?, args.take_vmem(1)?);
+        let (sa, sb) = (args.take_semaphore(2)?, args.take_semaphore(3)?);
+        let mut pending = Some(k.copy_in(src, a, sa)?);
+        let mut spare = Some((b, sb));
+        k.fori_loop(0, 4, (), |k, _, ()| {
+            let dma = pending.take().ok_or_else(taken)?;
+            let (a, sa) = k.wait(dma);
+            let (b, sb) = spare.replace((a, sa)).ok_or_else(taken)?;
+            pending = Some(k.copy_in(src, b, sb)?);
+            Ok(())
+        })?;
+        if let Some(dma) = pending {
+            let _ = k.wait(dma);
+        }
+        Ok(())
+    });
+    assert!(matches!(result, Err(KernelError::DmaCrossesRegion)), "{:?}", result.err());
+}
+
+#[test]
+fn dma_swapped_inside_run_scoped_crosses_its_region() {
+    // `run_scoped` runs its body once, but it is a region like the others: a
+    // DMA is waited for in the block that started it.
+    let result = swap_kernel().build(|k, args| {
+        let src = args.hbm_input(0)?;
+        let (a, b) = (args.take_vmem(0)?, args.take_vmem(1)?);
+        let (sa, sb) = (args.take_semaphore(2)?, args.take_semaphore(3)?);
+        let mut pending = Some(k.copy_in(src, a, sa)?);
+        let mut spare = Some((b, sb));
+        k.run_scoped(&[], |k, _| {
+            let dma = pending.take().ok_or_else(taken)?;
+            let _ = k.wait(dma);
+            let (b, sb) = spare.take().ok_or_else(taken)?;
+            pending = Some(k.copy_in(src, b, sb)?);
+            Ok(())
+        })?;
+        if let Some(dma) = pending {
+            let _ = k.wait(dma);
+        }
+        Ok(())
+    });
+    assert!(matches!(result, Err(KernelError::DmaCrossesRegion)), "{:?}", result.err());
+}
+
+#[test]
+fn dma_crossing_fails_the_kernel_even_if_the_region_error_is_dropped() {
+    let result = swap_kernel().build(|k, args| {
+        let (src, dst) = (args.hbm_input(0)?, args.hbm_output(0)?);
+        let (a, b) = (args.take_vmem(0)?, args.take_vmem(1)?);
+        let (sa, sb) = (args.take_semaphore(2)?, args.take_semaphore(3)?);
+        let mut pending = Some(k.copy_in(src, a, sa)?);
+        let mut spare = Some((b, sb));
+        let step = k.program_id(0)?;
+        let first = k.eq(step, 0);
+        let dropped = k.when(first, |k| {
+            let dma = pending.take().ok_or_else(taken)?;
+            let _ = k.wait(dma);
+            let (b, sb) = spare.take().ok_or_else(taken)?;
+            pending = Some(k.copy_out(b, dst, sb)?);
+            Ok(())
+        });
+        assert!(matches!(dropped, Err(KernelError::DmaCrossesRegion)));
+        if let Some(dma) = pending {
+            let _ = k.wait(dma);
+        }
+        Ok(())
+    });
+    assert!(matches!(result, Err(KernelError::DmaCrossesRegion)), "{:?}", result.err());
+}
+
+#[test]
+fn dmas_started_and_waited_in_one_region_build() {
+    let result = swap_kernel().build(|k, args| {
+        let (src, dst) = (args.hbm_input(0)?, args.hbm_output(0)?);
+        let (a, b) = (args.take_vmem(0)?, args.take_vmem(1)?);
+        let (sa, sb) = (args.take_semaphore(2)?, args.take_semaphore(3)?);
+        let step = k.program_id(0)?;
+        let first = k.eq(step, 0);
+        let mut a = Some((a, sa));
+        k.when(first, |k| {
+            let (a, sa) = a.take().ok_or_else(taken)?;
+            let dma = k.copy_in(src, a, sa)?;
+            let _ = k.wait(dma);
+            Ok(())
+        })?;
+        let mut b = Some((b, sb));
+        k.fori_loop(0, 4, (), |k, _, ()| {
+            let (b, sb) = b.take().ok_or_else(taken)?;
+            let dma = k.copy_in(src, b, sb)?;
+            let (b, sb) = k.wait(dma);
+            let dma = k.copy_out(b, dst, sb)?;
+            let _ = k.wait(dma);
+            Ok(())
+        })?;
+        Ok(())
+    });
+    assert!(result.is_ok(), "{:?}", result.err());
+}
+
 #[test]
 fn scratch_can_be_taken_once() {
     let result = dma_kernel().build(|_, args| {

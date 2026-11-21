@@ -62,6 +62,12 @@ pub struct KernelBuilder<'a> {
     grid_ids: Vec<Scalar>,
     zero_index: Option<Value>,
     pub(crate) dmas_in_flight: usize,
+    /// Set by a wait recorded in another block than the start of its DMA.
+    /// The wait methods return their buffers, not a `Result` (their callers
+    /// across the workspace and the DSLs rely on that), so the error is
+    /// reported when the region, or the kernel, is finished; it is never
+    /// cleared, so a caller that drops the region's error still fails.
+    crossed_region: bool,
     pub(crate) collective_id: Option<u32>,
     pub(crate) communicates: bool,
 }
@@ -81,13 +87,18 @@ impl<'a> KernelBuilder<'a> {
             grid_ids,
             zero_index: None,
             dmas_in_flight: 0,
+            crossed_region: false,
             collective_id: None,
             communicates: false,
         }
     }
 
-    /// Checks the body left no DMA running.
+    /// Checks the body waited for every DMA where it started it, and left
+    /// none running.
     pub(crate) fn finish(&self) -> Result<(), KernelError> {
+        if self.crossed_region {
+            return Err(KernelError::DmaCrossesRegion);
+        }
         match self.dmas_in_flight {
             0 => Ok(()),
             n => Err(KernelError::UnawaitedDma(n)),
@@ -176,7 +187,9 @@ impl<'a> KernelBuilder<'a> {
     // Control flow.
 
     /// Records `body` at `at`, then puts the insertion point back. A DMA
-    /// started in `body` must be waited for in it.
+    /// started in `body` must be waited for in it, and a DMA started outside
+    /// must not be waited for in it (see [`Self::check_wait_region`]); the
+    /// count catches DMAs left running, the blocks a DMA swapped for another.
     fn in_region<R>(
         &mut self,
         at: At,
@@ -187,7 +200,7 @@ impl<'a> KernelBuilder<'a> {
         let result = body(self);
         self.at = saved_at;
         let value = result?;
-        if self.dmas_in_flight != saved_dmas {
+        if self.crossed_region || self.dmas_in_flight != saved_dmas {
             return Err(KernelError::DmaCrossesRegion);
         }
         Ok(value)
@@ -594,14 +607,45 @@ impl<'a> KernelBuilder<'a> {
 
     // DMAs.
 
-    /// Records `op`, the start of a DMA that a later wait must end.
-    pub(crate) fn start_dma(&mut self, op: EnqueueDmaOp) {
+    /// Records `op`, the start of a DMA that a later wait must end; returns
+    /// the block it was recorded in, which the DMA's handle keeps for
+    /// [`Self::check_wait_region`].
+    pub(crate) fn start_dma(&mut self, op: EnqueueDmaOp) -> Option<Ptr<BasicBlock>> {
         self.push(op);
         self.dmas_in_flight += 1;
+        self.insertion_block()
     }
 
-    /// Records the wait of the DMA `src -> dst` that signals `semaphore`.
-    pub(crate) fn wait_dma(&mut self, semaphore: Value, src: Value, dst: Value) {
+    /// Notes a wait recorded elsewhere than in `started`, the block of its
+    /// DMA's start, as an error for the enclosing region and the kernel.
+    ///
+    /// Counting DMAs per region is not enough: a body can capture a DMA
+    /// started outside, wait for it and start another (as hand-written
+    /// double buffering does), and the count stays the same. The blocks must
+    /// be the same, not merely nested: a wait in a `when`, a loop or a branch
+    /// inside the start's block runs zero times or several times for one
+    /// start, and a wait outside the start's region runs whether or not the
+    /// start did. `run_scoped` runs its body once, but it is a block of its
+    /// own too, as for [`Self::stream_next`]: its scratch ends with it, and a
+    /// single rule is easier to keep. Streams and pipelines, which start and
+    /// wait inside one loop body, are the supported way to overlap copies
+    /// across iterations.
+    pub(crate) fn check_wait_region(&mut self, started: Option<Ptr<BasicBlock>>) {
+        if self.insertion_block() != started {
+            self.crossed_region = true;
+        }
+    }
+
+    /// Records the wait of the DMA `src -> dst` that signals `semaphore`,
+    /// started in block `started`.
+    pub(crate) fn wait_dma(
+        &mut self,
+        started: Option<Ptr<BasicBlock>>,
+        semaphore: Value,
+        src: Value,
+        dst: Value,
+    ) {
+        self.check_wait_region(started);
         let op = WaitDma2Op::new(self.ctx, semaphore, src, dst);
         self.push(op);
         self.dmas_in_flight -= 1;
@@ -631,8 +675,8 @@ impl<'a> KernelBuilder<'a> {
         let (src, vmem) = self.hbm_operand(&src.into(), &dst)?;
         let op =
             EnqueueDmaOp::with_priority(self.ctx, src, vmem, semaphore.value, options.priority);
-        self.start_dma(op);
-        Ok(Dma { buffer: dst, semaphore, hbm: src, vmem, direction: Direction::HbmToVmem })
+        let block = self.start_dma(op);
+        Ok(Dma { buffer: dst, semaphore, hbm: src, vmem, direction: Direction::HbmToVmem, block })
     }
 
     /// Starts copying `src` (VMEM) into `dst` (an [`crate::HbmRef`] or part of
@@ -659,8 +703,8 @@ impl<'a> KernelBuilder<'a> {
         let (dst, vmem) = self.hbm_operand(&dst.into(), &src)?;
         let op =
             EnqueueDmaOp::with_priority(self.ctx, vmem, dst, semaphore.value, options.priority);
-        self.start_dma(op);
-        Ok(Dma { buffer: src, semaphore, hbm: dst, vmem, direction: Direction::VmemToHbm })
+        let block = self.start_dma(op);
+        Ok(Dma { buffer: src, semaphore, hbm: dst, vmem, direction: Direction::VmemToHbm, block })
     }
 
     /// Starts copying one HBM view into another of the same shape, without
@@ -689,8 +733,8 @@ impl<'a> KernelBuilder<'a> {
         let (dst, dst_ty) = self.memref_view(dst.base.value, dst.base.memref_ty, &dst.index)?;
         self.check_dma_shapes(src_ty, dst_ty)?;
         let op = EnqueueDmaOp::with_priority(self.ctx, src, dst, semaphore.value, options.priority);
-        self.start_dma(op);
-        Ok(HbmDma { semaphore, src, dst })
+        let block = self.start_dma(op);
+        Ok(HbmDma { semaphore, src, dst, block })
     }
 
     /// Starts copying the VMEM buffer `src` into `dst`, which must have its
@@ -703,14 +747,14 @@ impl<'a> KernelBuilder<'a> {
     ) -> Result<VmemDma, KernelError> {
         self.check_dma_shapes(src.memref_ty, dst.memref_ty)?;
         let op = EnqueueDmaOp::new(self.ctx, src.access.value, dst.access.value, semaphore.value);
-        self.start_dma(op);
-        Ok(VmemDma { src, dst, semaphore })
+        let block = self.start_dma(op);
+        Ok(VmemDma { src, dst, semaphore, block })
     }
 
     /// Waits for `dma` and gives back its buffers (source, destination) and
     /// semaphore.
     pub fn wait_vmem(&mut self, dma: VmemDma) -> (VmemBuffer, VmemBuffer, DmaSemaphore) {
-        self.wait_dma(dma.semaphore.value, dma.src.access.value, dma.dst.access.value);
+        self.wait_dma(dma.block, dma.semaphore.value, dma.src.access.value, dma.dst.access.value);
         (dma.src, dma.dst, dma.semaphore)
     }
 
@@ -725,8 +769,8 @@ impl<'a> KernelBuilder<'a> {
     ) -> Result<SmemDma, KernelError> {
         self.check_dma_shapes(src.memref_ty, dst.memref_ty)?;
         let op = EnqueueDmaOp::new(self.ctx, src.access.value, dst.value, semaphore.value);
-        self.start_dma(op);
-        Ok(SmemDma { buffer: src, semaphore, smem: *dst, to_smem: true })
+        let block = self.start_dma(op);
+        Ok(SmemDma { buffer: src, semaphore, smem: *dst, to_smem: true, block })
     }
 
     /// Starts copying the SMEM array `src` into the VMEM buffer `dst`, which
@@ -740,8 +784,8 @@ impl<'a> KernelBuilder<'a> {
     ) -> Result<SmemDma, KernelError> {
         self.check_dma_shapes(src.memref_ty, dst.memref_ty)?;
         let op = EnqueueDmaOp::new(self.ctx, src.value, dst.access.value, semaphore.value);
-        self.start_dma(op);
-        Ok(SmemDma { buffer: dst, semaphore, smem: *src, to_smem: false })
+        let block = self.start_dma(op);
+        Ok(SmemDma { buffer: dst, semaphore, smem: *src, to_smem: false, block })
     }
 
     /// Waits for `dma` and gives back its buffer and semaphore.
@@ -751,23 +795,28 @@ impl<'a> KernelBuilder<'a> {
         } else {
             (dma.smem.value, dma.buffer.access.value)
         };
-        self.wait_dma(dma.semaphore.value, src, dst);
+        self.wait_dma(dma.block, dma.semaphore.value, src, dst);
         (dma.buffer, dma.semaphore)
     }
 
     /// Waits for `dma` and gives back its semaphore.
     pub fn wait_hbm(&mut self, dma: HbmDma) -> DmaSemaphore {
-        self.wait_dma(dma.semaphore.value, dma.src, dma.dst);
+        self.wait_dma(dma.block, dma.semaphore.value, dma.src, dma.dst);
         dma.semaphore
     }
 
     /// Waits for `dma` and gives back its buffer and semaphore.
+    ///
+    /// As every wait, it must be recorded in the region (`when`, a branch, a
+    /// loop body, `run_scoped`) that started the DMA, not in one nested in it
+    /// nor outside it; otherwise the region and the kernel fail with
+    /// [`KernelError::DmaCrossesRegion`].
     pub fn wait(&mut self, dma: Dma) -> (VmemBuffer, DmaSemaphore) {
         let (src, dst) = match dma.direction {
             Direction::HbmToVmem => (dma.hbm, dma.vmem),
             Direction::VmemToHbm => (dma.vmem, dma.hbm),
         };
-        self.wait_dma(dma.semaphore.value, src, dst);
+        self.wait_dma(dma.block, dma.semaphore.value, src, dst);
         (dma.buffer, dma.semaphore)
     }
 }

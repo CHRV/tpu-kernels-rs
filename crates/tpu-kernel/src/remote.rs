@@ -10,6 +10,8 @@
 use std::marker::PhantomData;
 
 use mosaic_ir::dialects::tpu::{EnqueueDmaOp, SemBarrierOp, SemSignalOp, WaitDma2Op};
+use mosaic_ir::pliron::basic_block::BasicBlock;
+use mosaic_ir::pliron::context::Ptr;
 use mosaic_ir::pliron::value::Value;
 
 use crate::KernelError;
@@ -27,6 +29,8 @@ pub struct RemoteDma<'a> {
     source: Value,
     target: Value,
     peer: Peer,
+    // The block the DMA was started in: it must be waited for there.
+    block: Option<Ptr<BasicBlock>>,
     _views: PhantomData<&'a ()>,
 }
 
@@ -84,8 +88,8 @@ impl KernelBuilder<'_> {
         self.communicates = true;
         let op =
             EnqueueDmaOp::remote(self.ctx, source, send.value, target, receive.value, device.value);
-        self.start_dma(op);
-        Ok(RemoteDma { send, receive, source, target, peer, _views: PhantomData })
+        let block = self.start_dma(op);
+        Ok(RemoteDma { send, receive, source, target, peer, block, _views: PhantomData })
     }
 
     /// Waits until `dma` has left this device and the peers' data has
@@ -94,6 +98,7 @@ impl KernelBuilder<'_> {
         // Pallas waits for the send on the local side (device and core 0;
         // the peer's literals are materialized, then dropped), then for the
         // data sent by the peer, naming the peer again.
+        self.check_wait_region(dma.block);
         self.peer_literals(&dma.peer);
         let local = self.constant(0).value;
         let op = WaitDma2Op::remote(

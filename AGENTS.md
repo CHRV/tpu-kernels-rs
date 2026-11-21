@@ -403,8 +403,9 @@ ms and each new token 37 ms.
 - Safety rules enforced by types or at build time: `VmemBuffer` and
   `DmaSemaphore` move into a `Dma` and come back only from `wait`; a
   `VmemSlice` borrows its buffer, which then cannot go into a DMA; a DMA not
-  waited for, or started inside `when` / `fori_loop` and waited outside, is a
-  `KernelError`; `stream_in` owns the slots and semaphores while it streams;
+  waited for, or waited in another region (`when`, branch, loop body,
+  `run_scoped`) than the one that started it, inside or outside, is a
+  `KernelError` (each DMA keeps the block it started in); `stream_in` owns the slots and semaphores while it streams;
   static slice bounds and loop carry types are checked.
 - Host data: `tpu_types::HostArray` (bytes + spec, `f32`/`bf16`/`s32`
   constructors) is what `CompiledKernel::run` takes and returns.
