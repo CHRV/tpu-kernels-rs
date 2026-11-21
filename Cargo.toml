@@ -16,8 +16,6 @@ mosaic-export = { path = "crates/mosaic-export" }
 mosaic-ir = { path = "crates/mosaic-ir" }
 qwen35 = { path = "crates/qwen35" }
 qwen38-flash-next = { path = "crates/qwen38-flash-next" }
-tpu-dsl = { path = "crates/tpu-dsl" }
-tpu-dsl-macros = { path = "crates/tpu-dsl-macros" }
 tpu-checkpoint = { path = "crates/tpu-checkpoint" }
 tpu-kv-cache = { path = "crates/tpu-kv-cache" }
 tpu-ops = { path = "crates/tpu-ops" }

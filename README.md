@@ -23,7 +23,6 @@ tpu-kernel → mosaic-ir → mosaic-export → tpu-hlo → tpu-pjrt → libtpu.s
 | `mosaic-ir` | pliron operations, types and attributes for Mosaic |
 | `mosaic-export` | Versioned, generic Mosaic MLIR text |
 | `tpu-kiln` / `tpu-kiln-macros` | Typed tiles, regions, DMAs and streams over `tpu-kernel`; the frontend of every kernel here |
-| `tpu-dsl` / `tpu-dsl-macros` | Restricted Rust syntax lowering to checked Mosaic kernels |
 | `tpu-kernel` | Typed kernel authoring, tiles, slicing, DMAs and collectives |
 | `tpu-hlo` | StableHLO custom calls and graphs of kernels and collectives |
 | `tpu-pjrt-sys` | Generated PJRT C bindings |
@@ -85,23 +84,12 @@ let kernel = signature.build(|kx, args| {
 to emit an example's Mosaic without a TPU. The memory checker of `tpu-kernel` is available as
 `Signature::checked_memory` (bounds, DMA leases) and `Signature::checked_initialization`
 (reads of unwritten memory, unwritten outputs). The rules are modelled in
-[`formal/`](formal/README.md); see [the DSL guide](crates/tpu-dsl/README.md) for how the former
-`tpu_dsl::kiln` maps onto it. The experimental
-[compiler translation validator](formal/compiler-validation.md) checks a
-narrow binary-arithmetic subset against actual emitted Mosaic using Lean.
+[`formal/`](formal/README.md).
 
-The optional macro frontends remain supported. The older whole-array form uses
-`Tile<ROWS, COLS>` parameters/returns and `#[entry]` launchable constructors.
-Rust checks a private typed witness of their bodies; the backend statically
-inlines the helpers. See [the device example](crates/tpu-dsl/examples/device.rs).
-The Lean certificate runner also checks nested helper calls and returned values.
-
-The newer macro form supports `Tile<T, R, C>`, const-generic functions, borrowed
-`Vmem`/`Hbm` operands, explicit owned DMA transfers and literal-bounded Rust
-`for` loops with tile carries. See [the TPU DSL example](crates/tpu-dsl/examples/tpu_dsl.rs)
-and [the design notes](docs/tpu-dsl-design.md). It emits real Mosaic with no
-Python. The ordinary compiler/runtime does not launch Lean; proof checking
-is a separate workflow under `formal/`.
+`#[tpu_kiln::kernel]` declares a kernel by the signature of a function: its operands
+(`#[vmem]`, `#[blocked]`, `#[hbm]`, `#[smem]`, `#[prefetch]`, `#[alias]`) and its scratch
+(`#[scratch]`, owned by the body) are parameters, and the other parameters are those of the
+function that builds the kernel. The former `tpu-dsl` crate, whose macros it replaces, is gone.
 
 ## Start without a TPU
 

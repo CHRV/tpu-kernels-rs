@@ -1,7 +1,7 @@
 # Agent skills for kernel work
 
 Skills for a coding agent (Claude Code and the like) that writes, ports and measures Mosaic kernels
-with this repo's Rust API (`tpu-kernel`, `tpu-dsl`). They are adapted from
+with this repo's Rust API (`tpu-kernel`, `tpu-kiln`). They are adapted from
 [`google-pytorch/tpu-agent-suite`](https://github.com/google-pytorch/tpu-agent-suite) at
 `2efe0ce` (Apache-2.0), whose skills target Pallas/JAX kernels in a vLLM serving stack, and point at
 [`openxla/tokamax`](https://github.com/openxla/tokamax) (Apache-2.0) at `622c0bb` for worked examples

@@ -23,9 +23,7 @@ tpu-kernel ──► mosaic-ir ──► mosaic-export ──► tpu-hlo ──�
 | `tpu-pjrt` | safe PJRT wrapper: plugin, client, buffers, executables | tpu-pjrt-sys, tpu-types |
 | `mosaic-ir` | pliron ops/types/attrs mirroring MLIR (`func`, `arith`, `math`, `scf`, `vector`, `tpu`) | tpu-types |
 | `mosaic-export` | pliron module → `stable_mosaic.`-prefixed generic MLIR | mosaic-ir |
-| `tpu-dsl` | Rust syntax for checked Mosaic kernels: typed `#[module]` device functions (device `for`, `if`, `match`, masks, DMAs; `tests/control_flow.rs` runs their Mosaic on uniform arrays) and the legacy `#[kernel]`; the former `tpu_dsl::kiln` module is gone, `tpu-kiln` replaces it | tpu-dsl-macros, tpu-kernel, tpu-types |
 | `tpu-kiln` | typed tiles over `tpu-kernel` (plan M0 to M5): `Tile<D, K>` with a static rank and a kind (`Float`, `Int`, `UInt`, `Mask`), dtype and dims checked at build time with the line of the kernel; the rules are modelled in `formal/KilnTypes.lean`; typed scalars (known ones folded in Rust), SMEM arrays, regions (`Kx::when` / `cond` / `for_range` / `while_loop`, values scoped to the region that defined them, loop carries typed by `Carry`), DMAs (`Hbm`, `VmemBuf`, `DmaSem`: a DMA in flight borrows its buffer) and streams (`Stream`, `run_scoped`); `#[tpu_kiln::flow]` writes them as Rust `for` / `while` / `if` / `match` (`#[device]` for loops on the TPU); the rules are modelled in `formal/KilnTypes.lean` and `formal/KilnRegions.lean`; every ported kernel keeps its Mosaic byte for byte | tpu-kernel, tpu-types |
-| `tpu-dsl-macros` | procedural macro lowering the TPU DSL | none (leaf) |
 | `tpu-kiln-macros` | `#[tpu_kiln::flow]`, the control-flow sugar of `tpu-kiln`, and `#[tpu_kiln::kernel]`, a kernel whose operands are declared on its parameters (`#[vmem]`, `#[blocked]`, `#[hbm]`, `#[smem]`, `#[prefetch]`, `#[alias]`) and its scratch (`#[scratch]`, by value, declared by the `ScratchParam` impl of its type: `VmemBuf`, `DmaSem`, `DmaBuf`, `Slots`, `Smem`) | none (leaf) |
 | `tpu-kernel` | Kiln-shaped authoring API (`Kernel`, `Ref`, `Tile`) | mosaic-ir, tpu-types |
 | `tpu-runtime` | `lower` / `lower_call` (no TPU), `Runtime::compile` / `run`, `compile_graph` (programs), `with_cores` / `upload_shards` and `compile_replicated` / `run_replicated` for several cores, and `DeviceArray` / `run_device` for arrays that stay in TPU memory | all of the above |
@@ -399,7 +397,7 @@ ms and each new token 37 ms.
     (`scf.while`, golden `while_loop`; the memory checker runs it iteration
     by iteration and needs a known condition). `Carried` (a tile or any
     scalar) and `Vec<C>` carry a number of values chosen while the kernel is
-    built (the `tpu-dsl` Kiln lowering uses them).
+    built.
 - Safety rules enforced by types or at build time: `VmemBuffer` and
   `DmaSemaphore` move into a `Dma` and come back only from `wait`; a
   `VmemSlice` borrows its buffer, which then cannot go into a DMA; a DMA not

@@ -224,12 +224,6 @@ low-level guard probes, and the boundary between safe interfaces, unsafe
 escape hatches, progress properties and trusted hardware/compiler assumptions.
 The proof runner now checks both Lean modules.
 
-The [first compiler translation validator](compiler-validation.md) links a
-small functional theorem to real DSL-generated Mosaic artifacts. Run
-`RUSTC_WRAPPER= bash formal/check-compiler.sh` for the general proof, accepted
-certificates and deliberate wrong-compilation rejection tests. Its source
-extraction and backend semantics remain explicit trusted boundaries.
-
 ## Loop-carried DMA tokens (`DmaLoop.lean`, `DmaLoop.tla`)
 
 A proposed rule, not yet in `tpu-kernel`: a started DMA is a value that owns its
