@@ -256,8 +256,9 @@ impl Lowering {
 
     /// [`Lowering::map`] with the result stored as `out` when `O` takes that
     /// dtype (otherwise as `O`'s 32-bit type, which [`Lowering::output`]
-    /// converts). Each value is a storage type of `K`, or else converted to
-    /// `K`'s 32-bit type (`f16`, booleans, 64-bit integers).
+    /// converts, widening to 64-bit integers). Each value is a storage type
+    /// of `K`, or else converted to `K`'s 32-bit type (`f16`, booleans);
+    /// 64-bit integers are refused ([`Lowering::kernel_operand`]).
     pub(crate) fn map_as<K: Compute, O: Compute>(
         &mut self,
         key: &str,
@@ -275,9 +276,17 @@ impl Lowering {
     }
 
     /// `value` as a kernel of kind `K` takes it: in its own dtype when `K`
-    /// stores that dtype, else converted to `K`'s 32-bit type.
+    /// stores that dtype, else converted to `K`'s 32-bit type. A 64-bit
+    /// integer is refused: narrowed to 32 bits, values out of that range
+    /// would wrap without a word (Burn's default integers are `I32` here,
+    /// and casts and moves of elements keep 64 bits).
     fn kernel_operand<K: Compute>(&mut self, value: Value) -> Result<Value, Error> {
         let dtype = self.g.spec(value)?.dtype;
+        if dtype::is_wide_integer(dtype) {
+            return Err(Error::Unsupported(format!(
+                "64-bit integer arithmetic ({dtype:?}, which the 32-bit kernels would wrap: cast to I32)"
+            )));
+        }
         let to = if K::storage(dtype).is_some() { dtype } else { K::DTYPE };
         self.convert(value, to)
     }

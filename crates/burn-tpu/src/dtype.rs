@@ -1,6 +1,6 @@
 //! Burn's element types and data as the arrays of this repository.
 
-use burn_backend::{BoolStore, DType, Shape, TensorData};
+use burn_backend::{BoolStore, DType, DTypeUsage, DTypeUsageSet, Shape, TensorData};
 use tpu_types::{HostArray, TensorSpec};
 
 use crate::Error;
@@ -27,6 +27,25 @@ pub(crate) fn element(dtype: DType) -> Result<tpu_types::DType, Error> {
         DType::Bool(BoolStore::Native) => T::Pred,
         other => return Err(Error::Unsupported(format!("element type {other:?}"))),
     })
+}
+
+/// What the backend does with tensors of `dtype`: everything with the
+/// element types of [`element`], except the 64-bit integers, which are
+/// stored, moved (reshapes, slices, ...) and cast, but which no kernel
+/// computes on, since the kernels compute in 32 bits at most
+/// ([`is_wide_integer`]).
+pub(crate) fn usage(dtype: DType) -> DTypeUsageSet {
+    match element(dtype) {
+        Ok(element) if is_wide_integer(element) => DTypeUsage::Storage.into(),
+        Ok(_) => DTypeUsage::general(),
+        Err(_) => DTypeUsageSet::empty(),
+    }
+}
+
+/// Whether `dtype` is a 64-bit integer, which a kernel would compute on in
+/// 32 bits, wrapping values out of their range.
+pub(crate) fn is_wide_integer(dtype: tpu_types::DType) -> bool {
+    matches!(dtype, tpu_types::DType::S64 | tpu_types::DType::U64)
 }
 
 /// The type of an array of shape `shape` and elements `dtype`.

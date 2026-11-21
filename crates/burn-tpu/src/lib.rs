@@ -20,6 +20,11 @@
 //! let y = Tpu::float_exp(x);
 //! ```
 //!
+//! Integers are `I32` by default (`TpuDevice`'s settings): the kernels
+//! compute in 32 bits at most. `I64` and `U64` tensors are stored, moved
+//! and cast, but an operation that computes on them fails at the read
+//! (`Backend::dtype_usage` reports them as storage only).
+//!
 //! [`TpuDevice::Check`] builds the same programs without a TPU and keeps them
 //! ([`take_checked_programs`]), for tests.
 //!

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use burn_backend::{DType, DTypeUsage, DTypeUsageSet, ExecutionError, Shape, TensorData};
+use burn_backend::{DType, DTypeUsageSet, ExecutionError, Shape, TensorData};
 use burn_ir::{GraphBindings, GraphId, OperationIr, TensorId, TensorIr, TensorStatus};
 use burn_router::{Graph, MultiBackendBridge, RouterChannel, RouterClient, RouterTensor};
 use burn_std::future::DynFut;
@@ -334,10 +334,7 @@ impl RouterClient for TpuClient {
     }
 
     fn dtype_usage(&self, dtype: DType) -> DTypeUsageSet {
-        match dtype::element(dtype) {
-            Ok(_) => DTypeUsage::general(),
-            Err(_) => DTypeUsageSet::empty(),
-        }
+        dtype::usage(dtype)
     }
 
     fn register_and_execute_graph(

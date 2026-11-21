@@ -88,7 +88,7 @@ pub(crate) fn lower(cx: &mut Lowering, op: &Op) -> Result<(), Error> {
 /// The bits a shift of a `dtype` tensor counts: Burn takes the amount
 /// modulo the width of the operand (`wrapping_shl`), and the kernels shift
 /// 32-bit tiles, where a shift by 32 or more is not defined. So an amount
-/// is masked to 7, 15 or 31; 64-bit values are computed in 32 bits.
+/// is masked to 7, 15 or 31 (64-bit operands are refused).
 fn shift_mask(dtype: BurnDType) -> f64 {
     match dtype {
         BurnDType::I8 | BurnDType::U8 => 7.0,

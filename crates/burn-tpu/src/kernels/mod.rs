@@ -40,7 +40,8 @@ pub(crate) trait Compute: Data {
     fn name() -> Self::Name;
     /// `dtype` as Kiln names it, when a kernel of this kind takes and gives
     /// arrays stored in it. `f16` is not one (a v5e cannot load `f16`
-    /// vectors), nor are the 64-bit types, which the program converts.
+    /// vectors), nor are the 64-bit types, which kernels do not take
+    /// (`Lowering::kernel_operand` refuses them; results widen to them).
     fn storage(dtype: DType) -> Option<Self::Name>;
     /// `tile` cast to the dtype `to`: from a storage type to the compute type
     /// after a load, and back before a store.
