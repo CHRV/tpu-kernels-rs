@@ -273,6 +273,30 @@ release's row.
   `PJRT_Executable_Serialize` / `PJRT_Executable_DeserializeAndLoad` round
   trip such executables, device assignment included.
 
+## libtpu releases (Colab v5e1, 2026-11-21)
+
+Loaded through `tpu-libtpu` from the fetched cache (`scripts/libtpu-fetch.sh`),
+`TPU_LIBTPU_VERBOSE=1`:
+
+| release | PJRT C API | platform version | StableHLO versions |
+|---|---|---|---|
+| 0.0.50 (pinned, `strict`) | 0.116 | `TFRT TPU v5 lite`, built Oct 7 2026, cl/994787025 | 0.9.0 to 1.21.0 |
+| 0.0.53.1 (`warn`) | 0.117 | `TFRT TPU v5 lite`, built Nov 17 2026, cl/1023598134 | 0.9.0 to 1.25.1 |
+
+`xla_version` is 2 on both. Every single-chip example of tpu-runtime (57,
+the 8 `pipelined_*` ones included: accumulating outputs, 3 and 4 input
+slots, a run-time `begin`) is exact on both releases. On 0.0.50,
+`TPU_XLA_OPTIONS=xla_tpu_autofdo=false,xla_jf_program_hbm_alignment_in_kib=1`
+is accepted and changes no result (`program`, `matmul`,
+`pipelined_matmul_acc`, `weight_stream`; compile times unchanged on these
+small programs). qwen35 on 0.0.50, after the fixes of this day: greedy tokens
+unchanged, speculative decoding gives the same tokens as before them (the
+second prompt's near tie at token 19, `" is"` / `" was"`, flips in both),
+and as many tokens as plain decoding at the end of the context (`--max-len
+384`); `serve --mega`: 4 of 4 requests give the tokens of the request alone;
+the AutoRound int4 checkpoint still loads (4.5 ms per token). qwen35, MoE and
+the multi-chip examples were not run on 0.0.53.1.
+
 ## Files
 
 - `mosaic/<k>.body.generic.mlir`: serialized body in generic form, the
