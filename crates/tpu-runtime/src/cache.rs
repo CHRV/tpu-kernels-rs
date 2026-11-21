@@ -1,8 +1,7 @@
 //! Compilation cache identity and concurrent, atomic publication.
 
-use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::OpenOptions;
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,23 +23,21 @@ pub(super) fn key(parts: &[&[u8]]) -> u128 {
         .fold(OFFSET, |hash, part| extend(extend(hash, &(part.len() as u64).to_le_bytes()), part))
 }
 
-pub(super) fn identity(library: &OsStr, kinds: &[String], version: (i32, i32)) -> io::Result<u128> {
+/// What a program compiled by this plugin on this hardware depends on: the
+/// plugin's sha256 (from `tpu-libtpu`, which avoids reading the file on
+/// every start; v2 keys hashed the whole file, so v2 caches are compiled
+/// again once), its PJRT C API version and the device kinds.
+pub(super) fn identity(
+    libtpu_sha256: &[u8; 32],
+    kinds: &[String],
+    version: (i32, i32),
+) -> io::Result<u128> {
     if kinds.is_empty() || kinds.iter().any(String::is_empty) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "missing device kind"));
     }
-    let mut file = File::open(library)?;
-    let mut hash = OFFSET;
-    let mut bytes = [0u8; 64 * 1024];
-    loop {
-        let count = file.read(&mut bytes)?;
-        if count == 0 {
-            break;
-        }
-        hash = extend(hash, &bytes[..count]);
-    }
     let mut identity = key(&[
-        b"tpu-runtime-cache-v2",
-        &hash.to_le_bytes(),
+        b"tpu-runtime-cache-v3",
+        libtpu_sha256,
         &version.0.to_le_bytes(),
         &version.1.to_le_bytes(),
     ]);
@@ -48,6 +45,13 @@ pub(super) fn identity(library: &OsStr, kinds: &[String], version: (i32, i32)) -
         identity = key(&[&identity.to_le_bytes(), kind.as_bytes()]);
     }
     Ok(identity)
+}
+
+/// The key of one program: the runtime's identity, the StableHLO, the
+/// serialized compile options (XLA option overrides included) and the
+/// compiler flags of `LIBTPU_INIT_ARGS`.
+pub(super) fn program_key(identity: u128, stablehlo: &str, options: &[u8], flags: &[u8]) -> u128 {
+    key(&[&identity.to_le_bytes(), stablehlo.as_bytes(), options, flags])
 }
 
 /// Each writer owns a different inode in the destination directory. Only a
@@ -99,21 +103,28 @@ mod tests {
     }
 
     #[test]
-    fn identity_changes_with_plugin_contents_api_and_hardware() {
-        let dir = Directory::new();
-        let path = dir.0.join("libtpu.so");
-        std::fs::write(&path, b"plugin one").unwrap();
-        let original = identity(path.as_os_str(), &["v5e".into()], (0, 116)).unwrap();
-        assert_eq!(original, identity(path.as_os_str(), &["v5e".into()], (0, 116)).unwrap());
-        assert_ne!(original, identity(path.as_os_str(), &["v6e".into()], (0, 116)).unwrap());
-        assert_ne!(original, identity(path.as_os_str(), &["v5e".into()], (0, 117)).unwrap());
-        assert_ne!(
-            original,
-            identity(path.as_os_str(), &["v5e".into(), "v5e".into()], (0, 116)).unwrap()
-        );
-        std::fs::write(&path, b"plugin two").unwrap();
-        assert_ne!(original, identity(path.as_os_str(), &["v5e".into()], (0, 116)).unwrap());
-        assert!(identity(dir.0.join("missing").as_os_str(), &[], (0, 116)).is_err());
+    fn identity_changes_with_plugin_hash_api_and_hardware() {
+        let one = [1u8; 32];
+        let original = identity(&one, &["v5e".into()], (0, 116)).unwrap();
+        assert_eq!(original, identity(&one, &["v5e".into()], (0, 116)).unwrap());
+        assert_ne!(original, identity(&one, &["v6e".into()], (0, 116)).unwrap());
+        assert_ne!(original, identity(&one, &["v5e".into()], (0, 117)).unwrap());
+        assert_ne!(original, identity(&one, &["v5e".into(), "v5e".into()], (0, 116)).unwrap());
+        assert_ne!(original, identity(&[2u8; 32], &["v5e".into()], (0, 116)).unwrap());
+        assert!(identity(&one, &[], (0, 116)).is_err());
+        assert!(identity(&one, &[String::new()], (0, 116)).is_err());
+    }
+
+    #[test]
+    fn program_keys_change_with_each_part() {
+        let key = program_key(7, "module {}", b"options", b"--flag");
+        assert_eq!(key, program_key(7, "module {}", b"options", b"--flag"));
+        assert_ne!(key, program_key(8, "module {}", b"options", b"--flag"));
+        assert_ne!(key, program_key(7, "module { }", b"options", b"--flag"));
+        assert_ne!(key, program_key(7, "module {}", b"options2", b"--flag"));
+        assert_ne!(key, program_key(7, "module {}", b"options", b""));
+        // Parts are length-delimited: moving bytes between them changes the key.
+        assert_ne!(key, program_key(7, "module {}", b"option", b"s--flag"));
     }
 
     #[test]

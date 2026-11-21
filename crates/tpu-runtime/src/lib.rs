@@ -12,12 +12,17 @@
 //! [`Runtime::compile_graph`] compiles the whole chain into a
 //! [`CompiledProgram`], which one PJRT execution runs.
 //!
-//! The plugin path comes from `TPU_LIBRARY_PATH`, the variable JAX uses for
-//! the same purpose. Compiled programs can be kept on disk
-//! ([`Runtime::with_compilation_cache`], `TPU_COMPILATION_CACHE_DIR`).
+//! [`Runtime::from_env`] finds the plugin with `tpu-libtpu`:
+//! `TPU_LIBRARY_PATH` (the variable JAX reads), else a release fetched into
+//! the cache by `scripts/libtpu-fetch.sh` (`TPU_LIBTPU_VERSION`, else the
+//! pin of `libtpu.lock`), else a host Python package; it identifies the file
+//! by its sha256 and applies `TPU_LIBTPU_POLICY` before loading it.
+//! Compiled programs can be kept on disk ([`Runtime::with_compilation_cache`],
+//! `TPU_COMPILATION_CACHE_DIR`).
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod cache;
 mod validated;
@@ -28,12 +33,25 @@ pub use mosaic_export::ExportOptions;
 use mosaic_export::{ExportError, export};
 pub use tpu_hlo::{Graph, GraphError, Groups, MosaicCall, ReduceOp, Value};
 use tpu_kernel::{Kernel, OperandSpec};
-pub use tpu_pjrt::Profiler;
+use tpu_libtpu::{Env, Lock, Probe, Source, Verify};
+pub use tpu_libtpu::{Libtpu, Policy};
 use tpu_pjrt::{Client, CompileOptions, Device, LoadedExecutable, Plugin};
+pub use tpu_pjrt::{OptionOverride, Profiler};
 use tpu_types::{HostArray, TensorSpec};
 
 /// Environment variable holding the path of `libtpu.so`.
-pub const TPU_LIBRARY_PATH: &str = "TPU_LIBRARY_PATH";
+pub const TPU_LIBRARY_PATH: &str = tpu_libtpu::TPU_LIBRARY_PATH;
+
+/// Environment variable that, set to anything, makes [`Runtime::load`] print
+/// what it loaded on stderr: the file, its release, its PJRT C API, the
+/// platform version and the attributes the plugin reports.
+pub const TPU_LIBTPU_VERBOSE: &str = "TPU_LIBTPU_VERBOSE";
+
+/// Environment variable of XLA options [`Runtime::from_env`] overrides in
+/// every compilation ([`Runtime::with_xla_option`]): `name=value` pairs
+/// separated by commas, such as `xla_tpu_autofdo=false`. See
+/// [`parse_xla_options`] for the types.
+pub const TPU_XLA_OPTIONS: &str = "TPU_XLA_OPTIONS";
 
 /// Environment variable naming a directory where [`Runtime::from_env`] keeps
 /// compiled programs ([`Runtime::with_compilation_cache`]).
@@ -51,9 +69,12 @@ pub enum Error {
     /// A program was put together wrongly.
     #[error(transparent)]
     Graph(#[from] GraphError),
-    /// `TPU_LIBRARY_PATH` is not set.
-    #[error("set {TPU_LIBRARY_PATH} to the path of libtpu.so")]
-    NoLibrary,
+    /// No `libtpu.so` was found, or the policy refuses the one found.
+    #[error(transparent)]
+    Libtpu(#[from] tpu_libtpu::Error),
+    /// `TPU_XLA_OPTIONS` is malformed.
+    #[error("{TPU_XLA_OPTIONS}: {0}")]
+    XlaOptions(String),
     /// The host data given to [`CompiledKernel::run`] does not match the
     /// kernel signature.
     #[error("bad kernel arguments: {0}")]
@@ -171,10 +192,12 @@ pub struct Runtime {
     /// The cores arrays are uploaded to and kernels compiled for.
     cores: usize,
     export_options: ExportOptions,
-    /// The plugin's path, used to fingerprint its contents for caching.
-    library: OsString,
+    /// The plugin file and what it is; its sha256 identifies cached programs.
+    libtpu: Libtpu,
     /// Compiler flags in effect when the plugin was loaded.
     libtpu_init_args: Option<OsString>,
+    /// XLA options overridden in every compilation.
+    xla_options: BTreeMap<String, OptionOverride>,
     /// Where compiled programs are kept, if anywhere.
     cache: Option<PathBuf>,
     cache_identity: Option<u128>,
@@ -184,12 +207,33 @@ impl Runtime {
     /// Loads the plugin at `libtpu` and selects its devices. They are
     /// numbered in the order PJRT would run one replica on each, which
     /// follows the chips' interconnect (on a v5e-8 it differs from the
-    /// order the client lists them in).
+    /// order the client lists them in). The file is identified and
+    /// `TPU_LIBTPU_POLICY` applied as for [`Runtime::from_env`].
     pub fn new(libtpu: impl AsRef<OsStr>) -> Result<Self> {
-        let library = libtpu.as_ref().to_owned();
+        let env = Env::from_process();
+        let lock = Lock::embedded()?;
+        let path = Path::new(libtpu.as_ref());
+        let libtpu = tpu_libtpu::identify(path, Source::Explicit, lock, Verify::from_env(&env)?)?;
+        Self::load(libtpu, Policy::from_env(&env)?)
+    }
+
+    /// Loads an identified plugin ([`tpu_libtpu::resolve`],
+    /// [`tpu_libtpu::identify`]) if `policy` accepts it, printing its
+    /// warning, if any, on stderr; then checks its PJRT C API by XLA's rule
+    /// ([`tpu_libtpu::check_api`]).
+    pub fn load(libtpu: Libtpu, policy: Policy) -> Result<Self> {
+        let env = Env::from_process();
+        // Before dlopen, which runs the plugin's initializers.
+        if let Some(warning) = policy.check(&libtpu, Lock::embedded()?)? {
+            eprintln!("{warning}");
+        }
         let libtpu_init_args = std::env::var_os("LIBTPU_INIT_ARGS");
-        let plugin = Plugin::load(libtpu)?;
+        let plugin = Plugin::load(&libtpu.path)?;
+        tpu_libtpu::check_api(&libtpu, plugin.api_version(), Plugin::header_version(), &env)?;
         let client = plugin.create_client()?;
+        if env.get(TPU_LIBTPU_VERBOSE).is_some() {
+            print_plugin(&libtpu, &client);
+        }
         let mut devices = client.addressable_devices()?;
         if devices.is_empty() {
             return Err(Error::Arguments("the plugin exposes no device".to_owned()));
@@ -209,8 +253,9 @@ impl Runtime {
             ids,
             cores: 1,
             export_options: ExportOptions::default(),
-            library,
+            libtpu,
             libtpu_init_args,
+            xla_options: BTreeMap::new(),
             cache: None,
             cache_identity: None,
         })
@@ -219,13 +264,15 @@ impl Runtime {
     /// Keeps every program compiled from now on in `dir`, and loads it from
     /// there instead of compiling it again (in this process or a later one):
     /// a large model's passes take minutes to compile. A program is found by
-    /// a hash of its StableHLO, compile options, plugin contents and hardware.
-    /// If the plugin file or device kinds cannot be read, caching is skipped.
+    /// a hash of its StableHLO, compile options, the plugin's sha256 (the one
+    /// [`Runtime::libtpu`] gives) and hardware. If the device kinds cannot
+    /// be read, caching is skipped.
     pub fn with_compilation_cache(mut self, dir: impl Into<PathBuf>) -> Self {
         self.cache_identity =
             self.devices.iter().map(Device::kind).collect::<Result<Vec<_>, _>>().ok().and_then(
                 |kinds| {
-                    cache::identity(&self.library, &kinds, self.client.plugin().api_version()).ok()
+                    let version = self.client.plugin().api_version();
+                    cache::identity(&self.libtpu.sha256, &kinds, version).ok()
                 },
             );
         self.cache = Some(dir.into());
@@ -272,15 +319,35 @@ impl Runtime {
         Ok(DeviceArray { buffers: vec![buffer], spec: array.spec.clone() })
     }
 
-    /// Like [`Runtime::new`], with the path taken from `TPU_LIBRARY_PATH`,
-    /// and a compilation cache in `TPU_COMPILATION_CACHE_DIR` if it is set.
+    /// Like [`Runtime::new`], with the plugin found by
+    /// [`tpu_libtpu::resolve`] (`TPU_LIBRARY_PATH`, `TPU_LIBTPU_VERSION` or
+    /// the pin in the cache, a host Python package) and `TPU_LIBTPU_POLICY`
+    /// applied, the XLA options of `TPU_XLA_OPTIONS` overridden, and a
+    /// compilation cache in `TPU_COMPILATION_CACHE_DIR` if it is set.
     pub fn from_env() -> Result<Self> {
-        let path = std::env::var_os(TPU_LIBRARY_PATH).ok_or(Error::NoLibrary)?;
-        let runtime = Self::new(path)?;
+        let probe = Probe::from_env();
+        let options = parse_xla_options(&probe.env.text(TPU_XLA_OPTIONS).unwrap_or_default())?;
+        let libtpu = tpu_libtpu::resolve(&probe, Lock::embedded()?)?;
+        let mut runtime = Self::load(libtpu, Policy::from_env(&probe.env)?)?;
+        runtime.xla_options = options;
         Ok(match std::env::var_os(TPU_COMPILATION_CACHE_DIR) {
             Some(dir) => runtime.with_compilation_cache(dir),
             None => runtime,
         })
+    }
+
+    /// Overrides the XLA option `name` with `value` in every compilation from
+    /// now on (`CompileOptionsProto.env_option_overrides`): torch_tpu, for
+    /// instance, turns `xla_tpu_autofdo` off. The value must have the
+    /// option's type, and the options are part of the compilation-cache key.
+    pub fn with_xla_option(mut self, name: impl Into<String>, value: OptionOverride) -> Self {
+        self.xla_options.insert(name.into(), value);
+        self
+    }
+
+    /// The XLA options overridden in every compilation.
+    pub fn xla_options(&self) -> &BTreeMap<String, OptionOverride> {
+        &self.xla_options
     }
 
     /// Sets the Mosaic version kernels are exported with.
@@ -292,6 +359,17 @@ impl Runtime {
     /// The Mosaic version kernels are exported with.
     pub fn export_options(&self) -> ExportOptions {
         self.export_options
+    }
+
+    /// The plugin file and what it is.
+    pub fn libtpu(&self) -> &Libtpu {
+        &self.libtpu
+    }
+
+    /// The platform version the plugin reports (`PJRT_Client_PlatformVersion`;
+    /// its format is libtpu's). [`Runtime::plugin`] gives its attributes.
+    pub fn platform_version(&self) -> Result<String> {
+        Ok(self.client.platform_version()?)
     }
 
     /// The loaded plugin.
@@ -437,7 +515,8 @@ impl Runtime {
         outputs: Vec<TensorSpec>,
         aliases: Vec<(usize, usize)>,
     ) -> Result<Executable> {
-        let options = CompileOptions::on_devices(&self.ids[..devices]);
+        let mut options = CompileOptions::on_devices(&self.ids[..devices]);
+        options.env_option_overrides = self.xla_options.clone();
         let executable = self.compile_text(stablehlo, &options)?;
         Ok(Executable {
             client: self.client.clone(),
@@ -494,12 +573,7 @@ impl Runtime {
         };
         let encoded = options.encode();
         let flags = self.libtpu_init_args.as_deref().unwrap_or(OsStr::new(""));
-        let key = cache::key(&[
-            &identity.to_le_bytes(),
-            stablehlo.as_bytes(),
-            &encoded,
-            flags.as_encoded_bytes(),
-        ]);
+        let key = cache::program_key(identity, stablehlo, &encoded, flags.as_encoded_bytes());
         let path = dir.join(format!("{key:032x}.pjrt"));
         if let Ok(bytes) = std::fs::read(&path)
             && let Ok(executable) = self.client.deserialize(&bytes)
@@ -514,6 +588,60 @@ impl Runtime {
             let _ = cache::write_atomic(&path, &bytes);
         }
         Ok(executable)
+    }
+}
+
+/// Parses XLA option overrides written `name=value,name=value` (the form of
+/// [`TPU_XLA_OPTIONS`]). A value is a [`OptionOverride::Bool`] if it is
+/// `true` or `false`, an [`OptionOverride::Int`] if it is an integer, an
+/// [`OptionOverride::Double`] if it is another number with a `.` or an
+/// exponent, and an [`OptionOverride::String`] otherwise; double quotes
+/// (`name="1"`) make it a string.
+pub fn parse_xla_options(text: &str) -> Result<BTreeMap<String, OptionOverride>> {
+    let mut options = BTreeMap::new();
+    for pair in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let Some((name, value)) = pair.split_once('=') else {
+            return Err(Error::XlaOptions(format!("{pair:?} is not name=value")));
+        };
+        let (name, value) = (name.trim(), value.trim());
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            return Err(Error::XlaOptions(format!("bad option name {name:?}")));
+        }
+        let value = if let Some(quoted) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+        {
+            OptionOverride::String(quoted.to_owned())
+        } else if let Ok(flag) = value.parse::<bool>() {
+            OptionOverride::Bool(flag)
+        } else if let Ok(int) = value.parse::<i64>() {
+            OptionOverride::Int(int)
+        } else if let (true, Ok(double)) = (value.contains(['.', 'e', 'E']), value.parse::<f64>()) {
+            OptionOverride::Double(double)
+        } else {
+            OptionOverride::String(value.to_owned())
+        };
+        if options.insert(name.to_owned(), value).is_some() {
+            return Err(Error::XlaOptions(format!("{name} given twice")));
+        }
+    }
+    Ok(options)
+}
+
+/// What [`TPU_LIBTPU_VERBOSE`] prints. The plugin's own reports are only
+/// informational, so a plugin that lacks them is still loaded.
+fn print_plugin(libtpu: &Libtpu, client: &Client) {
+    let (major, minor) = client.plugin().api_version();
+    eprintln!("loaded {}; PJRT C API {major}.{minor}", libtpu.describe());
+    match client.platform_version() {
+        Ok(version) => eprintln!("platform version: {version:?}"),
+        Err(error) => eprintln!("platform version: {error}"),
+    }
+    match client.plugin().attributes() {
+        Ok(attributes) => {
+            for (name, value) in attributes {
+                eprintln!("attribute {name}: {value:?}");
+            }
+        }
+        Err(error) => eprintln!("attributes: {error}"),
     }
 }
 
@@ -846,5 +974,51 @@ impl DeviceArray {
             .ok_or_else(|| Error::Arguments(format!("the array has no buffer on core {core}")))?;
         HostArray::from_bytes(self.spec.clone(), buffer.to_bytes()?)
             .map_err(|e| Error::Arguments(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xla_options_parse_with_their_types() {
+        let options = parse_xla_options(
+            " xla_tpu_autofdo=false, xla_jf_program_hbm_alignment_in_kib=1,\
+             xla_tpu_vmem_scavenging_mode=SAFE_IFF_KERNEL_REQUIRED, f=2.5, q=\"1\", n=-3,",
+        )
+        .unwrap();
+        let expected = [
+            ("f", OptionOverride::Double(2.5)),
+            ("n", OptionOverride::Int(-3)),
+            ("q", OptionOverride::String("1".into())),
+            ("xla_jf_program_hbm_alignment_in_kib", OptionOverride::Int(1)),
+            ("xla_tpu_autofdo", OptionOverride::Bool(false)),
+            (
+                "xla_tpu_vmem_scavenging_mode",
+                OptionOverride::String("SAFE_IFF_KERNEL_REQUIRED".into()),
+            ),
+        ];
+        assert_eq!(
+            options.into_iter().collect::<Vec<_>>(),
+            expected.map(|(k, v)| (k.to_owned(), v))
+        );
+        assert!(parse_xla_options("").unwrap().is_empty());
+        for bad in ["novalue", "=1", "a=1,a=2", "a b=1"] {
+            assert!(matches!(parse_xla_options(bad), Err(Error::XlaOptions(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn xla_options_change_the_cache_key_and_nothing_else_by_default() {
+        let plain = CompileOptions::on_devices(&[0]);
+        let mut overridden = plain.clone();
+        overridden.env_option_overrides = parse_xla_options("xla_tpu_autofdo=false").unwrap();
+        let key =
+            |options: &CompileOptions| cache::program_key(1, "module {}", &options.encode(), b"");
+        assert_ne!(key(&plain), key(&overridden));
+        let mut empty = plain.clone();
+        empty.env_option_overrides = parse_xla_options("").unwrap();
+        assert_eq!(key(&plain), key(&empty));
     }
 }

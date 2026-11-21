@@ -10,7 +10,7 @@ use crate::buffer::{Buffer, NativeType, pjrt_type};
 use crate::compile_options::CompileOptions;
 use crate::error::{Error, Result};
 use crate::executable::LoadedExecutable;
-use crate::plugin::{Plugin, pjrt_call};
+use crate::plugin::{Plugin, pjrt_call, text};
 
 /// A PJRT client: owns the devices of the plugin and compiles programs.
 #[derive(Clone)]
@@ -113,6 +113,21 @@ impl Client {
         };
         pjrt_call!(&plugin.inner, PJRT_Client_Create, &mut args)?;
         Ok(Self { inner: Rc::new(ClientInner { plugin, raw: args.client }) })
+    }
+
+    /// The platform version the plugin reports
+    /// (`PJRT_Client_PlatformVersion`). Informational: its format is the
+    /// plugin's.
+    pub fn platform_version(&self) -> Result<String> {
+        let mut args = sys::PJRT_Client_PlatformVersion_Args {
+            struct_size: sys::PJRT_Client_PlatformVersion_Args_STRUCT_SIZE as usize,
+            client: self.inner.raw,
+            ..Default::default()
+        };
+        pjrt_call!(&self.inner.plugin.inner, PJRT_Client_PlatformVersion, &mut args)?;
+        // SAFETY: The client owns the returned bytes for its lifetime, and
+        // `self` keeps it alive while they are copied.
+        unsafe { text(args.platform_version, args.platform_version_size) }
     }
 
     /// Devices this process can run programs on.
@@ -279,5 +294,42 @@ impl Drop for ClientInner {
         // Errors cannot be reported from `drop`.
         let _ =
             (|| -> Result<()> { pjrt_call!(&self.plugin.inner, PJRT_Client_Destroy, &mut args) })();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::plugin::tests::fake_plugin;
+
+    unsafe extern "C" fn platform_version(
+        args: *mut sys::PJRT_Client_PlatformVersion_Args,
+    ) -> *mut sys::PJRT_Error {
+        static VERSION: &str = "PJRT C API\nTFRT TPU v5 lite\nBuilt on Nov 1 2026";
+        // SAFETY: The wrapper supplies a live, exclusive argument struct.
+        unsafe {
+            (*args).platform_version = VERSION.as_ptr().cast();
+            (*args).platform_version_size = VERSION.len();
+        }
+        ptr::null_mut()
+    }
+
+    fn client(api: sys::PJRT_Api) -> Client {
+        Client { inner: Rc::new(ClientInner { plugin: fake_plugin(api), raw: ptr::null_mut() }) }
+    }
+
+    #[test]
+    fn the_platform_version_is_copied() {
+        let fake = client(sys::PJRT_Api {
+            PJRT_Client_PlatformVersion: Some(platform_version),
+            ..Default::default()
+        });
+        let version = fake.platform_version().unwrap();
+        assert_eq!(version, "PJRT C API\nTFRT TPU v5 lite\nBuilt on Nov 1 2026");
+        let older = client(sys::PJRT_Api::default());
+        assert!(matches!(
+            older.platform_version(),
+            Err(Error::MissingFunction("PJRT_Client_PlatformVersion"))
+        ));
     }
 }

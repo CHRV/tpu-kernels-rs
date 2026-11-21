@@ -19,6 +19,7 @@ tpu-kernel ──► mosaic-ir ──► mosaic-export ──► tpu-hlo ──�
 | `tpu-checkpoint` | indexed safetensors memory maps and selected-row reads, no TPU | tpu-types |
 | `tpu-kv-cache` | shared RAM-backed bf16/f32 or int4 KV history, bounded HBM hot pool, LRU and miss-scatter kernel | tpu-types, tpu-kernel, tpu-kiln, tpu-runtime |
 | `tpu-pjrt-sys` | raw bindings, generated from `include/pjrt_c_api.h` | none (leaf) |
+| `tpu-libtpu` | finds `libtpu.so` (`TPU_LIBRARY_PATH`, a release fetched into the cache, a host Python package) and identifies it by its sha256 against the embedded `libtpu.lock`; `TPU_LIBTPU_POLICY`, XLA's PJRT version rule; no network, `sha2` only | none (leaf) |
 | `tpu-hlo` | StableHLO text: a kernel in a `tpu_custom_call`, or a `Graph` chaining kernel calls into one program | tpu-types |
 | `tpu-pjrt` | safe PJRT wrapper: plugin, client, buffers, executables | tpu-pjrt-sys, tpu-types |
 | `mosaic-ir` | pliron ops/types/attrs mirroring MLIR (`func`, `arith`, `math`, `scf`, `vector`, `tpu`) | tpu-types |
@@ -26,7 +27,7 @@ tpu-kernel ──► mosaic-ir ──► mosaic-export ──► tpu-hlo ──�
 | `tpu-kiln` | typed tiles over `tpu-kernel` (plan M0 to M5): `Tile<D, K>` with a static rank and a kind (`Float`, `Int`, `UInt`, `Mask`), dtype and dims checked at build time with the line of the kernel; the rules are modelled in `formal/KilnTypes.lean`; typed scalars (known ones folded in Rust), SMEM arrays, regions (`Kx::when` / `cond` / `for_range` / `while_loop`, values scoped to the region that defined them, loop carries typed by `Carry`), DMAs (`Hbm`, `VmemBuf`, `DmaSem`: a DMA in flight borrows its buffer) and streams (`Stream`, `run_scoped`); `#[tpu_kiln::flow]` writes them as Rust `for` / `while` / `if` / `match` (`#[device]` for loops on the TPU); the rules are modelled in `formal/KilnTypes.lean` and `formal/KilnRegions.lean`; every ported kernel keeps its Mosaic byte for byte | tpu-kernel, tpu-types |
 | `tpu-kiln-macros` | `#[tpu_kiln::flow]`, the control-flow sugar of `tpu-kiln`, and `#[tpu_kiln::kernel]`, a kernel whose operands are declared on its parameters (`#[vmem]`, `#[blocked]`, `#[hbm]`, `#[smem]`, `#[prefetch]`, `#[alias]`) and its scratch (`#[scratch]`, by value, declared by the `ScratchParam` impl of its type: `VmemBuf`, `DmaSem`, `DmaBuf`, `Slots`, `Smem`) | none (leaf) |
 | `tpu-kernel` | Kiln-shaped authoring API (`Kernel`, `Ref`, `Tile`) | mosaic-ir, tpu-types |
-| `tpu-runtime` | `lower` / `lower_call` (no TPU), `Runtime::compile` / `run`, `compile_graph` (programs), `with_cores` / `upload_shards` and `compile_replicated` / `run_replicated` for several cores, and `DeviceArray` / `run_device` for arrays that stay in TPU memory | all of the above |
+| `tpu-runtime` | `lower` / `lower_call` (no TPU), `Runtime::compile` / `run`, `compile_graph` (programs), `with_cores` / `upload_shards` and `compile_replicated` / `run_replicated` for several cores, and `DeviceArray` / `run_device` for arrays that stay in TPU memory; `from_env` loads the plugin `tpu-libtpu` resolves, `with_xla_option` / `TPU_XLA_OPTIONS` override XLA options | mosaic-export, tpu-hlo, tpu-kernel, tpu-libtpu, tpu-pjrt, tpu-types |
 | `tpu-transformer-kernels` | shared transformer TPU primitives (qwen35 compatibility exports); Flash options preserve original quantized parameters; every kernel but the raw numerics of `delta_chunk` / `delta_step` is written with `tpu-kiln` (typed tiles, loops, DMAs and streams; `attention`, `delta_rows`, the megakernel `decode_step`), with their Mosaic unchanged | tpu-kernel, tpu-kiln, tpu-types |
 | `tpu-ops` | the ops of Qwen3.5-2B as contracts, tokamax-style: host `f64` reference, named shapes (`Spec`), fault control, TPU backend over the kernels (`examples/ops_check`; `tests/specs.rs` needs no TPU) | mosaic-export, tpu-kernel, tpu-runtime, tpu-transformer-kernels, tpu-types |
 | `qwen35` | Qwen3.5-2B and Qwen3.8-27B: checkpoint (`bf16`, int4), tokenizer, kernels, passes (one program each), chunked prompt reading, images, generation, batching, tensor parallelism over several chips | tpu-kernel, tpu-runtime, tpu-types, tpu-checkpoint, tpu-kv-cache, tpu-transformer-kernels |
@@ -35,7 +36,7 @@ tpu-kernel ──► mosaic-ir ──► mosaic-export ──► tpu-hlo ──�
 
 Two independent stacks meet only in `tpu-runtime`: the **IR stack**
 (`mosaic-ir`, `mosaic-export`, `tpu-kernel`) and the **execution stack**
-(`tpu-pjrt-sys`, `tpu-pjrt`, `tpu-hlo`). The execution stack never depends on
+(`tpu-pjrt-sys`, `tpu-pjrt`, `tpu-hlo`, `tpu-libtpu`). The execution stack never depends on
 pliron, so it builds in seconds.
 
 ## Working in parallel
@@ -73,6 +74,8 @@ cargo test --workspace && cargo clippy --workspace --all-targets   # must stay c
 cargo fmt --all
 cargo run -p tpu-runtime --example matmul -- --emit                # print Mosaic + StableHLO
 scripts/setup-jax.sh                                               # once: .venv-jax (JAX CPU)
+scripts/libtpu-fetch.sh                                            # once per host: the pinned libtpu.so
+cargo run -p tpu-libtpu --example which                            # which libtpu.so from_env would load
 scripts/verify-examples.sh                                         # verify every example's Mosaic, no TPU
 .venv-jax/bin/python -I tools/mosaic/pallas_refs.py reference/mosaic NAME   # new reference
 scripts/colab-run-example.sh tpu tpu-runtime "matmul dma"          # run on a real TPU
@@ -97,6 +100,54 @@ repository) in `JUPYTER_URL` or a file named by `JUPYTER_URL_FILE`;
 examples there like the Colab script, against libtpu 0.0.50 (installed in
 `/kaggle/tmp/libtpu050`; the notebook's own libtpu is another release).
 Large files go to `/kaggle/tmp` (1 TB), not `/kaggle/working` (20 GB).
+
+## libtpu: the lock, the resolver, adopting a release
+
+`libtpu.lock` (root) pins one libtpu release (`pinned`, 0.0.50, the only
+`validated` row) and lists the others with the sha256 and size of their
+`libtpu.so` (identical in every Python tag of a release), a wheel and its
+sha256, a `status` (`validated`, `unvalidated`, `broken`), the examples that
+are the `evidence` and the `notes` they gave. It also holds the `jax` of
+`.venv-jax` and the exported `mosaic_version`; a test of `tpu-libtpu` checks
+them, and every `libtpu==` pin of `scripts/` and `tools/`, against the rest
+of the repository. `tpu-libtpu` embeds it.
+
+- `Runtime::from_env` takes `TPU_LIBRARY_PATH` if set, else
+  `TPU_LIBTPU_VERSION` (`X`: `<cache>/libtpu/X/libtpu.so`), else the pin in
+  the cache, else a host `site-packages/libtpu/libtpu.so` (Python is never
+  run). `<cache>` is `TPU_LIBTPU_HOME`, else `$XDG_CACHE_HOME/tpu-rs`, else
+  `~/.cache/tpu-rs`. A variable naming a missing file is an error; a search
+  that finds nothing lists every candidate and the fetch command.
+- `scripts/libtpu-fetch.sh [VERSION] [CACHE_DIR]` puts a release there: it
+  downloads the wheel, checks both hashes and writes `libtpu.so.sha256`
+  (sha256, size, modification time), so that the file is identified without
+  being read. A Python package is identified by its `RECORD`; any other
+  file is hashed (`TPU_LIBTPU_VERIFY=full` always hashes). Nothing in Rust
+  downloads.
+- `TPU_LIBTPU_POLICY`: `warn` (default; one stderr line for anything but a
+  validated release), `strict` (refuse it: for scripts and servers) or `off`.
+  A file that is not the hash its directory or `RECORD` promises is refused
+  unless `off`; a `broken` release and a PJRT C API XLA would refuse (another
+  major, or minor below 29; exactly the header's with
+  `ENABLE_PJRT_COMPATIBILITY=false`) always are. `TPU_LIBTPU_VERBOSE=1`
+  prints what was loaded, its platform version and plugin attributes.
+- Compiled programs are cached under the plugin's sha256.
+- Kernels do not depend on the release: there is no version-switched
+  lowering, and a workaround stays unconditional as long as it is correct on
+  every release (like the sign-bit flip of unsigned `max`/`min`). The
+  exported `stable_mosaic.version` is a floor that newer releases upgrade.
+
+Adopting a new release:
+
+1. Add its row with `status = "unvalidated"`: the `.so`'s hash and size
+   come from the wheel's `RECORD` (readable through HTTP range requests,
+   without downloading the wheel), the wheel URL and sha256 from PyPI's JSON.
+2. On a TPU, fetch it (`scripts/libtpu-fetch.sh X`) and run the canaries
+   with `TPU_LIBTPU_VERSION=X`: `matmul`, `bitwise`, `narrow_arith`,
+   `narrow_casts`, `dynamic_dma`, `program` (tpu-runtime) and `kernel_check
+   run` (qwen35), `collectives` and `rdma_all_reduce` on eight chips.
+3. Record them in `evidence` and what differs in `notes`; set `status`.
+4. Move `pinned` when you choose to, with the prose that names the release.
 
 ## Qwen3.5 (qwen35): 2B on one chip, 27B on eight
 
