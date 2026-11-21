@@ -243,6 +243,14 @@ fn an_abort_mid_prompt_frees_the_slot() {
 }
 
 #[test]
+fn log_lines_carry_their_arguments() {
+    assert_eq!(
+        tokenspeed_sys::log_format_sample(),
+        "int 42 str text {literal} double 2.5 enum 3 opaque ? missing {}"
+    );
+}
+
+#[test]
 fn the_sha256_matches_the_standard() {
     use sha2::Digest;
     let mut rng = Lcg(9);

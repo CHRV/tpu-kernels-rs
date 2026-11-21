@@ -55,4 +55,7 @@ std::size_t ts_plan_aborts(const void* plan, const ts_abort** aborts);
 void ts_plan_free(void* plan);
 int ts_advance(void* scheduler, const ts_event* events, std::size_t count, char* error, std::size_t error_len);
 int ts_sha256(const void* data, std::size_t size, unsigned char* digest);
+// A fixed sample through the log formatter (`include/spdlog/spdlog.h`), for
+// its test; returns the length written, NUL included.
+std::size_t ts_log_format_sample(char* out, std::size_t len);
 }

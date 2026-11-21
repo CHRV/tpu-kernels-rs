@@ -189,6 +189,7 @@ mod ffi {
             len: usize,
         ) -> c_int;
         pub fn ts_sha256(data: *const c_void, size: usize, digest: *mut u8) -> c_int;
+        pub fn ts_log_format_sample(out: *mut c_char, len: usize) -> usize;
     }
 }
 
@@ -443,4 +444,13 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     // SAFETY: `bytes` is readable and `digest` writable for their lengths.
     unsafe { ffi::ts_sha256(bytes.as_ptr().cast(), bytes.len(), digest.as_mut_ptr()) };
     digest
+}
+
+/// A fixed sample through the scheduler's log formatter (its test).
+#[doc(hidden)]
+pub fn log_format_sample() -> String {
+    let mut out = [0u8; 256];
+    // SAFETY: `out` is writable for its length; the shim NUL-terminates it.
+    unsafe { ffi::ts_log_format_sample(out.as_mut_ptr().cast(), out.len()) };
+    message(&out)
 }

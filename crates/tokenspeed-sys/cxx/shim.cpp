@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "openssl/sha.h"
+#include "spdlog/spdlog.h"
 #include "scheduler/execution_event.h"
 #include "scheduler/execution_plan.h"
 #include "scheduler/scheduler.h"
@@ -236,4 +237,22 @@ extern "C" int ts_sha256(const void* data, std::size_t size, unsigned char* dige
     SHA256_Update(&ctx, data, size);
     SHA256_Final(digest, &ctx);
     return 0;
+}
+
+namespace {
+enum class SampleKind { kFirst = 3 };
+struct Opaque {};
+}  // namespace
+
+extern "C" std::size_t ts_log_format_sample(char* out, std::size_t len) {
+    try {
+        const std::string line = fmt::format("int {} str {:>8} {{literal}} double {} enum {} opaque {} missing {}", 42,
+                                             std::string("text"), 2.5, SampleKind::kFirst, Opaque{});
+        if (len == 0) return 0;
+        std::strncpy(out, line.c_str(), len - 1);
+        out[len - 1] = '\0';
+        return line.size() + 1;
+    } catch (...) {
+        return 0;
+    }
 }

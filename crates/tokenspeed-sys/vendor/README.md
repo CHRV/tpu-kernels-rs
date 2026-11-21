@@ -17,9 +17,12 @@
   (`tokenspeed-engine/`).
 - Local changes to the vendored files: **none**. What upstream gets from
   other libraries is provided by this crate instead:
-  - `<spdlog/spdlog.h>`: `../cxx/include/spdlog/spdlog.h`, which prints the
-    format string of a log line without its arguments and does the plain
-    `{}` substitution of the three direct `fmt::format` calls;
+  - `<spdlog/spdlog.h>`: `../cxx/include/spdlog/spdlog.h`, spdlog's calls
+    and `fmt::format` without `<format>` (g++ 11 lacks it): placeholders
+    `{}`, `{:...}`, `{N}` substituted in order (the spec ignored, values
+    printed with `operator<<`, enums as integers), `{{`/`}}` escapes, the
+    `SPDLOG_LEVEL` levels (`log_lines_carry_their_arguments` in
+    `tests/fake_executor.rs` checks a sample);
   - `<openssl/sha.h>`: `../cxx/include/openssl/sha.h` and `../cxx/sha256.cpp`,
     a SHA-256 checked against the `sha2` crate (`tests/fake_executor.rs`);
   - the build: `../build.rs` (the `cc` crate, `-std=c++20`), in place of CMake.
