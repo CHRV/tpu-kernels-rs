@@ -313,6 +313,46 @@ fn an_accumulating_pipeline_records_what_the_raw_one_records() -> Result {
     Ok(())
 }
 
+#[test]
+fn a_multi_slot_pipeline_records_what_the_raw_one_records() -> Result {
+    const WIDTH: i64 = 128;
+    let vector = spec::f32([7 * WIDTH]);
+    let raw = Kernel::builder("pipelined_slots")
+        .input(OperandSpec::hbm(vector.clone()))
+        .input(OperandSpec::hbm(vector.clone()))
+        .output(OperandSpec::hbm(vector.clone()))
+        .build(|k, args| {
+            let (a, b, dst) = (args.hbm_input(0)?, args.hbm_input(1)?, args.hbm_output(0)?);
+            let inputs =
+                [PipelineOperand::rows(a, [WIDTH]).num_slots(3), PipelineOperand::rows(b, [WIDTH])];
+            let output = PipelineOperand::rows(dst, [WIDTH]);
+            k.emit_pipeline(0, 7, &inputs, &[output], |k, step| {
+                let (x, y) = (k.load(&step.inputs[0])?, k.load(&step.inputs[1])?);
+                let sum = k.add(x, y)?;
+                k.store(&step.outputs[0], sum)
+            })
+        })?;
+
+    let f32s = FloatDType::F32;
+    let mut signature = Signature::new("pipelined_slots");
+    let a = signature.input_hbm(Spec::new(f32s, [7 * WIDTH]));
+    let b = signature.input_hbm(Spec::new(f32s, [7 * WIDTH]));
+    let dst = signature.output_hbm(Spec::new(f32s, [7 * WIDTH]));
+    let typed = signature.build(|kx, args| {
+        let (a, b) = (kx.open_hbm_in(args, a)?, kx.open_hbm_in(args, b)?);
+        let dst = kx.open_hbm_out(args, dst)?;
+        let inputs = [Piped::rows(&a.all(), [WIDTH]).num_slots(3), Piped::rows(&b.all(), [WIDTH])];
+        let output = Piped::rows(&dst.all(), [WIDTH]);
+        kx.emit_pipeline(0, 7, &inputs, &[output], |_, inputs, outputs| {
+            outputs[0].store(inputs[0].load() + inputs[1].load());
+        });
+        Ok(())
+    })?;
+    // Three slots of 128 elements side by side.
+    assert!(mosaic(&typed)?.contains("memref<384xf32"));
+    same(&raw, &typed)
+}
+
 /// `(rows, columns, rows per chunk, pair)` of each source.
 const SOURCES: [(i64, i64, i64, usize); 4] =
     [(1024, 256, 256, 0), (128, 256, 128, 0), (512, 512, 128, 1), (512, 256, 256, 0)];

@@ -81,6 +81,10 @@ pub struct PipelineOperand<'f> {
     /// `None` gives every step a block of its own, the step itself. It runs
     /// at build time, once before the loop and once per step.
     pub block_index: Option<Rc<BlockIndexFn<'f>>>,
+    /// The number of VMEM slots (and DMA semaphores), at least 2 (Kiln's
+    /// `num_slots`): an input is copied up to `num_slots - 1` steps ahead.
+    /// Outputs have 2.
+    pub num_slots: i32,
 }
 
 impl<'f> PipelineOperand<'f> {
@@ -95,6 +99,7 @@ impl<'f> PipelineOperand<'f> {
             block_shape: block_shape.into(),
             region: Rc::new(region),
             block_index: None,
+            num_slots: SLOTS,
         }
     }
 
@@ -141,6 +146,15 @@ impl<'f> PipelineOperand<'f> {
         self.block_index = Some(Rc::new(index));
         self
     }
+
+    /// The same input with `slots` VMEM slots (Kiln's `num_slots`, Pallas'
+    /// `pl.Buffered(slots)`): the copies of the next `slots - 1` steps run
+    /// while the body works on one, which helps when the blocks are small and
+    /// each copy is short next to its latency.
+    pub fn num_slots(mut self, slots: i32) -> Self {
+        self.num_slots = slots;
+        self
+    }
 }
 
 impl fmt::Debug for PipelineOperand<'_> {
@@ -149,6 +163,7 @@ impl fmt::Debug for PipelineOperand<'_> {
             .field("hbm", &self.hbm)
             .field("block_shape", &self.block_shape)
             .field("accumulates", &self.block_index.is_some())
+            .field("num_slots", &self.num_slots)
             .finish_non_exhaustive()
     }
 }
@@ -219,10 +234,11 @@ enum Way {
 /// Which slot a copy uses.
 #[derive(Clone, Copy)]
 enum Slot {
-    /// The slot of step `s` of a pipeline starting at the given step:
-    /// `(s - begin) % 2`, computed after the region of the copy.
-    OfStep(ScalarArg),
-    /// This slot (an accumulating output, whose slot is carried).
+    /// The slot of step `s` of a pipeline starting at `begin`, of `slots`
+    /// slots: `(s - begin) % slots`, computed after the region of the copy.
+    OfStep { begin: ScalarArg, slots: i32 },
+    /// This slot (an accumulating output, whose slot is carried, or a
+    /// prologue copy).
     Is(Scalar),
 }
 
@@ -232,7 +248,7 @@ struct Pipelined<'p, 'f> {
     /// The HBM view, as a memref value.
     hbm: Value,
     hbm_ty: TypeHandle,
-    /// The slots: `[2, block...]`, or `[2 * block]` for a 1-D block.
+    /// The slots: `[n, block...]`, or `[n * block]` for a 1-D block.
     slots: TensorSpec,
 }
 
@@ -243,6 +259,15 @@ impl Pipelined<'_, '_> {
 
     fn accumulates(&self) -> bool {
         self.operand.block_index.is_some()
+    }
+
+    fn slot_count(&self) -> i32 {
+        self.operand.num_slots
+    }
+
+    /// The slot of step `step` of a pipeline starting at `begin`.
+    fn of_step(&self, begin: ScalarArg) -> Slot {
+        Slot::OfStep { begin, slots: self.slot_count() }
     }
 }
 
@@ -326,12 +351,24 @@ impl KernelBuilder<'_> {
                 "pipeline input {i} has a block index; only outputs span several steps"
             )));
         }
+        if let Some(input) = inputs.iter().find(|input| input.num_slots < SLOTS) {
+            return Err(KernelError::Operand(format!(
+                "a pipeline input needs at least 2 slots, got {}",
+                input.num_slots
+            )));
+        }
+        if let Some(output) = outputs.iter().find(|output| output.num_slots != SLOTS) {
+            return Err(KernelError::Operand(format!(
+                "a pipeline output has 2 slots, got {}",
+                output.num_slots
+            )));
+        }
         let mut operands = Vec::with_capacity(inputs.len() + outputs.len());
         let mut specs = Vec::with_capacity(2 * (inputs.len() + outputs.len()));
         for operand in inputs.iter().chain(outputs) {
             let pipelined = self.pipelined(operand)?;
             specs.push(ScratchSpec::Vmem(pipelined.slots.clone()));
-            specs.push(ScratchSpec::DmaSemaphores(i64::from(SLOTS)));
+            specs.push(ScratchSpec::DmaSemaphores(i64::from(operand.num_slots)));
             operands.push(pipelined);
         }
         let input_count = inputs.len();
@@ -350,15 +387,12 @@ impl KernelBuilder<'_> {
             k.when(nonempty, |k| {
                 let initial = k.initial_states(out_ops, begin)?;
                 if !in_ops.is_empty() {
-                    let first = k.scalar(begin);
-                    k.start_copies(in_ops, in_slots, first, begin)?;
+                    k.start_prologue(in_ops, in_slots, begin, end)?;
                 }
                 let carried = OutputState::carries(&initial);
                 let carried = k.fori_loop_dynamic(begin, end, 1, carried, |k, step, carried| {
                     if !in_ops.is_empty() {
-                        let next = k.iadd(step, 1);
-                        let more = k.compare(next, Slt, end);
-                        k.when(more, |k| k.start_copies(in_ops, in_slots, next, begin))?;
+                        k.start_prefetches(in_ops, in_slots, step, begin, end)?;
                         k.wait_copies(in_ops, in_slots, step, begin)?;
                     }
                     if per_step {
@@ -371,16 +405,21 @@ impl KernelBuilder<'_> {
                             k.wait_per_step(out_ops, out_slots, previous, begin)
                         })?;
                     }
-                    // Only an output with a block index can do without the
-                    // slot of the step.
-                    let slot = if !in_ops.is_empty() || per_step || !accumulating {
-                        Some(k.step_slot(step, begin))
+                    // The slot of the step in two slots, shared by the inputs
+                    // of two slots and the outputs without a block index.
+                    let two_slot_inputs = in_ops.iter().any(|i| i.slot_count() == SLOTS);
+                    let slot = if two_slot_inputs || per_step || in_ops.is_empty() && !accumulating
+                    {
+                        Some(k.step_slot(step, begin, SLOTS))
                     } else {
                         None
                     };
                     let mut input_blocks = Vec::with_capacity(in_ops.len());
                     for (operand, slots) in in_ops.iter().zip(in_slots) {
-                        let slot = slot.ok_or_else(missing_slot)?;
+                        let slot = match operand.slot_count() {
+                            SLOTS => slot.ok_or_else(missing_slot)?,
+                            n => k.step_slot(step, begin, n),
+                        };
                         let vmem = k.slot_view(operand, slots, slot)?;
                         input_blocks.push(PipelineBlock {
                             vmem,
@@ -509,18 +548,19 @@ impl KernelBuilder<'_> {
                 "pipelined arrays have elements of at most 32 bits, got {dtype:?}"
             )));
         }
+        let count = i64::from(operand.num_slots);
         let slot_dims = if let [size] = block.as_slice() {
-            // A `[2, B]` buffer would be tiled two rows at a time, so one row
-            // (one slot) could not be the target of a DMA. The slots go side
-            // by side in a flat `[2 B]` buffer instead, as in Pallas'
+            // A `[n, B]` buffer would be tiled several rows at a time, so one
+            // row (one slot) could not be the target of a DMA. The slots go
+            // side by side in a flat `[n B]` buffer instead, as in Pallas'
             // `BufferedRef` and Kiln.
             let flat = size
-                .checked_mul(i64::from(SLOTS))
+                .checked_mul(count)
                 .filter(|&flat| i32::try_from(flat).is_ok())
                 .ok_or_else(|| KernelError::Shape(format!("block {block:?} is too large")))?;
             vec![flat]
         } else {
-            let mut slot_dims = vec![i64::from(SLOTS)];
+            let mut slot_dims = vec![count];
             slot_dims.extend_from_slice(block);
             slot_dims
         };
@@ -535,16 +575,19 @@ impl KernelBuilder<'_> {
         }
     }
 
-    /// The slot of step `step` of a pipeline starting at `begin`:
-    /// `(step - begin) % 2`, slot 0 at `begin` and never negative. With a
-    /// constant `begin >= 0`, `step` is not negative either, and `step % 2`
-    /// alternates as well.
-    fn step_slot(&mut self, step: Scalar, begin: ScalarArg) -> Scalar {
+    /// The slot of step `step` of a pipeline starting at `begin`, of `slots`
+    /// slots: `(step - begin) % slots`, slot 0 at `begin` and never negative.
+    /// From `begin = 0` that is `step % slots`. With two slots and a constant
+    /// `begin > 0`, `step % 2` alternates as well (slot 1 at an odd `begin`);
+    /// more slots have their first copies put in slots `0, 1, ..` before the
+    /// loop, which only `(step - begin) % slots` agrees with.
+    fn step_slot(&mut self, step: Scalar, begin: ScalarArg, slots: i32) -> Scalar {
         match begin {
-            ScalarArg::Const(first) if first >= 0 => self.irem(step, SLOTS),
+            ScalarArg::Const(0) => self.irem(step, slots),
+            ScalarArg::Const(first) if first > 0 && slots == SLOTS => self.irem(step, slots),
             _ => {
                 let from_begin = self.isub(step, begin);
-                self.irem(from_begin, SLOTS)
+                self.irem(from_begin, slots)
             }
         }
     }
@@ -695,7 +738,7 @@ impl KernelBuilder<'_> {
                         k.start_block(output, slots, state.block, Slot::Is(state.slot), Way::ToHbm)
                     })?;
                 }
-                _ => self.start_block(output, slots, step, Slot::OfStep(begin), Way::ToHbm)?,
+                _ => self.start_block(output, slots, step, output.of_step(begin), Way::ToHbm)?,
             }
         }
         Ok(())
@@ -723,7 +766,7 @@ impl KernelBuilder<'_> {
             )));
         }
         let slot = match slot {
-            Slot::OfStep(begin) => self.step_slot(block, begin),
+            Slot::OfStep { begin, slots } => self.step_slot(block, begin, slots),
             Slot::Is(slot) => slot,
         };
         let mut hbm_index = Vec::with_capacity(rank);
@@ -780,16 +823,85 @@ impl KernelBuilder<'_> {
         Ok(())
     }
 
-    /// Starts the copy of step `step` of each of `inputs`.
-    fn start_copies(
+    /// Starts the copies before the first step: step `begin` of every input,
+    /// then, for an input of `n` slots, steps `begin + p` for `0 < p < n - 1`
+    /// into slot `p` (Kiln's `StartInitialInputCopies`), those of one `p`
+    /// under one guard `end - begin > p`, which cannot overflow.
+    fn start_prologue(
+        &mut self,
+        inputs: &[Pipelined<'_, '_>],
+        slots: &[Slots],
+        begin: ScalarArg,
+        end: ScalarArg,
+    ) -> Result<(), KernelError> {
+        let first = self.scalar(begin);
+        let mut zero = None;
+        for (input, slots) in inputs.iter().zip(slots) {
+            // Two slots keep the slot of the step, which is slot 0 only from
+            // an even `begin`.
+            let slot = if input.slot_count() == SLOTS {
+                input.of_step(begin)
+            } else {
+                Slot::Is(*zero.get_or_insert_with(|| self.constant(0)))
+            };
+            self.start_block(input, slots, first, slot, Way::ToVmem)?;
+        }
+        let most = inputs.iter().map(Pipelined::slot_count).max().unwrap_or(SLOTS);
+        for ahead in 1..most - 1 {
+            let span = self.isub(end, begin);
+            let more = self.compare(span, Sgt, ahead);
+            self.when(more, |k| {
+                let step = k.iadd(first, ahead);
+                let slot = k.constant(ahead);
+                for (input, slots) in inputs.iter().zip(slots) {
+                    if ahead < input.slot_count() - 1 {
+                        k.start_block(input, slots, step, Slot::Is(slot), Way::ToVmem)?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Starts, at step `step`, the copy of step `step + n - 1` of each input
+    /// of `n` slots, those of one `n` under one guard (Kiln's
+    /// `StartPrefetchInputCopies`): `step + 1 < end` for two slots,
+    /// `end - step > n - 1` for more, which cannot overflow.
+    fn start_prefetches(
         &mut self,
         inputs: &[Pipelined<'_, '_>],
         slots: &[Slots],
         step: Scalar,
         begin: ScalarArg,
+        end: ScalarArg,
     ) -> Result<(), KernelError> {
-        for (input, slots) in inputs.iter().zip(slots) {
-            self.start_block(input, slots, step, Slot::OfStep(begin), Way::ToVmem)?;
+        let mut counts: Vec<i32> = Vec::new();
+        for input in inputs {
+            if !counts.contains(&input.slot_count()) {
+                counts.push(input.slot_count());
+            }
+        }
+        for count in counts {
+            let (next, more) = if count == SLOTS {
+                let next = self.iadd(step, 1);
+                (Some(next), self.compare(next, Slt, end))
+            } else {
+                let left = self.isub(end, step);
+                (None, self.compare(left, Sgt, count - 1))
+            };
+            self.when(more, |k| {
+                let target = match next {
+                    Some(next) => next,
+                    None => k.iadd(step, count - 1),
+                };
+                for (input, slots) in inputs.iter().zip(slots) {
+                    if input.slot_count() == count {
+                        k.start_block(input, slots, target, input.of_step(begin), Way::ToVmem)?;
+                    }
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -803,7 +915,7 @@ impl KernelBuilder<'_> {
         begin: ScalarArg,
     ) -> Result<(), KernelError> {
         for (input, slots) in inputs.iter().zip(slots) {
-            self.wait_block(input, slots, step, Slot::OfStep(begin), Way::ToVmem)?;
+            self.wait_block(input, slots, step, input.of_step(begin), Way::ToVmem)?;
         }
         Ok(())
     }
@@ -819,7 +931,7 @@ impl KernelBuilder<'_> {
     ) -> Result<(), KernelError> {
         for (output, slots) in outputs.iter().zip(slots) {
             if !output.accumulates() {
-                self.wait_block(output, slots, step, Slot::OfStep(begin), Way::ToHbm)?;
+                self.wait_block(output, slots, step, output.of_step(begin), Way::ToHbm)?;
             }
         }
         Ok(())

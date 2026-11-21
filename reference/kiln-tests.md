@@ -57,7 +57,8 @@ Added upstream after `4b2709094` (2026-10-30 to 2026-11-21):
 | EmitPipelineContraction (73a0c4eb0) | covered | `PipelineOperand::block_index`, `PipelineBlock { vmem, index, is_first_step, is_last_step }` (`kiln_ports.rs`: five `i32` carries, one block index per step, the yield order); every DMA, wait and access followed by the memory and initialization checks for blocks in order, reversed, uneven, of one block, beside an output of a block per step and from negative and positive `begin` (`kiln_ports.rs`); typed: `Piped::block_index`, `tpu_kiln::PipelineBlock` (`tpu-kiln/tests/streams.rs`, the same Mosaic as raw) |
 | e2e PipelinedBlockPairSums, PipelinedBlocksInAnyOrder (73a0c4eb0) | covered, TPU run pending | `examples/pipelined_blocks_any_order` (pairs, reversed pairs, uneven blocks; 1 and 3 pairs) |
 | torch_tpu `matmul.cc` (46d1e1deb, a Kiln kernel, not a test) | covered, TPU run pending | `examples/pipelined_matmul_acc`: `bf16` `[256, 512] @ [512, 384]` in 128-blocks, the `k` steps of an output block accumulated in its slot; checked by `checked_initialization` at build time |
-| EmitPipelineMultiSlotInput, EmitPipelineRejectsInvalidNumSlots, e2e PipelinedMultiSlotInput, PipelinedMixedSlots1dWithNonZeroBegin (d22dc96a2) | not covered | more than two input slots |
+| EmitPipelineMultiSlotInput, EmitPipelineRejectsInvalidNumSlots (d22dc96a2) | covered | `PipelineOperand::num_slots` (inputs; outputs keep 2, fewer than 2 is a `KernelError`), `Piped::num_slots` in tpu-kiln (`kiln_ports.rs`, `streams.rs`); 3 and 4 slots with 1, 2, 3, 4 and 7 steps, mixed 2, 3 and 4 slots from `begin` 1 and -3, with and without a block index, pass the memory and initialization checks (`kiln_ports.rs`) |
+| e2e PipelinedMultiSlotInput, PipelinedMixedSlots1dWithNonZeroBegin (d22dc96a2) | covered, TPU run pending | `examples/pipelined_multi_slot` (`--slots 4` for four), `examples/pipelined_mixed_slots` |
 | EmitPipelineWithSqueezedDim, EmitPipelineWithSqueezedOutputDim, EmitPipelineRejectsSqueezedMinorDims, e2e PipelinedSumOfSqueezedSlices, PipelinedSqueezedInputOutputStreaming (216b47a32) | not covered | squeezed block dimensions (`pl.squeezed`) |
 | ScalesTheSecondMinorDimByTheBitwidthRatio (10 cases), UntypedRefBitcastPreservesMemorySpace, RejectsInvalidShapesAndDTypes, e2e BitcastU8RowsToI32Words (41b084a5c) | not covered | `tpu.memref_bitcast` is not in `mosaic-ir`; it needs the op, a Pallas golden and an example |
 | e2e EqualityOfBoolMasks, InequalityOfBoolMasks (db208e9fd) | IR only, TPU run pending | `mask_eq` = `mask_not(mask_xor)`, `mask_ne` = `mask_xor`, as Kiln lowers them (no `arith.cmpi` on `i1` vectors); built in `kiln_ports.rs`, Mosaic accepted by `check.py`; no example runs them yet, and tpu-kiln has no `==` / `!=` of `Mask` tiles yet |
@@ -104,6 +105,14 @@ Differences in the newer features:
   known `true`, folded) rather than run-time `true`s. Input slots are
   `(step - begin) % 2` as upstream, written `step % 2` when `begin` is a
   constant `>= 0`; a negative `begin` is accepted (it was refused).
+- More input slots (d22dc96a2) follow upstream (`[n, block..]` or a flat
+  `[n B]`, the prologue copies of `begin + p` into slot `p` under
+  `end - begin > p`, the prefetch of `step + n - 1` under `end - step > n - 1`,
+  one guard per slot count, slot `(step - begin) % n`, `step % n` from
+  `begin = 0`), except that two-slot inputs keep the guard `step + 1 < end`
+  and the slot of the step written before (upstream now uses `end - step > 1`
+  and puts the first copy in a constant slot 0), so that their Mosaic stays
+  the same.
 - `splice_stablehlo` has no MLIR parser behind it: it reads `@main` one op
   per line, in generic form or in the pretty forms of elementwise ops,
   `convert`, `select`, `chlo.broadcast_*`, `constant`, `compare`,

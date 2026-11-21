@@ -60,6 +60,12 @@ impl<'c, const E: usize, K: Data> Piped<'c, E, K> {
         });
         Self { raw, kx, kind: PhantomData }
     }
+
+    /// The same input through `slots` VMEM slots (at least 2; Kiln's `num_slots`): its copies
+    /// run up to `slots - 1` steps ahead of the step the body works on. Outputs have 2.
+    pub fn num_slots(self, slots: i32) -> Self {
+        Self { raw: self.raw.map(|raw| raw.num_slots(slots)), ..self }
+    }
 }
 
 /// One operand's block at one step of [`Kx::emit_pipeline`] (Kiln's `PipelineBlock`): a

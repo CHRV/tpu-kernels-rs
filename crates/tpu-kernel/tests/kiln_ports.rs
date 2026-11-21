@@ -1170,3 +1170,133 @@ fn constant_masks() {
         assert!(result_types(&kernel, "arith.constant").contains(&mask));
     }
 }
+
+/// Kiln's `EmitPipelineMultiSlotInput`: an input of three slots, copied two
+/// steps ahead.
+#[test]
+fn emit_pipeline_multi_slot_input() {
+    let band = spec::f32([DYNAMIC, 128]);
+    let kernel = Kernel::builder("pipeline_3slots")
+        .input(OperandSpec::hbm(band.clone()))
+        .output(OperandSpec::hbm(band))
+        .build(|k, args| {
+            let (src, dst) = (args.hbm_input(0)?, args.hbm_output(0)?);
+            let rows = k.dim(&src.at([]), 0)?;
+            let steps = k.idiv(rows, 8);
+            let input = PipelineOperand::rows(src, [8, 128]).num_slots(3);
+            let output = PipelineOperand::rows(dst, [8, 128]);
+            k.emit_pipeline(0, steps, &[input], &[output], |k, step| {
+                let x = k.load(&step.inputs[0])?;
+                k.store(&step.outputs[0], x)
+            })
+        })
+        .unwrap();
+    assert_eq!(alloca_shapes(&kernel), [vec![3, 8, 128], vec![2, 8, 128]]);
+    let semaphores: Vec<String> =
+        result_types(&kernel, "tpu.sem_alloc").into_iter().flatten().collect();
+    assert!(semaphores[0].starts_with("memref<3x!tpu.dma_semaphore"), "{semaphores:?}");
+    assert!(semaphores[1].starts_with("memref<2x!tpu.dma_semaphore"), "{semaphores:?}");
+    let names = op_names(&kernel);
+    // Before the loop: steps 0 and 1 into slots 0 and 1, the second when
+    // there are two steps, no slot computed.
+    let body = names.iter().position(|n| n == "scf.for").unwrap();
+    assert_eq!(count(&names[..body], "arith.remsi"), 0);
+    assert_in_order(&names[..body], &["tpu.enqueue_dma", "scf.if", "tpu.enqueue_dma", "}"]);
+    // In the loop: `end - step > 2` guards the copy of step + 2, into slot
+    // (step + 2) % 3; then the wait for this step's slot, step % 3.
+    assert_in_order(
+        &names[body..],
+        &[
+            "arith.subi",
+            "arith.cmpi",
+            "scf.if",
+            "arith.addi",
+            "arith.remsi",
+            "tpu.enqueue_dma",
+            "}",
+            "arith.remsi",
+            "tpu.wait_dma2",
+        ],
+    );
+}
+
+/// Kiln's `EmitPipelineRejectsInvalidNumSlots`.
+#[test]
+fn emit_pipeline_checks_its_slot_counts() {
+    let one_slot = one_input(|src| PipelineOperand::rows(src, [BLOCK]).num_slots(1), 0);
+    assert!(matches!(one_slot, Err(KernelError::Operand(_))));
+    let output = Kernel::builder("bad_output_slots")
+        .output(OperandSpec::hbm(spec::f32([DYNAMIC])))
+        .build(|k, args| {
+            let dst = PipelineOperand::rows(args.hbm_output(0)?, [BLOCK]).num_slots(3);
+            k.emit_pipeline(0, 4, &[], &[dst], |_, _| Ok(()))
+        });
+    assert!(matches!(output, Err(KernelError::Operand(_))));
+}
+
+/// The sum of 1-D inputs of `slots` slots each, over the 128-element blocks
+/// of steps `begin..end`, into an output of a block per step (or, with
+/// `accumulate`, of block `step - begin`: the same blocks, through the
+/// carried slots), under the memory and initialization checks.
+fn checked_multi_slot(
+    begin: i32,
+    end: i32,
+    slots: &[i32],
+    accumulate: bool,
+) -> Result<Kernel, KernelError> {
+    let chunks = i64::from(end - begin) * BLOCK;
+    let mut def = Kernel::builder("checked_multi_slot").checked_initialization();
+    for _ in slots {
+        def = def.input(OperandSpec::hbm(spec::f32([chunks])));
+    }
+    def.output(OperandSpec::hbm(spec::f32([chunks]))).build(|k, args| {
+        let chunk = move |k: &mut KernelBuilder<'_>, block: Scalar| {
+            let first = k.imul(block, BLOCK as i32);
+            let first = k.multiple_of(first, BLOCK as i32);
+            Ok(BlockRegion::new(vec![first.into()], vec![ScalarArg::Const(BLOCK as i32)]))
+        };
+        // Inputs and the plain output are given the step; the accumulating
+        // output its block, which is already `step - begin`.
+        let from_begin = move |k: &mut KernelBuilder<'_>, step: Scalar| {
+            let block = k.isub(step, begin);
+            chunk(k, block)
+        };
+        let mut inputs = Vec::new();
+        for (i, &n) in slots.iter().enumerate() {
+            inputs.push(PipelineOperand::new(args.hbm_input(i)?, [BLOCK], from_begin).num_slots(n));
+        }
+        let dst = args.hbm_output(0)?;
+        let output = if accumulate {
+            PipelineOperand::new(dst, [BLOCK], chunk)
+                .block_index(move |k, step| Ok(k.isub(step, begin)))
+        } else {
+            PipelineOperand::new(dst, [BLOCK], from_begin)
+        };
+        k.emit_pipeline(begin, end, &inputs, &[output], |k, step| {
+            let mut sum = k.load(&step.inputs[0])?;
+            for input in &step.inputs[1..] {
+                let x = k.load(input)?;
+                sum = k.add(sum, x)?;
+            }
+            k.store(&step.outputs[0], sum)
+        })
+    })
+}
+
+/// Kiln's e2e `PipelinedMultiSlotInput` and
+/// `PipelinedMixedSlots1dWithNonZeroBegin`, under the memory checks: no slot
+/// is read while a copy into it runs, and every copy is waited for.
+#[test]
+fn multi_slot_pipelines_pass_the_memory_checks() {
+    for slots in [3, 4] {
+        for steps in [1, 2, 3, 4, 7] {
+            checked_multi_slot(0, steps, &[slots], false).unwrap();
+            checked_multi_slot(0, steps, &[slots, 2], true).unwrap();
+        }
+    }
+    for end in [2, 3, 4, 6] {
+        checked_multi_slot(1, end, &[2, 3], true).unwrap();
+        checked_multi_slot(1, end, &[3, 2, 4], false).unwrap();
+        checked_multi_slot(-3, end, &[4, 3], false).unwrap();
+    }
+}
