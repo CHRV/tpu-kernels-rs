@@ -3673,6 +3673,7 @@ mod tests {
         assert_eq!(c.outputs[0].finish_reason, Some("abort"));
     }
 
+    #[cfg(feature = "grammar")] // Local change: xgrammar.
     /// A matcher for `a` then `b` over `ts-grammar`'s nine-token vocabulary.
     fn grammar() -> crate::request::RequestGrammar {
         let info = ts_grammar::TokenizerInfo::from_json(include_str!(
@@ -3687,6 +3688,7 @@ mod tests {
         crate::request::RequestGrammar { handle, matcher }
     }
 
+    #[cfg(feature = "grammar")] // Local change: xgrammar.
     #[test]
     fn the_token_that_ended_the_grammar_on_the_data_plane_finishes_the_request() {
         let mut p = processor(Some(3));
@@ -3703,6 +3705,7 @@ mod tests {
         assert_eq!(c.outputs[0].finish_reason, Some("stop"));
     }
 
+    #[cfg(feature = "grammar")] // Local change: xgrammar.
     #[test]
     fn an_abort_outranks_the_grammar_ending_at_the_same_token() {
         // A NaN abort, and one a pause set before the commit.

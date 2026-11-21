@@ -58,6 +58,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Local change (no CMake): the stand-in for ts-grammar without the `grammar` feature.
+#[cfg(not(feature = "grammar"))]
+use crate::grammar_stub as ts_grammar;
+
 use parking_lot::{lock_api::ArcMutexGuard, Mutex, RawMutex};
 use ts_collective::{Group, Mesh, Reduce};
 use ts_metrics::{EngineMetrics, L3Metrics};

@@ -60,6 +60,9 @@ use ts_l3::{
     MemoryStore, Namespace, Operation, Range, StorageCompletion, StorageKey, Store, StoreError,
 };
 use ts_metrics::{EngineLabels, EngineMetrics, Exporter, MetricsConfig};
+// Local change (no CMake): the stand-in for ts-grammar without the `grammar` feature.
+#[cfg(not(feature = "grammar"))]
+use ts_control::grammar_stub as ts_grammar;
 use ts_pd::{
     BootstrapInfo, EmbeddingItem, EmbeddingReceiver, LandedItem, LandedRequest, PdError, PdEvent,
     RemotePrefill, TransferPeer, TransferPoll,
@@ -3681,6 +3684,8 @@ fn epd_request(rid: &str) -> TokenizedGenerateReqInput {
     }
 }
 
+// Local change: compiles grammars with xgrammar.
+#[cfg(feature = "grammar")]
 #[tokio::test(flavor = "multi_thread")]
 async fn constrained_requests_follow_their_grammars_on_every_rank() {
     for depth in [0, 1] {
@@ -3733,6 +3738,8 @@ async fn constrained_requests_follow_their_grammars_on_every_rank() {
     }
 }
 
+// Local change: compiles grammars with xgrammar.
+#[cfg(feature = "grammar")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_grammar_unusable_on_one_rank_fails_alike_on_every_rank() {
     // The compiled grammar on one rank, a timeout marker on the other: an
@@ -5532,6 +5539,7 @@ fn nccl_resume_waits_for_every_dp_engine() {
     }
 }
 
+#[cfg(feature = "grammar")] // Local change: used by a grammar test only.
 /// A JSON schema the toy vocabulary takes most of a second to compile.
 fn slow_schema() -> String {
     let names: Vec<String> = (0..3000).map(|i| format!("p{i}")).collect();
@@ -5547,6 +5555,8 @@ fn slow_schema() -> String {
     serde_json::json!({"type": "object", "properties": properties, "required": names}).to_string()
 }
 
+// Local change: compiles grammars with xgrammar.
+#[cfg(feature = "grammar")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_drain_cancels_the_requests_still_compiling_their_grammars() {
     let release = ControlRequest::ReleaseMemoryOccupation(ReleaseMemoryOccupationReqInput {

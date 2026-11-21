@@ -29,6 +29,9 @@ use ts_wire::{
 };
 
 use crate::grammar::ReasoningGrammar;
+// Local change (no CMake): the stand-in for ts-grammar without the `grammar` feature.
+#[cfg(not(feature = "grammar"))]
+use crate::grammar_stub as ts_grammar;
 
 /// Why an abort happened, as the frontend sees it (`ABORT_CODE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

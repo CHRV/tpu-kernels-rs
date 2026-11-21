@@ -34,6 +34,8 @@ pub mod encode;
 pub mod eplb;
 pub mod event_loop;
 pub mod grammar;
+#[cfg(not(feature = "grammar"))]
+pub mod grammar_stub;
 pub mod ingress;
 pub mod json_framing;
 pub mod kv_events;

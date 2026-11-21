@@ -24,6 +24,9 @@
 
 use std::sync::Arc;
 
+// Local change (no CMake): the stand-in for ts-grammar without the `grammar` feature.
+#[cfg(not(feature = "grammar"))]
+use crate::grammar_stub as ts_grammar;
 use ts_grammar::JsonStringGuard;
 
 /// A vocabulary whose messages are framed by protocol tokens (Inkling2):
@@ -189,7 +192,8 @@ impl MessageBoundary {
     }
 }
 
-#[cfg(test)]
+// Local change: these tests compile grammars with xgrammar.
+#[cfg(all(test, feature = "grammar"))]
 mod tests {
     use std::{
         thread,

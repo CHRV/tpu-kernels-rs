@@ -579,6 +579,12 @@ fn refusal(
                 .to_owned(),
         );
     }
+    // Local change: without the `grammar` feature there is no xgrammar to
+    // compile one, even when the limits allow one.
+    #[cfg(not(feature = "grammar"))]
+    if constrained.iter().any(|grammar| grammar.is_some()) {
+        return Some(crate::grammar_stub::UNAVAILABLE.to_owned());
+    }
     let has_stop_strings =
         matches!(&params.stop_strs, Some(StrOrList::Many(stops)) if !stops.is_empty());
     if has_stop_strings {
@@ -616,7 +622,10 @@ mod tests {
     use ts_wire::{Modality, MultimodalDataItem, MultimodalInputs, Value};
 
     use super::*;
-    use crate::{json_framing::MessageBoundary, request::FinishReason};
+    // Local change: `MessageBoundary` only serves the tests that admit a grammar.
+    #[cfg(feature = "grammar")]
+    use crate::json_framing::MessageBoundary;
+    use crate::request::FinishReason;
 
     fn limits() -> IngressLimits {
         IngressLimits {
@@ -712,6 +721,27 @@ mod tests {
             };
             let refusal = admit(request("invalid", vec![1], params), &backend_normalizes).unwrap();
             assert!(refused_message(refusal).contains("top_k must be -1 (disable), or at least 1"));
+        }
+    }
+
+    // Local change: the refusal of a build without xgrammar.
+    #[cfg(not(feature = "grammar"))]
+    #[test]
+    fn a_constrained_request_is_refused_without_the_grammar_feature() {
+        for params in [
+            SamplingParams {
+                json_schema: Some("{}".into()),
+                ..Default::default()
+            },
+            SamplingParams {
+                regex: Some("a+".into()),
+                ..Default::default()
+            },
+        ] {
+            let mut limits = limits();
+            limits.grammar = true;
+            let refusal = admit(request("g", vec![1], params), &limits).unwrap();
+            assert!(refused_message(refusal).contains("`grammar` feature"));
         }
     }
 
@@ -932,6 +962,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "grammar")] // Local change: admits a grammar.
     #[test]
     fn a_json_schema_waits_for_the_reasoning_block() {
         let reasoning = ReasoningGrammar {
@@ -1010,6 +1041,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "grammar")] // Local change: admits a grammar.
     #[test]
     fn a_json_answer_needs_a_prompt_that_ends_at_a_message_boundary() {
         // Block headers are 5 (model) 6 (text); 9 closes a message and 10 ends the turn.

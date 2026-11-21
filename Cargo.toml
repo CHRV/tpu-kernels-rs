@@ -5,6 +5,9 @@ members = [
     # TokenSpeed's engine crates, vendored (crates/tokenspeed-sys/vendor/README.md).
     "crates/tokenspeed-sys/vendor/tokenspeed-engine/ts-*",
 ]
+# Its build runs CMake and downloads xgrammar: built only with
+# tokenspeed-control's `grammar` feature, which nothing here enables.
+exclude = ["crates/tokenspeed-sys/vendor/tokenspeed-engine/ts-grammar"]
 
 [workspace.package]
 version = "0.1.0"

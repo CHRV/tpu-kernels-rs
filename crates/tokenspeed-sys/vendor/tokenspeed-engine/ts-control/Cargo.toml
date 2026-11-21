@@ -10,6 +10,11 @@ rust-version = "1.85"
 [lib]
 name = "ts_control"
 
+[features]
+# Grammar-constrained decoding through xgrammar (ts-grammar). Local change:
+# upstream always builds it.
+grammar = ["dep:ts-grammar"]
+
 [dependencies]
 bytes = "1"
 parking_lot = { version = "0.12", features = ["arc_lock"] }
@@ -19,7 +24,10 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 ts-collective = { package = "tokenspeed-collective", version = "0.1.0", path = "../ts-collective" }
-ts-grammar = { package = "tokenspeed-grammar", version = "0.1.0", path = "../ts-grammar" }
+# Local change: optional (the `grammar` feature), since its build runs CMake and
+# downloads xgrammar; without it `grammar_stub` stands in and constrained
+# requests are refused.
+ts-grammar = { package = "tokenspeed-grammar", version = "0.1.0", path = "../ts-grammar", optional = true }
 ts-l3 = { package = "tokenspeed-l3", version = "0.1.0", path = "../ts-l3" }
 ts-metrics = { package = "tokenspeed-metrics", version = "0.1.0", path = "../ts-metrics" }
 ts-mooncake = { package = "tokenspeed-mooncake", version = "0.1.0", path = "../ts-mooncake" }

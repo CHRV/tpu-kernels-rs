@@ -110,10 +110,31 @@ Everything else is as fetched.
     open-file limit with `rustix` instead of Python's `resource`, and reads
     the Prometheus gauge files (the layout `ts-metrics` writes) in Rust
     instead of with `prometheus_client`.
-- Not changed, but to know: `ts-grammar`'s build fetches xgrammar 0.2.8's
-  C++ sources (2.7 MB, the SHA-256 its `CMakeLists.txt` pins) from PyPI with
-  CMake, once per clean build; `FETCHCONTENT_SOURCE_DIR_XGRAMMAR` points it at
-  an unpacked copy instead. No Python runs.
+- Grammars are optional (no CMake, no download): `ts-grammar`'s build runs
+  CMake and fetches xgrammar 0.2.8's C++ sources from PyPI, which this
+  workspace's builds must not do (AGENTS.md: nothing in Rust downloads).
+  - `ts-control/Cargo.toml`: `ts-grammar` is an optional dependency, enabled
+    by a new `grammar` feature, off by default; nothing here enables it.
+  - `ts-control/src/grammar_stub.rs` (new): without the feature, the items
+    of `ts-grammar` the crate names, none of which can be built
+    (`TokenizerInfo::from_json`, `Compiler::new` and `JsonStringGuard::new`
+    fail with `grammar_stub::UNAVAILABLE`, the rest are uninhabited); it is
+    `use`d as `ts_grammar` by `grammar.rs`, `json_framing.rs`, `request.rs`,
+    `event_loop.rs` and `tests/serving.rs` behind
+    `#[cfg(not(feature = "grammar"))]`. Upstream's grammar code paths are all
+    kept and compile with the feature on.
+  - `ts-control/src/ingress.rs`: without the feature, a request with a
+    `json_schema`, `regex`, `ebnf` or `structural_tag` is refused with
+    `UNAVAILABLE` (whatever `IngressLimits::grammar` says); new test
+    `a_constrained_request_is_refused_without_the_grammar_feature`.
+  - The tests that compile grammars run only with the feature: the test
+    modules of `grammar.rs` and `json_framing.rs`, two tests of `output.rs`,
+    two of `ingress.rs` (which admit one)
+    and three of `tests/serving.rs`.
+  - `ts-grammar` is vendored unchanged and excluded from the workspace
+    (root `Cargo.toml`), so `cargo build/test --workspace` never runs
+    CMake. To build with grammars: `cargo test -p tokenspeed-control
+    --features grammar` (CMake, network or `FETCHCONTENT_SOURCE_DIR_XGRAMMAR`).
 - Built but unused on a TPU host: `ts-pd` (prefill/decode disaggregation
   over ZeroMQ), `ts-mooncake` (Mooncake's transfer engine and store, loaded
   with `libloading` only when configured), `ts-l3`. Nothing in these crates

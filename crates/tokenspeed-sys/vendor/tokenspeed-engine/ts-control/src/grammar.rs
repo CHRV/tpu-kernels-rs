@@ -30,6 +30,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Local change (no CMake): the stand-in for ts-grammar without the `grammar` feature.
+#[cfg(not(feature = "grammar"))]
+use crate::grammar_stub as ts_grammar;
 use ts_grammar::{CompiledGrammar, Compiler, GrammarKind, Matcher, TokenizerInfo};
 use ts_wire::SamplingParams;
 
@@ -586,7 +589,8 @@ impl Grammars {
     }
 }
 
-#[cfg(test)]
+// Local change: these tests compile grammars with xgrammar.
+#[cfg(all(test, feature = "grammar"))]
 mod tests {
     use super::*;
 
