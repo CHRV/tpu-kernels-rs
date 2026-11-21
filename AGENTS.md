@@ -30,7 +30,9 @@ tpu-kernel ──► mosaic-ir ──► mosaic-export ──► tpu-hlo ──�
 | `tpu-runtime` | `lower` / `lower_call` (no TPU), `Runtime::compile` / `run`, `compile_graph` (programs), `with_cores` / `upload_shards` and `compile_replicated` / `run_replicated` for several cores, and `DeviceArray` / `run_device` for arrays that stay in TPU memory; `from_env` loads the plugin `tpu-libtpu` resolves, `with_xla_option` / `TPU_XLA_OPTIONS` override XLA options | mosaic-export, tpu-hlo, tpu-kernel, tpu-libtpu, tpu-pjrt, tpu-types |
 | `tpu-transformer-kernels` | shared transformer TPU primitives (qwen35 compatibility exports); Flash options preserve original quantized parameters; every kernel but the raw numerics of `delta_chunk` / `delta_step` is written with `tpu-kiln` (typed tiles, loops, DMAs and streams; `attention`, `delta_rows`, the megakernel `decode_step`), with their Mosaic unchanged | tpu-kernel, tpu-kiln, tpu-types |
 | `tpu-ops` | the ops of Qwen3.5-2B as contracts, tokamax-style: host `f64` reference, named shapes (`Spec`), fault control, TPU backend over the kernels (`examples/ops_check`; `tests/specs.rs` needs no TPU) | mosaic-export, tpu-kernel, tpu-runtime, tpu-transformer-kernels, tpu-types |
-| `qwen35` | Qwen3.5-2B and Qwen3.8-27B: checkpoint (`bf16`, int4), tokenizer, kernels, passes (one program each), chunked prompt reading, images, generation, batching, tensor parallelism over several chips | tpu-kernel, tpu-runtime, tpu-types, tpu-checkpoint, tpu-kv-cache, tpu-transformer-kernels |
+| `qwen35` | Qwen3.5-2B and Qwen3.8-27B: checkpoint (`bf16`, int4), tokenizer, kernels, passes (one program each), chunked prompt reading, images, generation, batching (`Server` over the `Executor` trait, `ModelExecutor` on a TPU), tensor parallelism over several chips | tpu-kernel, tpu-runtime, tpu-types, tpu-checkpoint, tpu-kv-cache, tpu-transformer-kernels |
+| `tokenspeed-sys` | TokenSpeed's C++ request scheduler (`lightseekorg/tokenspeed` `tokenspeed-scheduler/csrc` at `703af0bd`, MIT, `vendor/`, unchanged) behind a C interface that catches every exception; built by `cc` with a C++20 compiler only (no Python, CMake, OpenSSL or spdlog: `cxx/include`; g++ 11.5, 13.3 and clang 18 build it); configured for one KV block of `max_len` per slot, prefix caching, host tiers, retraction and overlap off; `tests/fake_executor.rs` drives a fake executor over random workloads | none (leaf) |
+| `qwen35-tokenspeed` | `TsServer`: continuous batching with rounds planned by `tokenspeed-sys` over a `qwen35::Executor` (decode and chunked prompts, 128 tokens per round, no mixed rounds; granted prompt tokens re-cut into aligned chunks of 128, so prompts are read as `Server` reads them); `serve --tokenspeed`, `gsm8k --tokenspeed`; checked on a host executor, not yet on a TPU | qwen35, tokenspeed-sys |
 | `qwen38-flash-next` | separate Flash-Next native text path, original AutoRound W4A16, layer model parallelism, lazy N-gram lookup and int4/bf16 QSA/RAM KV; model validation pending | tpu-types, tpu-checkpoint, tpu-kv-cache, tpu-kernel, tpu-kiln, tpu-runtime, tpu-transformer-kernels |
 | `burn-tpu` | a Burn backend (router over Burn's IR): each traced run of operations becomes one `tpu-hlo` program whose computations are `tpu-kiln` kernels (elementwise maps, reductions, `f32` matrix products) and whose moves of elements are graph operations; PJRT on a thread of its own; `TpuDevice::Check` builds and keeps the programs without a TPU (`tests/check.rs`, `examples/burn_check --check` verify them with `check_hlo.py`); `examples/burn_check` compares with `burn-flex` on a TPU; `examples/burn_server` serves it to Burn's remote backend, so that Burn's own examples run on it unchanged (`--check` with `BURN_TPU_CHECK_STAND_INS=1` lists the operations they lack); `examples/mnist_train` trains Burn's MNIST network on `Autodiff<Tpu>` directly, backend operations and Adam (on a v5e: 600 steps of 256 images, 143 ms per step after 2 minutes of compiling, 98.05% on the 10000 test images; `Autodiff<Flex>` takes 1 s per step) | tpu-hlo, tpu-kernel, tpu-kiln, tpu-runtime, tpu-types |
 
@@ -242,6 +244,17 @@ ms and each new token 37 ms.
   `normalize`, `merge_best` are shared). `serve DIR --requests 4 --slots 4 --mega`
   compares both with the requests run alone. `Request::stop` ends a request
   on other tokens than end-of-text (`<|im_end|>`, `Tokenizer::token_id`).
+- TokenSpeed's scheduler (`qwen35-tokenspeed::TsServer`, `serve --tokenspeed`,
+  `gsm8k --tokenspeed`): the same passes through the `Executor` trait, the
+  rounds planned by `tokenspeed-sys`. A round either reads prompt chunks
+  (into each request's own memory, copied into its slot when the prompt
+  ends) or steps every slot; the scheduler's slot is the request pool index
+  minus one, its KV block (one of `max_len` per request) is ignored, and
+  each slot's last token is kept by `TsServer` (the scheduler sends none).
+  Not yet measured on a TPU; `Server` stays the default until `serve
+  --tokenspeed` gives every request its tokens alone at the ms per step of
+  `Server` (8.4 ms at 4 slots, 16.5 at 16) and `gsm8k --tokenspeed` at least
+  1043 of 1319.
 - Int4 weights (W4A16): a checkpoint in the GPTQ format (`qweight`
   `s32[in / 8, out]`, `scales` `f16[in / group, out]`, `qzeros`, symmetric:
   every zero 8, stored as 7), such as `J-Fraudster/Qwen3.5-2B-W4A16-AutoRound`
