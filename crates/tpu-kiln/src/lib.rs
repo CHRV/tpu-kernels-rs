@@ -162,6 +162,7 @@
 mod cx;
 mod dma;
 mod flow;
+mod kernel_attr;
 mod kind;
 mod mem;
 mod pipeline;
@@ -177,6 +178,9 @@ pub use dma::{
     Dma, DmaBuf, DmaSem, DmaSemGrid, Filled, Hbm, HbmCopy, HbmView, SmemCopy, VmemBuf, VmemCopy,
     WaitAll,
 };
+#[doc(hidden)]
+pub use kernel_attr::__kernel;
+pub use kernel_attr::kernel;
 pub use kind::{
     Arith, CastTo, Data, Dotted, Float, FloatDType, Int, IntDType, Kind, Mask, Signed, Summable,
     Target, UInt, UIntDType,
