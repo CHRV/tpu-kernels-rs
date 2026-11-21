@@ -202,6 +202,207 @@ mod flow {
     }
 }
 
+/// Conditions and guards that assign: the assignment runs on every path
+/// that tests it, as in Rust. `mirror` is the code of `kernels` on host
+/// scalars. Clippy flags the blocks in conditions, which are the point.
+#[allow(clippy::blocks_in_conditions)]
+mod assigning {
+    #[tpu_dsl::module]
+    pub mod kernels {
+        use tpu_dsl::device::*;
+
+        #[entry]
+        pub fn condition(x: &Vmem<f32, 16, 128>, out: &mut Vmem<f32, 16, 128>) {
+            let x = load(x);
+            let mut acc = x * 0.0;
+            let mut a = 0;
+            for _ in 0..6 {
+                if {
+                    a += 1;
+                    a > 3
+                } {
+                    acc += x;
+                } else {
+                    acc -= x * 0.5;
+                }
+            }
+            store(out, acc + x * (a as f32));
+        }
+
+        #[entry]
+        pub fn chain(x: &Vmem<f32, 16, 128>, out: &mut Vmem<f32, 16, 128>) {
+            let x = load(x);
+            let mut acc = x * 0.0;
+            let mut a = 0;
+            for i in 0..8 {
+                if {
+                    a += i;
+                    a % 3 == 0
+                } {
+                    acc += x;
+                } else if {
+                    a *= 2;
+                    a > 40
+                } {
+                    acc += x * 2.0;
+                    a -= 30;
+                } else if {
+                    a -= 1;
+                    a % 2 == 0
+                } {
+                    acc += x * 3.0;
+                } else {
+                    acc -= x;
+                }
+            }
+            store(out, acc + x * (a as f32));
+        }
+
+        #[entry]
+        pub fn guards(x: &Vmem<f32, 16, 128>, out: &mut Vmem<f32, 16, 128>) {
+            let x = load(x);
+            let mut acc = x * 0.0;
+            let mut a = 0;
+            for i in 0..8 {
+                let step = match i % 4 {
+                    0 => x,
+                    n if {
+                        a += n;
+                        a > 5
+                    } =>
+                    {
+                        a -= 4;
+                        x * 2.0
+                    }
+                    _ if {
+                        a *= 2;
+                        a % 3 == 0
+                    } =>
+                    {
+                        x * 3.0
+                    }
+                    _ => x * -1.0,
+                };
+                acc += step;
+            }
+            store(out, acc + x * (a as f32));
+        }
+
+        #[entry]
+        pub fn known<const R: usize>(x: &Vmem<f32, R, 128>, out: &mut Vmem<f32, R, 128>) {
+            let x = load(x);
+            let mut acc = x * 0.0;
+            let mut a = 0;
+            for i in 0..4 {
+                if {
+                    a += i;
+                    R > 8
+                } {
+                    acc += x;
+                } else if {
+                    a += 1;
+                    i > 1
+                } {
+                    acc -= x;
+                }
+            }
+            store(out, acc + x * (a as f32));
+        }
+    }
+
+    pub mod mirror {
+        pub fn condition(x: f64) -> f64 {
+            let mut acc = 0.0;
+            let mut a = 0;
+            for _ in 0..6 {
+                if {
+                    a += 1;
+                    a > 3
+                } {
+                    acc += x;
+                } else {
+                    acc -= x * 0.5;
+                }
+            }
+            acc + x * f64::from(a)
+        }
+
+        pub fn chain(x: f64) -> f64 {
+            let mut acc = 0.0;
+            let mut a = 0;
+            for i in 0..8 {
+                if {
+                    a += i;
+                    a % 3 == 0
+                } {
+                    acc += x;
+                } else if {
+                    a *= 2;
+                    a > 40
+                } {
+                    acc += x * 2.0;
+                    a -= 30;
+                } else if {
+                    a -= 1;
+                    a % 2 == 0
+                } {
+                    acc += x * 3.0;
+                } else {
+                    acc -= x;
+                }
+            }
+            acc + x * f64::from(a)
+        }
+
+        pub fn guards(x: f64) -> f64 {
+            let mut acc = 0.0;
+            let mut a = 0;
+            for i in 0..8 {
+                let step = match i % 4 {
+                    0 => x,
+                    n if {
+                        a += n;
+                        a > 5
+                    } =>
+                    {
+                        a -= 4;
+                        x * 2.0
+                    }
+                    _ if {
+                        a *= 2;
+                        a % 3 == 0
+                    } =>
+                    {
+                        x * 3.0
+                    }
+                    _ => -x,
+                };
+                acc += step;
+            }
+            acc + x * f64::from(a)
+        }
+
+        pub fn known(rows: usize, x: f64) -> f64 {
+            let mut acc = 0.0;
+            let mut a = 0;
+            for i in 0..4 {
+                if {
+                    a += i;
+                    rows > 8
+                } {
+                    acc += x;
+                } else if {
+                    a += 1;
+                    i > 1
+                } {
+                    acc -= x;
+                }
+            }
+            acc + x * f64::from(a)
+        }
+    }
+}
+
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
 /// The uniform value of the one output of `kernel` for the input `x`.
@@ -306,5 +507,20 @@ fn the_readme_example_runs() -> Result {
 fn helper_const_parameters_and_mixed_branch_values() -> Result {
     assert_eq!(output(&flow::mixed_branches::<8>()?, 1.0)?, 5.0 * 1024.0);
     assert_eq!(output(&flow::mixed_branches::<16>()?, 0.5)?, 5.0 * 1024.0);
+    Ok(())
+}
+
+#[test]
+fn assignments_in_conditions_and_guards_run_on_every_path_that_tests_them() -> Result {
+    for x in [1.5, -2.0] {
+        assert_eq!(output(&assigning::kernels::condition()?, x)?, assigning::mirror::condition(x));
+        assert_eq!(output(&assigning::kernels::chain()?, x)?, assigning::mirror::chain(x));
+        assert_eq!(output(&assigning::kernels::guards()?, x)?, assigning::mirror::guards(x));
+        assert_eq!(output(&assigning::kernels::known::<8>()?, x)?, assigning::mirror::known(8, x));
+        assert_eq!(
+            output(&assigning::kernels::known::<16>()?, x)?,
+            assigning::mirror::known(16, x)
+        );
+    }
     Ok(())
 }

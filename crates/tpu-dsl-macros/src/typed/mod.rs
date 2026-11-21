@@ -288,7 +288,8 @@ struct Var {
     literal: Option<i64>,
 }
 
-/// The lowering state a branch starts from, restored after it.
+/// The lowering state a branch starts from (the state before the
+/// conditional, or after the previous branch's test), restored after it.
 #[derive(Clone)]
 struct Snapshot {
     names: HashMap<String, usize>,
@@ -953,6 +954,32 @@ mod tests {
         );
         rejected("let x = load(x); 'a: for _ in 0..2 {} store(out, x);", "labeled");
         rejected("let x = load(x); for (a, b) in 0..2 {} store(out, x);", "plain name");
+    }
+
+    #[test]
+    fn guards_of_refutable_patterns_do_not_assign() {
+        let message = "pattern can fail cannot assign";
+        rejected(
+            "let x = load(x); let mut a = 0; for i in 0..4 { match i { \
+             3 if { a += 1; true } => {} _ => {} } } store(out, x * (a as f32));",
+            message,
+        );
+        rejected(
+            "let x = load(x); let mut a = 0; for i in 0..4 { match i { \
+             0 | 2 => {} 1..=3 if { a = i; a > 1 } => {} _ => {} } } store(out, x * (a as f32));",
+            message,
+        );
+        // On a name or `_` the guard runs whenever the arm is tested; a
+        // local of the guard's own may change.
+        lower_entry(
+            "",
+            "(x: &Vmem<f32,16,128>, out: &mut Vmem<f32,16,128>)",
+            "let x = load(x); let mut a = 0; for i in 0..4 { match i { \
+             0 => {} n if { a += n; a > 2 } => {} _ if { a -= 1; true } => {} _ => {} } \
+             match i { 1 if { let mut t = i; t += 1; t > 1 } => {} _ => {} } } \
+             store(out, x * (a as f32));",
+        )
+        .unwrap();
     }
 
     #[test]

@@ -8,7 +8,12 @@
 //! expression. A conditional on a value known when the kernel is built is a
 //! Rust `if` that picks the branch to record. Writes count only when every
 //! path makes them: in all branches, or in a loop with literal bounds that
-//! runs at least once.
+//! runs at least once. The conditions of a chain (and the guards of a
+//! `match`) are tested one after the other until one holds, so each branch
+//! starts from the state the previous condition left: an assignment in a
+//! condition counts on every path that tests it, as in Rust (but both
+//! sides of `&&` / `||` are evaluated, and a guard of a pattern that can
+//! fail may not assign).
 use std::collections::{HashMap, HashSet};
 
 use proc_macro2::{Ident, TokenStream};
@@ -25,6 +30,8 @@ struct Assigned<'a> {
     names: &'a HashMap<String, usize>,
     scopes: Vec<HashSet<String>>,
     found: Vec<usize>,
+    /// The first assignment to an outer local, for errors.
+    first: Option<proc_macro2::Span>,
 }
 impl Assigned<'_> {
     fn declare(&mut self, pat: &Pat) {
@@ -39,7 +46,7 @@ impl Assigned<'_> {
             Names(scope).visit_pat(pat);
         }
     }
-    fn target(&mut self, expr: &Expr) {
+    fn target(&mut self, expr: &Expr, assignment: proc_macro2::Span) {
         if let Expr::Path(p) = expr
             && let Some(id) = p.path.get_ident()
         {
@@ -47,10 +54,11 @@ impl Assigned<'_> {
             if self.scopes.iter().any(|scope| scope.contains(&name)) {
                 return;
             }
-            if let Some(&var) = self.names.get(&name)
-                && !self.found.contains(&var)
-            {
-                self.found.push(var);
+            if let Some(&var) = self.names.get(&name) {
+                self.first.get_or_insert(assignment);
+                if !self.found.contains(&var) {
+                    self.found.push(var);
+                }
             }
         }
     }
@@ -84,12 +92,12 @@ impl<'ast> Visit<'ast> for Assigned<'_> {
         self.scopes.pop();
     }
     fn visit_expr_assign(&mut self, a: &'ast syn::ExprAssign) {
-        self.target(&a.left);
+        self.target(&a.left, a.span());
         self.visit_expr(&a.right);
     }
     fn visit_expr_binary(&mut self, b: &'ast syn::ExprBinary) {
         if compound(b.op).is_some() {
-            self.target(&b.left);
+            self.target(&b.left, b.span());
             self.visit_expr(&b.right);
         } else {
             visit::visit_expr_binary(self, b);
@@ -361,7 +369,8 @@ impl Lower<'_> {
     /// The outer locals the assignments of `visit` change that a region
     /// carries: mutable tiles and scalars.
     fn carried(&self, visit: impl FnOnce(&mut Assigned<'_>)) -> Vec<usize> {
-        let mut scan = Assigned { names: &self.names, scopes: Vec::new(), found: Vec::new() };
+        let mut scan =
+            Assigned { names: &self.names, scopes: Vec::new(), found: Vec::new(), first: None };
         visit(&mut scan);
         scan.found
             .into_iter()
@@ -666,12 +675,16 @@ impl Lower<'_> {
         let before = self.snapshot();
         let mut lowered = Vec::with_capacity(links.len());
         let mut written: Option<HashSet<usize>> = None;
+        // A link's test is emitted where the previous one failed (the first
+        // before the `scf.if`), so its assignments hold for every later link.
+        let mut start = before.clone();
         for link in &links {
-            self.restore(before.clone());
+            self.restore(start.clone());
             let saved_out = std::mem::take(&mut self.out);
             let branch = self.branch(link, scrutinee.as_ref(), want, &carried, &before);
             let rest = std::mem::replace(&mut self.out, saved_out);
-            let mut branch = branch?;
+            let (mut branch, tested) = branch?;
+            start = tested;
             branch.body.splice(0..0, rest);
             let init = self.init.iter().copied().filter(|&var| var < before.vars.len()).collect();
             written = Some(match written {
@@ -746,6 +759,8 @@ impl Lower<'_> {
     }
 
     /// Lowers one branch; its condition's statements go to `self.out`.
+    /// Also returns the state after its test, which the next link starts
+    /// from, with the names of `before` (an arm's binding is its own).
     fn branch(
         &mut self,
         link: &Link<'_>,
@@ -753,7 +768,7 @@ impl Lower<'_> {
         want: bool,
         carried: &[usize],
         before: &Snapshot,
-    ) -> syn::Result<Lowered> {
+    ) -> syn::Result<(Lowered, Snapshot)> {
         let mut test = None;
         if let (Some(scrutinee), Some(pat)) = (scrutinee, link.pattern) {
             if let Pat::Ident(p) = pat {
@@ -773,6 +788,26 @@ impl Lower<'_> {
             }
         }
         if let Some(condition) = link.condition {
+            // The guard is lowered unconditionally and combined with the
+            // pattern's test, whereas Rust evaluates it only when the
+            // pattern matches: its assignments would also hold when it
+            // does not.
+            if test.is_some() {
+                let mut scan = Assigned {
+                    names: &self.names,
+                    scopes: Vec::new(),
+                    found: Vec::new(),
+                    first: None,
+                };
+                scan.visit_expr(condition);
+                if let Some(span) = scan.first {
+                    return Err(syn::Error::new(
+                        span,
+                        "the guard of an arm whose pattern can fail cannot assign outer locals; \
+                         assign in the arm, or match on `_` or a name",
+                    ));
+                }
+            }
             let guard = self.value(condition)?;
             if !matches!(guard.ty, Ty::Bool | Ty::ConstBool) {
                 return Err(fail(
@@ -788,6 +823,8 @@ impl Lower<'_> {
             });
         }
         let test_body = std::mem::take(&mut self.out);
+        let mut tested = self.snapshot();
+        tested.names = before.names.clone();
         self.region += 1;
         let result = match link.body {
             Body::Block(b) => self.block(b, want),
@@ -816,7 +853,7 @@ impl Lower<'_> {
         }
         let finals = carried.iter().map(|&var| self.vars[var].id.clone()).collect();
         let body = std::mem::take(&mut self.out);
-        Ok(Lowered { test: test.map(|t| (test_body, t)), body, result, finals })
+        Ok((Lowered { test: test.map(|t| (test_body, t)), body, result, finals }, tested))
     }
 
     /// The type of a conditional's value; converts every branch's value to

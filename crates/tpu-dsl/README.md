@@ -160,7 +160,9 @@ conditions have no side effects). A `let mut` scalar is always a device value.
   result). Arms take literals, `|`, ranges (`3..=5`, `..0`), a name (`n if
   n > 6`), guards, and must end with `_` or a name. Every branch yields the
   carried locals, and the value if any: tiles and device scalars, not
-  booleans or masks.
+  booleans or masks. A condition or guard that assigns (`if { a += 1; a > 2 }`)
+  does so on every path that tests it, as in Rust; the guard of an arm whose
+  pattern can fail (`3 if ..`) cannot assign outer locals.
 - `x.lt(y)`, `.le`, `.gt`, `.ge`, `.eq`, `.ne` compare tiles elementwise (with
   a tile or a scalar) into a `Mask<R, C>`; masks combine with `&`, `|`, `!`;
   `select(mask, a, b)` picks elementwise (`jnp.where`); `x.max(y)` and
