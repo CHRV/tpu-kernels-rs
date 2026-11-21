@@ -28,7 +28,7 @@ table lists the tests added after `4b2709094`.
 | RefCopyAssignmentRebinds | covered | `Ref` is `Copy`: rebinding records nothing and the store goes to the last ref bound (`kiln_ports.rs`) |
 | EmitPipeline / e2e PipelinedSum | covered, TPU run pending | `KernelBuilder::emit_pipeline` (`tpu-kernel/src/pipeline.rs`), `kiln_ports.rs`, `examples/pipelined_sum` (1 and 5 chunks) |
 | EmitPipelineWithTwo2dInputs / e2e PipelinedSumOfProducts | covered, TPU run pending | `examples/pipelined_sum_of_products`: one `[2, 8, 128]` buffer and 2 semaphores per input |
-| EmitPipelineWithOutputs / e2e PipelinedInputOutputStreaming | covered, TPU run pending | `examples/pipelined_streaming`: an output slot waited for two steps later, the last two after the loop |
+| EmitPipelineWithOutputs / e2e PipelinedInputOutputStreaming | covered, TPU run pending | `examples/pipelined_streaming`: an output slot waited for two steps later, the last two after the loop. Upstream now carries slot state through the loop for every output; here only an output with a block index does, so outputs without one keep this schedule and their Mosaic |
 | e2e PipelinedTwo2dOutputs | covered, TPU run pending | `examples/pipelined_two_outputs` |
 | GridFreeKernelOmitsGridAttributes | covered, Pallas form | no `iteration_bounds` / `window_params` without a grid; `dimension_semantics = []` stays, as Pallas emits it (`dma` golden), where Kiln omits it (`kiln_ports.rs`, `examples/sync_copy`) |
 | e2e GridFreeKernelWithVmemOperands | covered | `elementwise` (whole VMEM operands, no grid; `add` golden) |
@@ -54,7 +54,9 @@ Added upstream after `4b2709094` (2026-10-30 to 2026-11-21):
 | Concat (625bbb86f) | covered | `concatenate`: one tile records nothing, as in Kiln (`kiln_ports.rs`) |
 | WindowedLoad, WindowedLoadDynamicOffset (339220dc4) | covered | `load` of `at([Ix::ds(16, 19), Ix::ds(128, 100)])`: one `vector.load` of `vector<19x100xbf16>`, no `shape_cast` (`kiln_ports.rs`) |
 | e2e WindowedLoadConcatAndValueIf (339220dc4) | IR only, TPU run pending | built in `kiln_ports.rs`; no example runs it yet |
-| EmitPipelineContraction, e2e PipelinedBlockPairSums, PipelinedBlocksInAnyOrder (73a0c4eb0) | not covered | output blocks over several steps |
+| EmitPipelineContraction (73a0c4eb0) | covered | `PipelineOperand::block_index`, `PipelineBlock { vmem, index, is_first_step, is_last_step }` (`kiln_ports.rs`: five `i32` carries, one block index per step, the yield order); every DMA, wait and access followed by the memory and initialization checks for blocks in order, reversed, uneven, of one block, beside an output of a block per step and from negative and positive `begin` (`kiln_ports.rs`); typed: `Piped::block_index`, `tpu_kiln::PipelineBlock` (`tpu-kiln/tests/streams.rs`, the same Mosaic as raw) |
+| e2e PipelinedBlockPairSums, PipelinedBlocksInAnyOrder (73a0c4eb0) | covered, TPU run pending | `examples/pipelined_blocks_any_order` (pairs, reversed pairs, uneven blocks; 1 and 3 pairs) |
+| torch_tpu `matmul.cc` (46d1e1deb, a Kiln kernel, not a test) | covered, TPU run pending | `examples/pipelined_matmul_acc`: `bf16` `[256, 512] @ [512, 384]` in 128-blocks, the `k` steps of an output block accumulated in its slot; checked by `checked_initialization` at build time |
 | EmitPipelineMultiSlotInput, EmitPipelineRejectsInvalidNumSlots, e2e PipelinedMultiSlotInput, PipelinedMixedSlots1dWithNonZeroBegin (d22dc96a2) | not covered | more than two input slots |
 | EmitPipelineWithSqueezedDim, EmitPipelineWithSqueezedOutputDim, EmitPipelineRejectsSqueezedMinorDims, e2e PipelinedSumOfSqueezedSlices, PipelinedSqueezedInputOutputStreaming (216b47a32) | not covered | squeezed block dimensions (`pl.squeezed`) |
 | ScalesTheSecondMinorDimByTheBitwidthRatio (10 cases), UntypedRefBitcastPreservesMemorySpace, RejectsInvalidShapesAndDTypes, e2e BitcastU8RowsToI32Words (41b084a5c) | not covered | `tpu.memref_bitcast` is not in `mosaic-ir`; it needs the op, a Pallas golden and an example |
@@ -94,6 +96,14 @@ Differences in the newer features:
   `tpu.assume_multiple` to the slot and row offsets, which are multiples by
   construction. `PipelineOperand::rows` gives Kiln's usual region (block `s`
   along the first dimension); `PipelineOperand::new` takes any region.
+- Accumulation (Kiln's 3/N, 73a0c4eb0) is per output: an output with a
+  `block_index` carries its five slot values through the `scf.for` and is
+  copied out under `scf.if is_last_step`, as upstream; one without keeps the
+  2/N schedule above (Kiln now carries state for every output), so existing
+  pipelines kept their Mosaic byte for byte. Its flags are `None` (tpu-kiln:
+  known `true`, folded) rather than run-time `true`s. Input slots are
+  `(step - begin) % 2` as upstream, written `step % 2` when `begin` is a
+  constant `>= 0`; a negative `begin` is accepted (it was refused).
 - `splice_stablehlo` has no MLIR parser behind it: it reads `@main` one op
   per line, in generic form or in the pretty forms of elementwise ops,
   `convert`, `select`, `chlo.broadcast_*`, `constant`, `compare`,

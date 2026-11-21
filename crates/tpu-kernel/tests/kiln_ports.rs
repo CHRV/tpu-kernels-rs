@@ -9,9 +9,10 @@ use common::{
     alloca_shapes, argument_types, assert_in_order, count, kernel_attribute, kernel_attributes,
     op_names, ops_named, result_types, store_targets,
 };
+use mosaic_ir::pliron::linked_list::ContainsLinkedList;
 use tpu_kernel::{
-    BlockRegion, Comparison, DType, Grid, HbmRef, IndexMap, Ix, Kernel, KernelError, OperandSpec,
-    PipelineOperand, ScalarArg, ScratchSpec, Tile,
+    BlockRegion, Comparison, DType, Grid, HbmRef, IndexMap, Ix, Kernel, KernelBuilder, KernelError,
+    OperandSpec, PipelineOperand, Scalar, ScalarArg, ScratchSpec, Tile,
 };
 use tpu_types::{DYNAMIC, TensorSpec, spec};
 
@@ -246,7 +247,7 @@ fn emit_pipeline_takes_pred_but_not_64_bit_arrays() {
 
 /// A kernel pipelining `operand(input)` from step `begin`.
 fn one_input(
-    operand: impl FnOnce(HbmRef) -> PipelineOperand,
+    operand: impl FnOnce(HbmRef) -> PipelineOperand<'static>,
     begin: i32,
 ) -> Result<Kernel, KernelError> {
     Kernel::builder("bad_pipeline").input(OperandSpec::hbm(spec::f32([DYNAMIC]))).build(
@@ -285,10 +286,277 @@ fn emit_pipeline_checks_its_blocks() {
     );
     assert!(matches!(two_offsets, Err(KernelError::Index(_))));
 
-    let negative = one_input(|src| PipelineOperand::rows(src, [BLOCK]), -1);
-    assert!(matches!(negative, Err(KernelError::Grid(_))));
+    let accumulating_input = one_input(
+        |src| PipelineOperand::rows(src, [BLOCK]).block_index(|k, step| Ok(k.idiv(step, 2))),
+        0,
+    );
+    assert!(matches!(accumulating_input, Err(KernelError::Operand(_))));
 
-    assert!(one_input(|src| PipelineOperand::rows(src, [BLOCK]), 1).is_ok());
+    // Slots count from `begin`, as `(step - begin) % 2`, so that they are
+    // never negative; from a constant `begin >= 0`, `step % 2` is enough.
+    let negative = one_input(|src| PipelineOperand::rows(src, [BLOCK]), -1).unwrap();
+    assert!(count(&op_names(&negative), "arith.subi") > 0);
+    let positive = one_input(|src| PipelineOperand::rows(src, [BLOCK]), 1).unwrap();
+    assert_eq!(count(&op_names(&positive), "arith.subi"), 0);
+}
+
+/// Kiln's `EmitPipelineContraction`: an output whose block is `step / 2`,
+/// so that two input blocks are summed into each output block.
+fn pipelined_pair_sums() -> Result<Kernel, KernelError> {
+    let band = spec::f32([DYNAMIC, 128]);
+    Kernel::builder("pipeline_contraction")
+        .input(OperandSpec::hbm(band.clone()))
+        .output(OperandSpec::hbm(band))
+        .build(|k, args| {
+            let (src, dst) = (args.hbm_input(0)?, args.hbm_output(0)?);
+            let rows = k.dim(&src.at([]), 0)?;
+            let steps = k.idiv(rows, 8);
+            let input = PipelineOperand::rows(src, [8, 128]);
+            let output =
+                PipelineOperand::rows(dst, [8, 128]).block_index(|k, step| Ok(k.idiv(step, 2)));
+            k.emit_pipeline(0, steps, &[input], &[output], |k, step| {
+                let (x, acc) = (&step.inputs[0], &step.outputs[0]);
+                assert!(x.is_first_step.is_none() && x.is_last_step.is_none());
+                let first = acc.is_first_step.ok_or(KernelError::Grid("no flag".to_owned()))?;
+                k.when(first, |k| {
+                    let zeros = k.zeros_like(acc)?;
+                    k.store(acc, zeros)
+                })?;
+                let (sum, x) = (k.load(acc)?, k.load(x)?);
+                let sum = k.add(sum, x)?;
+                k.store(acc, sum)
+            })
+        })
+}
+
+#[test]
+fn emit_pipeline_contraction() {
+    let kernel = pipelined_pair_sums().unwrap();
+    let names = op_names(&kernel);
+    assert_eq!(alloca_shapes(&kernel), [vec![2, 8, 128], vec![2, 8, 128]]);
+    // The output's slot state: block, slot, next block, previous block and
+    // whether there is one.
+    assert_eq!(result_types(&kernel, "scf.for"), [vec!["i32".to_owned(); 5]]);
+    // One block index is computed per step (the next step's), and one
+    // before the loop.
+    let body = names.iter().position(|n| n == "scf.for").unwrap();
+    // The copy out of the block is the last thing a step starts.
+    let end = names.iter().rposition(|n| n == "tpu.enqueue_dma").unwrap();
+    assert_eq!(count(&names[body..end], "arith.divsi"), 1);
+    assert_eq!(count(&names[..body], "arith.divsi"), 2);
+    // A new block flips the slot and waits for that slot's copy out; the
+    // body zeroes the block on its first step and accumulates; the block is
+    // copied out on its last step; the last two copies are waited for after
+    // the loop.
+    assert_in_order(
+        &names,
+        &[
+            "scf.for",
+            "scf.if",
+            "tpu.enqueue_dma",
+            "}",
+            "tpu.wait_dma2",
+            "arith.divsi",
+            "arith.cmpi",
+            "arith.select",
+            "scf.if",
+            "tpu.wait_dma2",
+            "}",
+            "scf.if",
+            "tpu.vector_store",
+            "}",
+            "arith.addf",
+            "tpu.vector_store",
+            "scf.if",
+            "tpu.enqueue_dma",
+            "}",
+            "scf.yield",
+            "}",
+            "scf.if",
+            "tpu.wait_dma2",
+            "}",
+            "tpu.wait_dma2",
+            "tpu.yield",
+        ],
+    );
+    assert_eq!(count(&names, "tpu.enqueue_dma"), 3);
+    assert_eq!(count(&names, "tpu.wait_dma2"), 4);
+
+    // The loop yields the step's block, its slot and the next block, in the
+    // order of the carries.
+    let ctx = kernel.context();
+    let for_op = ops_named(&kernel, "scf.for")[0];
+    let region = for_op.deref(ctx).regions().next().unwrap();
+    let block = region.deref(ctx).iter(ctx).next().unwrap();
+    let arguments: Vec<_> = block.deref(ctx).arguments().collect();
+    let yielded = block.deref(ctx).iter(ctx).last().unwrap();
+    let yielded = yielded.deref(ctx);
+    let next = ops_named(&kernel, "arith.divsi")[2].deref(ctx).get_result(0);
+    // Arguments: the step, then block, slot, next block, ...
+    assert_eq!(yielded.get_operand(0), arguments[3]);
+    assert_eq!(yielded.get_operand(2), next);
+}
+
+/// The block of a step, recorded by the builder.
+type BlockOf = fn(&mut KernelBuilder<'_>, Scalar) -> Scalar;
+
+/// The 128-element blocks of steps `begin..steps` summed into the blocks of
+/// each of `outputs` (`(blocks, block of a step)`), plus, with `plain`, an
+/// output of a block per step, under the memory and initialization checks:
+/// every copy is waited for with its own semaphore and views, no block is
+/// touched while a copy of it runs, nothing is read before it is written,
+/// and every output is written whole.
+fn checked_accumulation(
+    begin: i32,
+    steps: i32,
+    outputs: &[(i64, BlockOf)],
+    plain: bool,
+) -> Result<Kernel, KernelError> {
+    let mut def = Kernel::builder("checked_accumulation")
+        .checked_initialization()
+        .input(OperandSpec::hbm(spec::f32([i64::from(steps - begin) * BLOCK])));
+    for &(blocks, _) in outputs {
+        def = def.output(OperandSpec::hbm(spec::f32([blocks * BLOCK])));
+    }
+    if plain {
+        def = def.output(OperandSpec::hbm(spec::f32([i64::from(steps - begin) * BLOCK])));
+    }
+    def.build(|k, args| {
+        let src = args.hbm_input(0)?;
+        let input = PipelineOperand::new(src, [BLOCK], move |k, step| {
+            let from = k.isub(step, begin);
+            let first = k.imul(from, BLOCK as i32);
+            let first = k.multiple_of(first, BLOCK as i32);
+            Ok(BlockRegion::new(vec![first.into()], vec![ScalarArg::Const(BLOCK as i32)]))
+        });
+        let mut operands = Vec::new();
+        for (i, &(_, index)) in outputs.iter().enumerate() {
+            let dst = args.hbm_output(i)?;
+            operands.push(
+                PipelineOperand::rows(dst, [BLOCK]).block_index(move |k, step| Ok(index(k, step))),
+            );
+        }
+        if plain {
+            // A block per step, from `begin`.
+            let dst = args.hbm_output(outputs.len())?;
+            operands.push(PipelineOperand::new(dst, [BLOCK], move |k, step| {
+                let from = k.isub(step, begin);
+                let first = k.imul(from, BLOCK as i32);
+                let first = k.multiple_of(first, BLOCK as i32);
+                Ok(BlockRegion::new(vec![first.into()], vec![ScalarArg::Const(BLOCK as i32)]))
+            }));
+        }
+        k.emit_pipeline(begin, steps, &[input], &operands, |k, step| {
+            for acc in &step.outputs {
+                let x = k.load(&step.inputs[0])?;
+                match acc.is_first_step {
+                    Some(first) => {
+                        k.when(first, |k| {
+                            let zeros = k.zeros_like(acc)?;
+                            k.store(acc, zeros)
+                        })?;
+                        let sum = k.load(acc)?;
+                        let sum = k.add(sum, x)?;
+                        k.store(acc, sum)?;
+                    }
+                    None => k.store(acc, x)?,
+                }
+            }
+            Ok(())
+        })
+    })
+}
+
+#[test]
+fn accumulating_pipelines_pass_the_memory_checks() {
+    fn pairs(k: &mut KernelBuilder<'_>, s: Scalar) -> Scalar {
+        k.idiv(s, 2)
+    }
+    fn reversed(k: &mut KernelBuilder<'_>, s: Scalar) -> Scalar {
+        let pair = k.idiv(s, 2);
+        k.isub(2, pair)
+    }
+    fn uneven(k: &mut KernelBuilder<'_>, s: Scalar) -> Scalar {
+        let next = k.iadd(s, 1);
+        k.idiv(next, 2)
+    }
+    fn one(k: &mut KernelBuilder<'_>, _: Scalar) -> Scalar {
+        k.constant(0)
+    }
+    fn shifted(k: &mut KernelBuilder<'_>, s: Scalar) -> Scalar {
+        let pair = k.idiv(s, 2);
+        k.iadd(pair, 1)
+    }
+    fn from_two(k: &mut KernelBuilder<'_>, s: Scalar) -> Scalar {
+        let pair = k.idiv(s, 2);
+        k.isub(pair, 1)
+    }
+    // Six steps: blocks 0 0 1 1 2 2, 2 2 1 1 0 0 and 0 1 1 2 2 3, with an
+    // output of a block per step beside them.
+    let outputs: [(i64, BlockOf); 3] = [(3, pairs), (3, reversed), (4, uneven)];
+    checked_accumulation(0, 6, &outputs, true).unwrap();
+    checked_accumulation(0, 6, &outputs, false).unwrap();
+    // One step, two steps, and one block for all of them.
+    checked_accumulation(0, 1, &[(1, pairs)], true).unwrap();
+    checked_accumulation(0, 2, &[(1, pairs), (2, uneven)], true).unwrap();
+    checked_accumulation(0, 5, &[(1, one)], false).unwrap();
+    // From a negative step, and from a positive one: steps -2..4 are blocks
+    // -1 0 0 0 1 1 of `s / 2` (rounded toward zero), 0 1 1 1 2 2 here.
+    checked_accumulation(-2, 4, &[(3, shifted)], true).unwrap();
+    checked_accumulation(2, 6, &[(2, from_two)], true).unwrap();
+}
+
+/// Kiln's e2e `PipelinedBlocksInAnyOrder`: blocks from last to first, and
+/// blocks of one, two, ..., two, one steps, built side by side.
+#[test]
+fn emit_pipeline_blocks_in_any_order() {
+    let vector = spec::f32([DYNAMIC]);
+    let kernel = Kernel::builder("pipelined_blocks_any_order")
+        .input(OperandSpec::hbm(vector.clone()))
+        .output(OperandSpec::hbm(vector.clone()))
+        .output(OperandSpec::hbm(vector))
+        .build(|k, args| {
+            let src = args.hbm_input(0)?;
+            let (reversed, uneven) = (args.hbm_output(0)?, args.hbm_output(1)?);
+            let n = k.dim(&src.at([]), 0)?;
+            let steps = k.idiv(n, BLOCK as i32);
+            let pairs = k.idiv(steps, 2);
+            let last_pair = k.isub(pairs, 1);
+            let input = PipelineOperand::rows(src, [BLOCK]);
+            let outputs = [
+                PipelineOperand::rows(reversed, [BLOCK]).block_index(move |k, step| {
+                    let pair = k.idiv(step, 2);
+                    Ok(k.isub(last_pair, pair))
+                }),
+                PipelineOperand::rows(uneven, [BLOCK]).block_index(|k, step| {
+                    let next = k.iadd(step, 1);
+                    Ok(k.idiv(next, 2))
+                }),
+            ];
+            k.emit_pipeline(0, steps, &[input], &outputs, |k, step| {
+                for acc in &step.outputs {
+                    let first = acc.is_first_step.ok_or(KernelError::Grid("no flag".to_owned()))?;
+                    k.when(first, |k| {
+                        let zeros = k.zeros_like(acc)?;
+                        k.store(acc, zeros)
+                    })?;
+                    let (sum, x) = (k.load(acc)?, k.load(&step.inputs[0])?);
+                    let sum = k.add(sum, x)?;
+                    k.store(acc, sum)?;
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+    // Two outputs, five carries each.
+    assert_eq!(result_types(&kernel, "scf.for"), [vec!["i32".to_owned(); 10]]);
+    assert_eq!(alloca_shapes(&kernel), [vec![2 * BLOCK], vec![2 * BLOCK], vec![2 * BLOCK]]);
+    let names = op_names(&kernel);
+    // The input's copies (one before the loop, one per step), one copy out
+    // per output in the loop; a wait for the input, two per output in the
+    // loop (the input's, the reused slot's), two per output after it.
+    assert_eq!(count(&names, "tpu.enqueue_dma"), 4);
+    assert_eq!(count(&names, "tpu.wait_dma2"), 7);
 }
 
 #[test]

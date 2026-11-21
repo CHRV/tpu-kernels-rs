@@ -116,7 +116,7 @@ pub use index_map::IndexBuilder;
 pub use kernel::{Args, Kernel, KernelDef};
 pub use mosaic_ir::attributes::{ContractPrecision, DimensionSemantics};
 pub use mosaic_ir::dialects::arith::CmpIPredicate;
-pub use pipeline::{BlockRegion, PipelineOperand, PipelineStep};
+pub use pipeline::{BlockRegion, PipelineBlock, PipelineOperand, PipelineStep};
 pub use remote::RemoteDma;
 pub use scratch::Scratch;
 pub use slicing::{ChunkStream, StreamSource};

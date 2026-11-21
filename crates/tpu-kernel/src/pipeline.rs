@@ -12,23 +12,26 @@
 use std::fmt;
 use std::rc::Rc;
 
-use mosaic_ir::dialects::arith::CmpIPredicate::{Sge, Sgt, Slt};
+use mosaic_ir::dialects::arith::CmpIPredicate::{Eq, Ne, Sge, Sgt, Slt};
 use mosaic_ir::dialects::tpu::{EnqueueDmaOp, WaitDma2Op};
 use mosaic_ir::pliron::r#type::TypeHandle;
 use mosaic_ir::pliron::value::Value;
 use mosaic_ir::types::{MemRefType, MemorySpace, scalar_type};
-use tpu_types::TensorSpec;
+use tpu_types::{DType, TensorSpec};
 
 use crate::KernelError;
 use crate::builder::KernelBuilder;
 use crate::spec::ScratchSpec;
-use crate::values::{DmaSemaphores, HbmView, Ix, Scalar, ScalarArg, Vmem, VmemBuffer, VmemSlice};
+use crate::values::{
+    DmaSemaphores, HbmView, Ix, Pred, Scalar, ScalarArg, Vmem, VmemAccess, VmemBuffer, VmemSlice,
+    private,
+};
 
 /// Pipelined operands have two slots: the body works on one while the other
 /// is being copied.
 const SLOTS: i32 = 2;
 
-/// The part of an HBM operand one pipeline step covers (Kiln's
+/// The part of an HBM operand one pipeline block covers (Kiln's
 /// `BlockRegion`): an offset and a size per dimension.
 ///
 /// A size may be smaller than the block shape (at the edge of an array); the
@@ -51,34 +54,52 @@ impl BlockRegion {
     }
 }
 
+/// The region of an operand a block covers, recorded at build time.
+type RegionFn<'f> = dyn Fn(&mut KernelBuilder<'_>, Scalar) -> Result<BlockRegion, KernelError> + 'f;
+
+/// The block an output step works on, recorded at build time.
+type BlockIndexFn<'f> = dyn Fn(&mut KernelBuilder<'_>, Scalar) -> Result<Scalar, KernelError> + 'f;
+
 /// An HBM operand streamed by [`KernelBuilder::emit_pipeline`] through VMEM
-/// blocks of `block_shape` (Kiln's `PipelineOperand`): step `s` copies
-/// `region(s)` of `hbm` into a block (inputs), or a block into `region(s)`
-/// after the step (outputs).
+/// blocks of `block_shape` (Kiln's `PipelineOperand`): step `s` works on
+/// block `block_index(s)` (by default `s`), which covers `region(block)` of
+/// `hbm`. An input block is copied in before its step; an output block is
+/// copied out after the last of the consecutive steps that work on it.
+///
+/// The closures may borrow (`'f`) what outlives the pipeline, such as the
+/// context of a typed front end.
 #[derive(Clone)]
-pub struct PipelineOperand {
+pub struct PipelineOperand<'f> {
     /// The array, or a part of it.
     pub hbm: HbmView,
     /// Shape of the VMEM block of one step; the rank of `hbm`.
     pub block_shape: Vec<i64>,
-    /// The region of `hbm` step `step` covers. It runs at build time, once
-    /// per copy, and may record scalar arithmetic (`step * 128`).
-    #[allow(clippy::type_complexity)]
-    pub region: Rc<dyn Fn(&mut KernelBuilder<'_>, Scalar) -> Result<BlockRegion, KernelError>>,
+    /// The region of `hbm` block `block` covers. It runs at build time, once
+    /// per copy, and may record scalar arithmetic (`block * 128`).
+    pub region: Rc<RegionFn<'f>>,
+    /// The block of each step, for outputs only (Kiln's `block_index`);
+    /// `None` gives every step a block of its own, the step itself. It runs
+    /// at build time, once before the loop and once per step.
+    pub block_index: Option<Rc<BlockIndexFn<'f>>>,
 }
 
-impl PipelineOperand {
-    /// `hbm` in blocks of `block_shape`, step `step` covering
-    /// `region(k, step)`.
+impl<'f> PipelineOperand<'f> {
+    /// `hbm` in blocks of `block_shape`, block `block` covering
+    /// `region(k, block)`.
     pub fn new<F>(hbm: impl Into<HbmView>, block_shape: impl Into<Vec<i64>>, region: F) -> Self
     where
-        F: Fn(&mut KernelBuilder<'_>, Scalar) -> Result<BlockRegion, KernelError> + 'static,
+        F: Fn(&mut KernelBuilder<'_>, Scalar) -> Result<BlockRegion, KernelError> + 'f,
     {
-        Self { hbm: hbm.into(), block_shape: block_shape.into(), region: Rc::new(region) }
+        Self {
+            hbm: hbm.into(),
+            block_shape: block_shape.into(),
+            region: Rc::new(region),
+            block_index: None,
+        }
     }
 
     /// `hbm` in whole blocks of `block_shape` laid end to end along its first
-    /// dimension: step `s` covers rows `[s * rows, (s + 1) * rows)`, `rows`
+    /// dimension: block `b` covers rows `[b * rows, (b + 1) * rows)`, `rows`
     /// being `block_shape[0]`, and all of the other dimensions.
     pub fn rows(hbm: impl Into<HbmView>, block_shape: impl Into<Vec<i64>>) -> Self {
         let block_shape = block_shape.into();
@@ -104,14 +125,69 @@ impl PipelineOperand {
             Ok(BlockRegion { offsets, sizes })
         })
     }
+
+    /// The same output, step `s` working on block `index(k, s)` (Kiln's
+    /// `block_index`): consecutive steps with the same block share its VMEM
+    /// slot, whose contents carry over from one to the next, and the block is
+    /// copied out once, after the last of them (the `k` steps of a matmul
+    /// block). Blocks may come in any order; coming back to a block starts it
+    /// afresh (it is not copied back in) and copies it out again. Two
+    /// consecutive blocks must cover disjoint parts of the array, since the
+    /// copy out of one may still run while the next is written.
+    pub fn block_index<F>(mut self, index: F) -> Self
+    where
+        F: Fn(&mut KernelBuilder<'_>, Scalar) -> Result<Scalar, KernelError> + 'f,
+    {
+        self.block_index = Some(Rc::new(index));
+        self
+    }
 }
 
-impl fmt::Debug for PipelineOperand {
+impl fmt::Debug for PipelineOperand<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PipelineOperand")
             .field("hbm", &self.hbm)
             .field("block_shape", &self.block_shape)
+            .field("accumulates", &self.block_index.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+/// One operand's block at one step of [`KernelBuilder::emit_pipeline`]
+/// (Kiln's `PipelineBlock`). It can be loaded and stored like the
+/// [`VmemSlice`] it holds.
+#[derive(Clone, Debug)]
+pub struct PipelineBlock<'a> {
+    /// The VMEM block (Kiln's `ref`): the whole block, even where the
+    /// region of the block is smaller.
+    pub vmem: VmemSlice<'a>,
+    /// The block index: `block_index(step)`, or the step.
+    pub index: Scalar,
+    /// Whether this step is the first of the block, `None` when every step
+    /// is (inputs, and outputs without a block index): then nothing is
+    /// recorded for it.
+    pub is_first_step: Option<Pred>,
+    /// Whether this step is the last of the block, after which the block is
+    /// copied out; `None` when every step is.
+    pub is_last_step: Option<Pred>,
+}
+
+impl PipelineBlock<'_> {
+    /// Element type.
+    pub fn dtype(&self) -> DType {
+        self.vmem.dtype()
+    }
+}
+
+impl Vmem for PipelineBlock<'_> {}
+
+impl private::Sealed for PipelineBlock<'_> {
+    fn access(&self) -> VmemAccess {
+        self.vmem.access
+    }
+
+    fn index(&self) -> &[Ix] {
+        &self.vmem.index
     }
 }
 
@@ -121,14 +197,14 @@ impl fmt::Debug for PipelineOperand {
 pub struct PipelineStep<'a> {
     /// The step, in `begin..end`.
     pub step: Scalar,
-    /// The VMEM block of each input, filled for this step (the whole block,
-    /// even where the step's region is smaller). The body may change it, to
-    /// mask padding for instance.
-    pub inputs: Vec<VmemSlice<'a>>,
-    /// The VMEM block of each output. Once the body returns, the part of each
-    /// that the step's region covers is copied to HBM, so the body must write
-    /// all of that part.
-    pub outputs: Vec<VmemSlice<'a>>,
+    /// The block of each input, filled for this step. The body may change
+    /// it, to mask padding for instance.
+    pub inputs: Vec<PipelineBlock<'a>>,
+    /// The block of each output. Its contents carry over between the steps
+    /// of one block; after the last of them, the part of it that the block's
+    /// region covers is copied to HBM, so the body must write all of that
+    /// part.
+    pub outputs: Vec<PipelineBlock<'a>>,
 }
 
 /// Which way a pipelined copy goes.
@@ -140,9 +216,19 @@ enum Way {
     ToHbm,
 }
 
+/// Which slot a copy uses.
+#[derive(Clone, Copy)]
+enum Slot {
+    /// The slot of step `s` of a pipeline starting at the given step:
+    /// `(s - begin) % 2`, computed after the region of the copy.
+    OfStep(ScalarArg),
+    /// This slot (an accumulating output, whose slot is carried).
+    Is(Scalar),
+}
+
 /// A pipelined operand, resolved against its array.
-struct Pipelined<'p> {
-    operand: &'p PipelineOperand,
+struct Pipelined<'p, 'f> {
+    operand: &'p PipelineOperand<'f>,
     /// The HBM view, as a memref value.
     hbm: Value,
     hbm_ty: TypeHandle,
@@ -150,9 +236,13 @@ struct Pipelined<'p> {
     slots: TensorSpec,
 }
 
-impl Pipelined<'_> {
+impl Pipelined<'_, '_> {
     fn block(&self) -> &[i64] {
         &self.operand.block_shape
+    }
+
+    fn accumulates(&self) -> bool {
+        self.operand.block_index.is_some()
     }
 }
 
@@ -162,36 +252,79 @@ struct Slots {
     semaphores: DmaSemaphores,
 }
 
+/// The slot bookkeeping of an output with a block index, carried from step
+/// to step (Kiln's `OutputState`). Blocks alternate between the two slots,
+/// switching whenever the block index changes.
+#[derive(Clone, Copy)]
+struct OutputState {
+    /// The block of the previous step, and its slot.
+    block: Scalar,
+    slot: Scalar,
+    /// The block of the step about to run, computed by the step before (or
+    /// before the loop), so that each block index is computed once.
+    next: Scalar,
+    /// The block before `block`, whose copy out of the other slot may still
+    /// be running; meaningful only when `has_previous` is 1.
+    previous: Scalar,
+    has_previous: Scalar,
+}
+
+/// The number of `i32` loop carries of an [`OutputState`].
+const STATE_LEN: usize = 5;
+
+impl OutputState {
+    fn carries(states: &[OutputState]) -> Vec<Scalar> {
+        states.iter().flat_map(|s| [s.block, s.slot, s.next, s.previous, s.has_previous]).collect()
+    }
+
+    fn from_carries(carries: &[Scalar]) -> Vec<OutputState> {
+        carries
+            .chunks_exact(STATE_LEN)
+            .map(|c| OutputState {
+                block: c[0],
+                slot: c[1],
+                next: c[2],
+                previous: c[3],
+                has_previous: c[4],
+            })
+            .collect()
+    }
+}
+
 impl KernelBuilder<'_> {
-    /// Software-pipelines a loop over the steps `begin..end` (`0 <= begin`)
-    /// that streams HBM operands through double-buffered VMEM blocks (Kiln's
+    /// Software-pipelines a loop over the steps `begin..end` that streams
+    /// HBM operands through double-buffered VMEM blocks (Kiln's
     /// `EmitPipeline`): while `body` works on step `s`, the input copies of
-    /// step `s + 1` and the output copies of step `s - 1` may be in flight.
+    /// step `s + 1` and the copy out of the previous output block may be in
+    /// flight. `begin` may be negative.
     ///
     /// The VMEM blocks (two per operand) and their DMA semaphores are
     /// allocated in a `tpu.region` that lives for the pipeline; every copy has
     /// finished when this returns. `body` gets the step and the blocks of
     /// the step ([`PipelineStep`]); as in [`Self::fori_loop`], DMAs it starts
-    /// must be waited for within the step.
+    /// must be waited for within the step. Slots alternate from `begin`.
     ///
-    /// An output slot is reused two steps later, so the copy out of step
-    /// `s - 2` is waited for before `body` runs step `s`; the last two are
-    /// waited for after the loop. A single step therefore never prefetches
-    /// and never waits for a slot.
+    /// An output without a block index has a block per step: its slot is
+    /// reused two steps later, so the copy out of step `s - 2` is waited for
+    /// before `body` runs step `s`, and the last two after the loop (a single
+    /// step therefore never prefetches and never waits for a slot). An
+    /// output with a block index ([`PipelineOperand::block_index`]) carries
+    /// its slots through the loop: entering a new block flips its slot and
+    /// waits for the copy out of the block before the previous one, which
+    /// used that slot; the block is copied out after its last step.
     pub fn emit_pipeline(
         &mut self,
         begin: impl Into<ScalarArg>,
         end: impl Into<ScalarArg>,
-        inputs: &[PipelineOperand],
-        outputs: &[PipelineOperand],
+        inputs: &[PipelineOperand<'_>],
+        outputs: &[PipelineOperand<'_>],
         body: impl FnOnce(&mut Self, &PipelineStep<'_>) -> Result<(), KernelError>,
     ) -> Result<(), KernelError> {
         let (begin, end) = (begin.into(), end.into());
-        if let ScalarArg::Const(first) = begin
-            && first < 0
-        {
-            let message = format!("a pipeline starts at a step >= 0, got {first}");
-            return Err(KernelError::Grid(message));
+        if let Some(i) = inputs.iter().position(|input| input.block_index.is_some()) {
+            return Err(KernelError::Operand(format!(
+                "pipeline input {i} has a block index; only outputs span several steps"
+            )));
         }
         let mut operands = Vec::with_capacity(inputs.len() + outputs.len());
         let mut specs = Vec::with_capacity(2 * (inputs.len() + outputs.len()));
@@ -211,47 +344,82 @@ impl KernelBuilder<'_> {
             }
             let (in_ops, out_ops) = operands.split_at(input_count);
             let (in_slots, out_slots) = slots.split_at(input_count);
+            let per_step = out_ops.iter().any(|o| !o.accumulates());
+            let accumulating = out_ops.iter().any(Pipelined::accumulates);
             let nonempty = k.compare(begin, Slt, end);
             k.when(nonempty, |k| {
+                let initial = k.initial_states(out_ops, begin)?;
                 if !in_ops.is_empty() {
                     let first = k.scalar(begin);
-                    k.start_copies(in_ops, in_slots, first, Way::ToVmem)?;
+                    k.start_copies(in_ops, in_slots, first, begin)?;
                 }
-                k.fori_loop_dynamic(begin, end, 1, (), |k, step, ()| {
+                let carried = OutputState::carries(&initial);
+                let carried = k.fori_loop_dynamic(begin, end, 1, carried, |k, step, carried| {
                     if !in_ops.is_empty() {
                         let next = k.iadd(step, 1);
                         let more = k.compare(next, Slt, end);
-                        k.when(more, |k| k.start_copies(in_ops, in_slots, next, Way::ToVmem))?;
-                        k.wait_copies(in_ops, in_slots, step, Way::ToVmem)?;
+                        k.when(more, |k| k.start_copies(in_ops, in_slots, next, begin))?;
+                        k.wait_copies(in_ops, in_slots, step, begin)?;
                     }
-                    if !out_ops.is_empty() {
+                    if per_step {
                         // The output slots of this step were last copied out
                         // at step - 2.
                         let reuse_from = k.shifted(begin, SLOTS);
                         let reused = k.compare(step, Sge, reuse_from);
                         k.when(reused, |k| {
                             let previous = k.isub(step, SLOTS);
-                            k.wait_copies(out_ops, out_slots, previous, Way::ToHbm)
+                            k.wait_per_step(out_ops, out_slots, previous, begin)
                         })?;
                     }
-                    let slot = k.irem(step, SLOTS);
-                    let blocks = PipelineStep {
-                        step,
-                        inputs: k.slot_views(in_ops, in_slots, slot)?,
-                        outputs: k.slot_views(out_ops, out_slots, slot)?,
+                    // Only an output with a block index can do without the
+                    // slot of the step.
+                    let slot = if !in_ops.is_empty() || per_step || !accumulating {
+                        Some(k.step_slot(step, begin))
+                    } else {
+                        None
                     };
+                    let mut input_blocks = Vec::with_capacity(in_ops.len());
+                    for (operand, slots) in in_ops.iter().zip(in_slots) {
+                        let slot = slot.ok_or_else(missing_slot)?;
+                        let vmem = k.slot_view(operand, slots, slot)?;
+                        input_blocks.push(PipelineBlock {
+                            vmem,
+                            index: step,
+                            is_first_step: None,
+                            is_last_step: None,
+                        });
+                    }
+                    let states = OutputState::from_carries(&carried);
+                    let (output_blocks, next_states) =
+                        k.output_blocks(out_ops, out_slots, &states, step, slot, begin, end)?;
+                    let blocks =
+                        PipelineStep { step, inputs: input_blocks, outputs: output_blocks };
                     body(k, &blocks)?;
-                    k.start_copies(out_ops, out_slots, step, Way::ToHbm)
+                    k.end_output_blocks(out_ops, out_slots, &blocks, &next_states, step, begin)?;
+                    Ok(OutputState::carries(&next_states))
                 })?;
-                if !out_ops.is_empty() {
+                if per_step {
                     // The loop waited for every output copy but the last two.
                     let last = k.isub(end, 1);
                     let two_or_more = k.compare(last, Sgt, begin);
                     k.when(two_or_more, |k| {
                         let before_last = k.isub(end, 2);
-                        k.wait_copies(out_ops, out_slots, before_last, Way::ToHbm)
+                        k.wait_per_step(out_ops, out_slots, before_last, begin)
                     })?;
-                    k.wait_copies(out_ops, out_slots, last, Way::ToHbm)?;
+                    k.wait_per_step(out_ops, out_slots, last, begin)?;
+                }
+                // The loop waited for every copy of an accumulating output
+                // but those of its last two blocks.
+                let finals = OutputState::from_carries(&carried);
+                let accumulating_outputs =
+                    out_ops.iter().zip(out_slots).filter(|(operand, _)| operand.accumulates());
+                for ((operand, slots), state) in accumulating_outputs.zip(finals) {
+                    let had_previous = k.compare(state.has_previous, Eq, 1);
+                    k.when(had_previous, |k| {
+                        let other = k.isub(1, state.slot);
+                        k.wait_block(operand, slots, state.previous, Slot::Is(other), Way::ToHbm)
+                    })?;
+                    k.wait_block(operand, slots, state.block, Slot::Is(state.slot), Way::ToHbm)?;
                 }
                 Ok(())
             })
@@ -308,10 +476,10 @@ impl KernelBuilder<'_> {
     }
 
     /// Checks `operand` against its array and works out its slots.
-    fn pipelined<'p>(
+    fn pipelined<'p, 'f>(
         &mut self,
-        operand: &'p PipelineOperand,
-    ) -> Result<Pipelined<'p>, KernelError> {
+        operand: &'p PipelineOperand<'f>,
+    ) -> Result<Pipelined<'p, 'f>, KernelError> {
         let view = &operand.hbm;
         let (hbm, hbm_ty) = self.memref_view(view.base.value, view.base.memref_ty, &view.index)?;
         let dims = match hbm_ty.deref(self.ctx).downcast_ref::<MemRefType>() {
@@ -367,25 +535,34 @@ impl KernelBuilder<'_> {
         }
     }
 
-    /// The whole slot `slot` of each operand, as the body sees it.
-    fn slot_views<'s>(
-        &mut self,
-        operands: &[Pipelined<'_>],
-        slots: &'s [Slots],
-        slot: Scalar,
-    ) -> Result<Vec<VmemSlice<'s>>, KernelError> {
-        let mut views = Vec::with_capacity(operands.len());
-        for (operand, slots) in operands.iter().zip(slots) {
-            let view = match operand.block() {
-                &[size] => {
-                    let start = self.flat_slot_start(slot, size)?;
-                    slots.buffer.at([Ix::ds(start, size)])
-                }
-                _ => slots.buffer.at([Ix::at(slot)]),
-            };
-            views.push(view);
+    /// The slot of step `step` of a pipeline starting at `begin`:
+    /// `(step - begin) % 2`, slot 0 at `begin` and never negative. With a
+    /// constant `begin >= 0`, `step` is not negative either, and `step % 2`
+    /// alternates as well.
+    fn step_slot(&mut self, step: Scalar, begin: ScalarArg) -> Scalar {
+        match begin {
+            ScalarArg::Const(first) if first >= 0 => self.irem(step, SLOTS),
+            _ => {
+                let from_begin = self.isub(step, begin);
+                self.irem(from_begin, SLOTS)
+            }
         }
-        Ok(views)
+    }
+
+    /// The whole slot `slot` of `operand`, as the body sees it.
+    fn slot_view<'s>(
+        &mut self,
+        operand: &Pipelined<'_, '_>,
+        slots: &'s Slots,
+        slot: Scalar,
+    ) -> Result<VmemSlice<'s>, KernelError> {
+        Ok(match operand.block() {
+            &[size] => {
+                let start = self.flat_slot_start(slot, size)?;
+                slots.buffer.at([Ix::ds(start, size)])
+            }
+            _ => slots.buffer.at([Ix::at(slot)]),
+        })
     }
 
     /// First element of slot `slot` in a flat buffer of 1-D blocks of `size`.
@@ -396,17 +573,147 @@ impl KernelBuilder<'_> {
         Ok(self.multiple_of(start, size))
     }
 
-    /// The two sides and the semaphore of the copy of step `step` of
-    /// `operand`: (HBM region, VMEM slot or its leading part, semaphore).
+    /// The state of each output with a block index before the first step,
+    /// whose block takes slot 0.
+    fn initial_states(
+        &mut self,
+        outputs: &[Pipelined<'_, '_>],
+        begin: ScalarArg,
+    ) -> Result<Vec<OutputState>, KernelError> {
+        let mut states = Vec::new();
+        let mut zero = None;
+        for output in outputs {
+            let Some(block_index) = &output.operand.block_index else {
+                continue;
+            };
+            let first = self.scalar(begin);
+            let block = block_index(self, first)?;
+            let zero = *zero.get_or_insert_with(|| self.constant(0));
+            states.push(OutputState {
+                block,
+                slot: zero,
+                next: block,
+                previous: zero,
+                has_previous: zero,
+            });
+        }
+        Ok(states)
+    }
+
+    /// The block of each output at step `step`, given the states of the
+    /// outputs with a block index after the step before, and their states
+    /// after this step. Entering a new block first waits for the copy out of
+    /// the block before the previous one, whose slot it reuses.
+    #[allow(clippy::too_many_arguments)]
+    fn output_blocks<'s>(
+        &mut self,
+        outputs: &[Pipelined<'_, '_>],
+        slots: &'s [Slots],
+        states: &[OutputState],
+        step: Scalar,
+        step_slot: Option<Scalar>,
+        begin: ScalarArg,
+        end: ScalarArg,
+    ) -> Result<(Vec<PipelineBlock<'s>>, Vec<OutputState>), KernelError> {
+        // The block of the next step (the last step's own at the end), for
+        // `is_last_step` and the next step's state.
+        let mut next_blocks = Vec::with_capacity(states.len());
+        if !states.is_empty() {
+            let after = self.iadd(step, 1);
+            let last = self.isub(end, 1);
+            let probe = self.imin(after, last);
+            for output in outputs {
+                if let Some(block_index) = &output.operand.block_index {
+                    next_blocks.push(block_index(self, probe)?);
+                }
+            }
+        }
+        let mut blocks = Vec::with_capacity(outputs.len());
+        let mut next_states = Vec::with_capacity(states.len());
+        let mut accumulating = states.iter().zip(next_blocks);
+        for (output, slots) in outputs.iter().zip(slots) {
+            if !output.accumulates() {
+                let slot = step_slot.ok_or_else(missing_slot)?;
+                let vmem = self.slot_view(output, slots, slot)?;
+                blocks.push(PipelineBlock {
+                    vmem,
+                    index: step,
+                    is_first_step: None,
+                    is_last_step: None,
+                });
+                continue;
+            }
+            let (previous, next) = accumulating.next().ok_or_else(missing_slot)?;
+            let block = previous.next;
+            // False at the first step, whose block is the initial one.
+            let changed = self.compare(block, Ne, previous.block);
+            let flipped = self.isub(1, previous.slot);
+            let slot = self.select(changed, flipped, previous.slot);
+            let had_previous = self.compare(previous.has_previous, Eq, 1);
+            let reuse = self.and(changed, had_previous);
+            self.when(reuse, |k| {
+                k.wait_block(output, slots, previous.previous, Slot::Is(slot), Way::ToHbm)
+            })?;
+            let vmem = self.slot_view(output, slots, slot)?;
+            let at_begin = self.compare(step, Eq, begin);
+            let is_first_step = self.or(at_begin, changed);
+            let after = self.iadd(step, 1);
+            let at_end = self.compare(after, Eq, end);
+            let leaving = self.compare(next, Ne, block);
+            let is_last_step = self.or(at_end, leaving);
+            blocks.push(PipelineBlock {
+                vmem,
+                index: block,
+                is_first_step: Some(is_first_step),
+                is_last_step: Some(is_last_step),
+            });
+            let before = self.select(changed, previous.block, previous.previous);
+            let has_previous = self.select(changed, 1, previous.has_previous);
+            next_states.push(OutputState { block, slot, next, previous: before, has_previous });
+        }
+        Ok((blocks, next_states))
+    }
+
+    /// Starts the copies out of the output blocks that end at `step`: every
+    /// block of an output without a block index, the block of an output with
+    /// one after its last step.
+    fn end_output_blocks(
+        &mut self,
+        outputs: &[Pipelined<'_, '_>],
+        slots: &[Slots],
+        blocks: &PipelineStep<'_>,
+        states: &[OutputState],
+        step: Scalar,
+        begin: ScalarArg,
+    ) -> Result<(), KernelError> {
+        let mut states = states.iter();
+        for ((output, slots), block) in outputs.iter().zip(slots).zip(&blocks.outputs) {
+            match (output.accumulates(), block.is_last_step) {
+                (true, Some(last)) => {
+                    let state = *states.next().ok_or_else(missing_slot)?;
+                    self.when(last, |k| {
+                        k.start_block(output, slots, state.block, Slot::Is(state.slot), Way::ToHbm)
+                    })?;
+                }
+                _ => self.start_block(output, slots, step, Slot::OfStep(begin), Way::ToHbm)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// The two sides and the semaphore of the copy of block `block` of
+    /// `operand` through slot `slot`: (HBM region, VMEM slot or its leading
+    /// part, semaphore).
     fn block_copy(
         &mut self,
-        operand: &Pipelined<'_>,
+        operand: &Pipelined<'_, '_>,
         slots: &Slots,
-        step: Scalar,
+        block: Scalar,
+        slot: Slot,
     ) -> Result<(Value, Value, Value), KernelError> {
-        let region = (operand.operand.region)(self, step)?;
-        let block = operand.block();
-        let rank = block.len();
+        let region = (operand.operand.region)(self, block)?;
+        let shape = operand.block();
+        let rank = shape.len();
         if region.offsets.len() != rank || region.sizes.len() != rank {
             return Err(KernelError::Index(format!(
                 "a block region of a rank {rank} array needs {rank} offsets and sizes, got {} \
@@ -415,20 +722,23 @@ impl KernelBuilder<'_> {
                 region.sizes.len()
             )));
         }
-        let slot = self.irem(step, SLOTS);
+        let slot = match slot {
+            Slot::OfStep(begin) => self.step_slot(block, begin),
+            Slot::Is(slot) => slot,
+        };
         let mut hbm_index = Vec::with_capacity(rank);
         let mut slot_index = Vec::with_capacity(rank + 1);
         if rank > 1 {
             slot_index.push(Ix::at(slot));
         }
         for (axis, (&offset, &size)) in region.offsets.iter().zip(&region.sizes).enumerate() {
-            hbm_index.push(sized(offset, size, block[axis])?);
+            hbm_index.push(sized(offset, size, shape[axis])?);
             let start = if rank == 1 {
-                self.flat_slot_start(slot, block[0])?.into()
+                self.flat_slot_start(slot, shape[0])?.into()
             } else {
                 ScalarArg::Const(0)
             };
-            slot_index.push(sized(start, size, block[axis])?);
+            slot_index.push(sized(start, size, shape[axis])?);
         }
         let (hbm, hbm_ty) = self.memref_view(operand.hbm, operand.hbm_ty, &hbm_index)?;
         let (vmem, vmem_ty) =
@@ -438,39 +748,87 @@ impl KernelBuilder<'_> {
         Ok((hbm, vmem, semaphore))
     }
 
-    /// Starts the copy of step `step` of each of `operands`.
-    fn start_copies(
+    /// Starts the copy of block `block` of `operand` through `slot`.
+    fn start_block(
         &mut self,
-        operands: &[Pipelined<'_>],
-        slots: &[Slots],
-        step: Scalar,
+        operand: &Pipelined<'_, '_>,
+        slots: &Slots,
+        block: Scalar,
+        slot: Slot,
         way: Way,
     ) -> Result<(), KernelError> {
-        for (operand, slots) in operands.iter().zip(slots) {
-            let (hbm, vmem, semaphore) = self.block_copy(operand, slots, step)?;
-            let (src, dst) = if way == Way::ToVmem { (hbm, vmem) } else { (vmem, hbm) };
-            let op = EnqueueDmaOp::new(self.ctx, src, dst, semaphore);
-            self.push(op);
+        let (hbm, vmem, semaphore) = self.block_copy(operand, slots, block, slot)?;
+        let (src, dst) = if way == Way::ToVmem { (hbm, vmem) } else { (vmem, hbm) };
+        let op = EnqueueDmaOp::new(self.ctx, src, dst, semaphore);
+        self.push(op);
+        Ok(())
+    }
+
+    /// Waits for the copy of block `block` of `operand` through `slot`.
+    fn wait_block(
+        &mut self,
+        operand: &Pipelined<'_, '_>,
+        slots: &Slots,
+        block: Scalar,
+        slot: Slot,
+        way: Way,
+    ) -> Result<(), KernelError> {
+        let (hbm, vmem, semaphore) = self.block_copy(operand, slots, block, slot)?;
+        let (src, dst) = if way == Way::ToVmem { (hbm, vmem) } else { (vmem, hbm) };
+        let op = WaitDma2Op::new(self.ctx, semaphore, src, dst);
+        self.push(op);
+        Ok(())
+    }
+
+    /// Starts the copy of step `step` of each of `inputs`.
+    fn start_copies(
+        &mut self,
+        inputs: &[Pipelined<'_, '_>],
+        slots: &[Slots],
+        step: Scalar,
+        begin: ScalarArg,
+    ) -> Result<(), KernelError> {
+        for (input, slots) in inputs.iter().zip(slots) {
+            self.start_block(input, slots, step, Slot::OfStep(begin), Way::ToVmem)?;
         }
         Ok(())
     }
 
-    /// Waits for the copy of step `step` of each of `operands`.
+    /// Waits for the copy of step `step` of each of `inputs`.
     fn wait_copies(
         &mut self,
-        operands: &[Pipelined<'_>],
+        inputs: &[Pipelined<'_, '_>],
         slots: &[Slots],
         step: Scalar,
-        way: Way,
+        begin: ScalarArg,
     ) -> Result<(), KernelError> {
-        for (operand, slots) in operands.iter().zip(slots) {
-            let (hbm, vmem, semaphore) = self.block_copy(operand, slots, step)?;
-            let (src, dst) = if way == Way::ToVmem { (hbm, vmem) } else { (vmem, hbm) };
-            let op = WaitDma2Op::new(self.ctx, semaphore, src, dst);
-            self.push(op);
+        for (input, slots) in inputs.iter().zip(slots) {
+            self.wait_block(input, slots, step, Slot::OfStep(begin), Way::ToVmem)?;
         }
         Ok(())
     }
+
+    /// Waits for the copy out of step `step` of each of `outputs` that has a
+    /// block per step.
+    fn wait_per_step(
+        &mut self,
+        outputs: &[Pipelined<'_, '_>],
+        slots: &[Slots],
+        step: Scalar,
+        begin: ScalarArg,
+    ) -> Result<(), KernelError> {
+        for (output, slots) in outputs.iter().zip(slots) {
+            if !output.accumulates() {
+                self.wait_block(output, slots, step, Slot::OfStep(begin), Way::ToHbm)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A slot asked for where none was worked out: a bug of this module.
+fn missing_slot() -> KernelError {
+    KernelError::Operand("emit_pipeline lost track of a slot".to_owned())
 }
 
 /// `size` elements from `start` along a dimension whose blocks have `block`
