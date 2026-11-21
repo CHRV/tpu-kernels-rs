@@ -16,6 +16,12 @@
 //!   Rust value in an arm (`self.count += 1`, a push, a print) happens for both. `#[flow]`
 //!   carries the *local* variables an arm assigns and leaves anything else to Rust; a `bool`
 //!   condition runs one arm only.
+//! * The arms of a `bool` `if` may move values, as Rust's do (the same one in both arms too).
+//!   Those of an `if` on a mask that has an `else` or assigns a local may not, even when one
+//!   arm only moves or when the mask is known while the kernel is built (example below): both
+//!   arms of a computed condition are recorded, and `#[flow]` cannot tell from the syntax which
+//!   kind of condition it has. Move the value before the `if`, or pass a reference. A lone
+//!   `if` on a mask, without `else` and assigning nothing, is recorded once and may move.
 //! * An input operand is a [`Vmem`] like an output: it can be stored to. The Mosaic is the
 //!   same, and the hardware allows it; write to scratch or to an output instead.
 //! * Initialization and bounds are checked only when asked for (`Signature::checked_memory`,
@@ -123,6 +129,34 @@
 //! ```compile_fail,E0277
 //! # use tpu_kiln::{Kx, Mask, Tile};
 //! fn bad<'c>(kx: Kx<'c>, m: Tile<'c, 2, Mask>) { let _ = kx.for_range(0, 4, m, |_, m| m); }
+//! ```
+//!
+//! In a `#[flow]` function, an arm of an `if` on a `bool` moves what it likes, here the same
+//! buffer in both arms, and so does a lone `if` on a mask:
+//!
+//! ```
+//! # use tpu_kiln::{Float, Int, Scalar, Tile, VmemBuf, flow};
+//! #[flow]
+//! fn picked<'c>(x: Tile<'c, 2, Float>, keep: bool, buffer: VmemBuf<'c, 2, Float>) {
+//!     if keep { buffer.store(x) } else { drop(buffer) }
+//! }
+//! #[flow]
+//! fn lone<'c>(x: Tile<'c, 2, Float>, n: Scalar<'c, Int>, buffer: VmemBuf<'c, 2, Float>) {
+//!     if n > 0 {
+//!         buffer.store(x);
+//!         drop(buffer);
+//!     }
+//! }
+//! ```
+//!
+//! but an arm of an `if` on a mask, which is recorded as well as the other, moves nothing:
+//!
+//! ```compile_fail,E0507
+//! # use tpu_kiln::{Float, Int, Scalar, Tile, VmemBuf, flow};
+//! #[flow]
+//! fn bad<'c>(x: Tile<'c, 2, Float>, n: Scalar<'c, Int>, buffer: VmemBuf<'c, 2, Float>) {
+//!     if n > 0 { buffer.store(x) } else { drop(buffer) }
+//! }
 //! ```
 
 mod cx;

@@ -8,7 +8,9 @@
 //!   the outer locals it assigns.
 //! - `if` goes through `__private::branch` / `__private::when`: a `bool` picks the branch at
 //!   build time, a `Scalar<Mask>` records an `scf.if` whose arms yield the outer locals they
-//!   assign, then the branch's value.
+//!   assign, then the branch's value. The arms of a `bool` `if` may move values, as in Rust;
+//!   those of a mask `if` with an `else` or an assignment, both recorded, may only borrow what
+//!   they capture.
 //! - `match` on literals, ranges, `|`, `_`, names and guards becomes an `if` chain; any other
 //!   `match` stays Rust.
 //! - comparisons, `&&` and `||` go through traits that give a `bool` for Rust values and a
@@ -514,8 +516,15 @@ impl Rewrite {
             Ident::new("__kiln_then", mixed),
         );
         let call = private(i.if_token.span, "branch");
+        // One closure holds both arms, as one `if`, so that they may move or mutably borrow the
+        // same value. It copies the assigned variables in rather than taking them as a
+        // parameter: with every parameter typed, the closure needs no expected signature, and
+        // `Branch` makes it an `FnOnce` for a `bool` (one arm runs, and may move) or an `FnMut`
+        // for a mask (both arms are recorded, each from the variables as they were).
+        let copy = (!names.is_empty()).then(|| quote!(let (#(mut #names,)*) = (#(#names,)*);));
         let call = quote_spanned! {i.if_token.span=>
-            #call(#kx, #cond, (#(#names,)*), |#taken: bool, (#(mut #names,)*)| {
+            #call(#kx, #cond, |#taken: bool| {
+                #copy
                 let #value = if #taken #then else #otherwise;
                 (#value, (#(#names,)*))
             })

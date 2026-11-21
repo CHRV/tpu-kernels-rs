@@ -1,6 +1,6 @@
 //! Regression tests for the holes found in review: values that a region's handles carried out
-//! of it, DMA tokens waited for in another region, the order of errors, and `#[flow]` on plain
-//! Rust values.
+//! of it, DMA tokens waited for in another region, the order of errors, `#[flow]` on plain
+//! Rust values, and `#[flow]` arms that move values.
 
 use std::cell::Cell;
 
@@ -183,5 +183,117 @@ fn a_dma_can_be_written_in_a_branch() -> Result {
     let ir = tpu_runtime::lower(&kernel, Default::default())?.mosaic;
     assert!(ir.contains("scf.if") && ir.matches("tpu.enqueue_dma").count() == 2, "{ir}");
     let _ = (FloatDType::F32, 0);
+    Ok(())
+}
+
+/// The arms of a `bool` `if` move values as Rust's do: one value or another, the same value in
+/// both arms, a variable assigned in one arm, and the arms of a `match` on literals.
+#[flow]
+fn moves_in_arms<'c>(
+    x: Tile<'c, 2, Float>,
+    wide: bool,
+    names: Vec<String>,
+    other: Vec<String>,
+) -> (Tile<'c, 2, Float>, Vec<String>, String) {
+    let picked = if wide { names } else { other };
+    let label = String::from("rows");
+    let mut kept = Vec::new();
+    let mut title = String::new();
+    let joined = if picked.is_empty() {
+        kept.push(label);
+        String::new()
+    } else {
+        title = picked[0].clone();
+        kept.push(label);
+        picked.join(",")
+    };
+    let size = match picked.len() {
+        0 => joined,
+        1 | 2 => joined + " (few)",
+        _ => joined + " (many)",
+    };
+    kept.push(title);
+    (x * picked.len() as f32, kept, size)
+}
+
+#[test]
+fn arms_on_a_bool_move_rust_values() -> Result {
+    let names = || vec!["a".to_string(), "b".to_string()];
+    let other = || vec!["c".to_string(), "d".to_string(), "e".to_string()];
+    for (wide, names, kept, size) in [
+        (true, names(), ["rows", "a"], "a,b (few)"),
+        (false, names(), ["rows", "c"], "c,d,e (many)"),
+        (true, Vec::new(), ["rows", ""], ""),
+    ] {
+        let mut seen = None;
+        build(plain_def("moves"), |kx, args| {
+            let x = kx.input::<2, Float>(args, 0)?.load();
+            let (y, kept, size) = moves_in_arms(x, wide, names, other());
+            seen = Some((kept, size));
+            kx.output::<2, Float>(args, 0)?.store(y);
+            Ok(())
+        })?;
+        let (seen_kept, seen_size) = seen.ok_or("the kernel body did not run")?;
+        assert_eq!(seen_kept, kept);
+        assert_eq!(seen_size, size);
+    }
+    Ok(())
+}
+
+/// Owned buffers, semaphores and DMAs move into the arm of a `bool` `if` that runs: the buffers
+/// and semaphores chosen by `swap`, and both DMAs waited for in both arms, in another order.
+#[flow]
+fn moves_dmas_in_arms<'c>(
+    kx: Kx<'c>,
+    swap: bool,
+    first: tpu_kiln::VmemBuf<'c, 2, Float>,
+    second: tpu_kiln::VmemBuf<'c, 2, Float>,
+    (s1, s2): (tpu_kiln::DmaSem<'c>, tpu_kiln::DmaSem<'c>),
+    (input, output): (&tpu_kiln::Hbm<'c, 2, Float>, &tpu_kiln::Hbm<'c, 2, Float>),
+) {
+    let (mut a, mut b) = if swap { (second, first) } else { (first, second) };
+    let (mut sa, mut sb) = if swap { (s2, s1) } else { (s1, s2) };
+    let (top, low) = (Dim::ds(kx.int(0), 8), Dim::ds(kx.int(8), 8));
+    let top_in = a.copy_in(&input.view::<2, _>([top, Dim::All]), &mut sa);
+    let low_in = b.copy_in(&input.view::<2, _>([low, Dim::All]), &mut sb);
+    if swap {
+        low_in.wait();
+        top_in.wait();
+    } else {
+        top_in.wait();
+        low_in.wait();
+    }
+    a.copy_out(&output.view::<2, _>([top, Dim::All]), &mut sa).wait();
+    b.copy_out(&output.view::<2, _>([low, Dim::All]), &mut sb).wait();
+}
+
+#[test]
+fn arms_on_a_bool_move_buffers_semaphores_and_dmas() -> Result {
+    let mut texts = Vec::new();
+    for swap in [false, true] {
+        let def = Kernel::builder("moved_dmas")
+            .input(OperandSpec::hbm(spec::f32([16, 128])))
+            .output(OperandSpec::hbm(spec::f32([16, 128])))
+            .scratch(ScratchSpec::Vmem(spec::f32([8, 128])))
+            .scratch(ScratchSpec::Vmem(spec::f32([8, 128])))
+            .scratch(ScratchSpec::DmaSemaphore)
+            .scratch(ScratchSpec::DmaSemaphore);
+        let kernel = build(def, |kx, args| {
+            let input = kx.hbm_input::<2, Float>(args, 0)?;
+            let output = kx.hbm_output::<2, Float>(args, 0)?;
+            let first = kx.scratch_vmem::<2, Float>(args, 0)?;
+            let second = kx.scratch_vmem::<2, Float>(args, 1)?;
+            let semaphores = (kx.dma_semaphore(args, 2)?, kx.dma_semaphore(args, 3)?);
+            moves_dmas_in_arms(kx, swap, first, second, semaphores, (&input, &output));
+            Ok(())
+        })?;
+        let ir = tpu_runtime::lower(&kernel, Default::default())?.mosaic;
+        assert!(!ir.contains("scf.if"), "{ir}");
+        assert_eq!(ir.matches("tpu.enqueue_dma").count(), 4, "{ir}");
+        assert_eq!(ir.matches("tpu.wait_dma").count(), 4, "{ir}");
+        texts.push(ir);
+    }
+    // The swapped kernel waits in another order, on the other buffers.
+    assert_ne!(texts.first(), texts.last());
     Ok(())
 }

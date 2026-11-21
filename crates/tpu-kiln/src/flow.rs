@@ -163,43 +163,48 @@ pub fn while_loop<'c, C: Carry<'c>, T: Test<'c>>(
 }
 
 /// The condition of `if`: a `bool` picks the branch while the kernel is built, a mask scalar
-/// computed on the TPU records an `scf.if`. For a `bool` the value `R` and the assigned
-/// variables `S` can be anything; for a computed condition both arms are recorded, so they must
-/// be carries.
+/// computed on the TPU records an `scf.if`.
+///
+/// `arms(taken)` is the whole `if`, run on the arm `taken` picks; it gives the branch's value
+/// `R` and the new values `S` of the outer variables the arms assign, which it copies in from
+/// its environment. A `bool` calls it once, so it is an `FnOnce` whose arms may move anything,
+/// and `R` and `S` can be anything. A mask records both arms, calling it twice: it is an `FnMut`,
+/// whose arms may borrow but not move what they capture, and `R` and `S` must be carries.
+///
+/// The arms are one closure, not one per arm, so that both arms may move the same value or
+/// borrow it mutably, as they may in Rust; the impls choose the closure's kind.
 #[diagnostic::on_unimplemented(
     message = "`if` needs a `bool` or a `Scalar<Mask>`, not `{Self}`",
     note = "when the condition is computed on the TPU both branches are recorded, so their value \
             and the variables they assign must be tiles or scalars"
 )]
-pub trait Branch<'c, R, S>: Sized {
-    /// `arms(true, state)` or `arms(false, state)`; both recorded for a computed condition.
+pub trait Branch<'c, R, S, F>: Sized {
+    /// `arms(true)` or `arms(false)`; both recorded for a computed condition.
     #[doc(hidden)]
-    fn branch(self, kx: Kx<'c>, state: S, arms: impl FnMut(bool, S) -> (R, S)) -> (R, S);
+    fn branch(self, kx: Kx<'c>, arms: F) -> (R, S);
 }
-impl<'c, R, S> Branch<'c, R, S> for bool {
-    fn branch(self, _: Kx<'c>, state: S, mut arms: impl FnMut(bool, S) -> (R, S)) -> (R, S) {
-        arms(self, state)
+impl<'c, R, S, F: FnOnce(bool) -> (R, S)> Branch<'c, R, S, F> for bool {
+    fn branch(self, _: Kx<'c>, arms: F) -> (R, S) {
+        arms(self)
     }
 }
-impl<'c, R: Carry<'c>, S: Carry<'c>> Branch<'c, R, S> for Scalar<'c, Mask> {
+impl<'c, R: Carry<'c>, S: Carry<'c>, F: FnMut(bool) -> (R, S)> Branch<'c, R, S, F>
+    for Scalar<'c, Mask>
+{
     #[track_caller]
-    fn branch(self, kx: Kx<'c>, state: S, arms: impl FnMut(bool, S) -> (R, S)) -> (R, S) {
-        // The two arms are recorded one after the other, each by the same closure.
+    fn branch(self, kx: Kx<'c>, arms: F) -> (R, S) {
+        // `cond` takes one closure per arm and records them one after the other, each calling
+        // the same `arms`: the cell lends it to one at a time.
         let arms = RefCell::new(arms);
-        kx.cond(self, || (arms.borrow_mut())(true, state), || (arms.borrow_mut())(false, state))
+        kx.cond(self, || (arms.borrow_mut())(true), || (arms.borrow_mut())(false))
     }
 }
 
 /// `if condition { .. } else { .. }`: the branch's value and the new values of the variables the
-/// branches assign (`state`).
+/// branches assign.
 #[track_caller]
-pub fn branch<'c, B: Branch<'c, R, S>, R, S>(
-    kx: Kx<'c>,
-    condition: B,
-    state: S,
-    arms: impl FnMut(bool, S) -> (R, S),
-) -> (R, S) {
-    condition.branch(kx, state, arms)
+pub fn branch<'c, B: Branch<'c, R, S, F>, R, S, F>(kx: Kx<'c>, condition: B, arms: F) -> (R, S) {
+    condition.branch(kx, arms)
 }
 
 /// The condition of an `if` that assigns nothing and has no `else`.
