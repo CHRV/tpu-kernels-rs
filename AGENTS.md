@@ -625,7 +625,13 @@ ms and each new token 37 ms.
   `k.splice_stablehlo(text, tiles)`: a StableHLO/CHLO `@main` legalized like
   Kiln (`f64` demoted, `chlo.broadcast_*` expanded) and inlined through
   `tensor.empty` / `vector.transfer_*`, the kernel then marked
-  `needs_hlo_passes` (backend config) so that libtpu lowers it. The four
+  `needs_hlo_passes` (backend config) so that libtpu lowers it. Pipeline
+  outputs may span several steps (`PipelineOperand::block_index`, Kiln 3/N:
+  the body gets `PipelineBlock { vmem, index, is_first_step, is_last_step }`;
+  `examples/pipelined_matmul_acc` is a K-loop matmul with every operand in
+  HBM), inputs may have more than two slots (`num_slots`), and `begin` may be
+  negative; tpu-kiln has `Piped::block_index` / `num_slots`; `checked_memory`
+  follows `run_scoped` regions. The four
   pipeline examples, `splice` and `sync_copy` are exact on a v5e;
   `reference/kiln-tests.md` lists the coverage.
 - Known limits: unsigned `max`/`min`
