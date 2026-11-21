@@ -10,6 +10,9 @@ publish.workspace = true
 [dev-dependencies]
 image = { workspace = true }
 mosaic-export = { workspace = true }
+# The examples' --tokenspeed runs (a dev-dependency only: qwen35-tokenspeed
+# depends on qwen35).
+qwen35-tokenspeed = { workspace = true }
 
 [dependencies]
 tpu-transformer-kernels.workspace = true

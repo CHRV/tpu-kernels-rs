@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! gsm8k DIR TEST.jsonl [--limit 200] [--tokens 768] [--max-len 1024] [--slots 32]
-//!       [--mega] [--show 3] [--in-flight N] [--warmup N] [--json FILE]
+//!       [--mega] [--tokenspeed] [--show 3] [--in-flight N] [--warmup N] [--json FILE]
 //!       [--record-tokens] [--cores N [--xla-sum | --ordered-sum]]
 //! ```
 //!
@@ -14,6 +14,8 @@
 //! `{"question": ..., "answer": ...}` per line (`tools/qwen35/get_gsm8k.py`
 //! downloads it). `--mega` answers with the megakernel (up to 32 slots);
 //! `--cores N` splits the model over `N` cores (`Model::load`).
+//! `--tokenspeed` plans the rounds with TokenSpeed's scheduler
+//! (`qwen35_tokenspeed::TsServer`) instead of `Server`, over the same passes.
 //!
 //! Latencies use a bounded number of submitted requests (`--in-flight`,
 //! default: the server's slots). `--in-flight 0` queues the entire dataset,
@@ -29,10 +31,69 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use qwen35::{CoreSum, Model, Numerics, Request, Sampling, Server, Tokenizer};
+use qwen35::{Completion, CoreSum, Model, Numerics, Request, Sampling, Server, Tokenizer};
+use qwen35_tokenspeed::TsServer;
 use tpu_runtime::Runtime;
 
 type Failure = Box<dyn std::error::Error>;
+
+/// The batching server: qwen35's own, or TokenSpeed's scheduler.
+enum Engine<'m> {
+    Own(Server<'m>),
+    TokenSpeed(TsServer<'m>),
+}
+
+impl Engine<'_> {
+    fn submit(&mut self, request: Request) -> Result<(), Failure> {
+        match self {
+            Engine::Own(server) => server.submit(request)?,
+            Engine::TokenSpeed(server) => server.submit(request)?,
+        }
+        Ok(())
+    }
+
+    fn step(&mut self) -> Result<Vec<Completion>, Failure> {
+        Ok(match self {
+            Engine::Own(server) => server.step()?,
+            Engine::TokenSpeed(server) => server.step()?,
+        })
+    }
+
+    fn run(&mut self) -> Result<Vec<Completion>, Failure> {
+        Ok(match self {
+            Engine::Own(server) => server.run()?,
+            Engine::TokenSpeed(server) => server.run()?,
+        })
+    }
+
+    fn is_idle(&self) -> bool {
+        match self {
+            Engine::Own(server) => server.is_idle(),
+            Engine::TokenSpeed(server) => server.is_idle(),
+        }
+    }
+
+    fn active(&self) -> usize {
+        match self {
+            Engine::Own(server) => server.active(),
+            Engine::TokenSpeed(server) => server.active(),
+        }
+    }
+
+    fn waiting(&self) -> usize {
+        match self {
+            Engine::Own(server) => server.waiting(),
+            Engine::TokenSpeed(server) => server.waiting(),
+        }
+    }
+
+    fn slots(&self) -> usize {
+        match self {
+            Engine::Own(server) => server.slots(),
+            Engine::TokenSpeed(server) => server.slots(),
+        }
+    }
+}
 
 fn flag<T: FromStr>(args: &[String], name: &str, default: T) -> T {
     args.iter()
@@ -140,7 +201,7 @@ fn ms(duration: Duration) -> f64 {
 
 /// Average time between generated tokens of one request. A one-token
 /// answer has no interval after the first token and contributes no sample.
-fn tpot(completion: &qwen35::Completion) -> Option<f64> {
+fn tpot(completion: &Completion) -> Option<f64> {
     (completion.tokens.len() > 1).then(|| {
         ms(completion.total.saturating_sub(completion.first_token))
             / (completion.tokens.len() - 1) as f64
@@ -159,6 +220,7 @@ fn run() -> Result<bool, Failure> {
     let slots = flag(&args, "--slots", qwen35::SLOTS);
     let show = flag(&args, "--show", 3usize);
     let mega = args.iter().any(|a| a == "--mega");
+    let tokenspeed = args.iter().any(|a| a == "--tokenspeed");
     let warmup = flag(&args, "--warmup", 0usize);
     let record_tokens = args.iter().any(|a| a == "--record-tokens");
     let json_path = args.iter().position(|a| a == "--json").and_then(|i| args.get(i + 1));
@@ -196,10 +258,11 @@ fn run() -> Result<bool, Failure> {
     let model_load_seconds = started.elapsed().as_secs_f64();
     println!("loaded in {model_load_seconds:.1}s");
     let started = Instant::now();
-    let mut server = if mega {
-        Server::mega_with_slots(&model, slots)?
-    } else {
-        Server::with_slots(&model, slots)?
+    let mut server = match (tokenspeed, mega) {
+        (false, true) => Engine::Own(Server::mega_with_slots(&model, slots)?),
+        (false, false) => Engine::Own(Server::with_slots(&model, slots)?),
+        (true, true) => Engine::TokenSpeed(TsServer::mega_with_slots(&model, slots)?),
+        (true, false) => Engine::TokenSpeed(TsServer::with_slots(&model, slots)?),
     };
     let server_init_seconds = started.elapsed().as_secs_f64();
     println!("server initialized in {server_init_seconds:.1}s");
@@ -302,7 +365,12 @@ fn run() -> Result<bool, Failure> {
         "{} slots{}: {prompt_tokens} prompt tokens, {generated} generated ({:.0} per answer) in \
          {elapsed:.1}s, {:.0} tokens/s",
         server.slots(),
-        if mega { " (megakernel)" } else { "" },
+        match (mega, tokenspeed) {
+            (true, true) => " (megakernel, TokenSpeed scheduler)",
+            (true, false) => " (megakernel)",
+            (false, true) => " (TokenSpeed scheduler)",
+            (false, false) => "",
+        },
         generated as f64 / n as f64,
         generated as f64 / elapsed
     );
@@ -327,6 +395,7 @@ fn run() -> Result<bool, Failure> {
         let report = serde_json::json!({
             "dataset": "GSM8K test", "selected": "first N questions in file order",
             "engine": if mega { "megakernel" } else { "passes" }, "slots": server.slots(),
+            "scheduler": if tokenspeed { "tokenspeed" } else { "qwen35" },
             "cores": flag(&args, "--cores", 1usize),
             "in_flight": in_flight, "numerics": "bf16", "sampling": "greedy", "thinking": false,
             "max_new_tokens": tokens, "max_len": max_len, "requests": n,

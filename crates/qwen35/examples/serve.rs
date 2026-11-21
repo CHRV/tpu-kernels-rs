@@ -4,11 +4,16 @@
 //! megakernel (`Server::mega`, one kernel per step), and compares the
 //! throughput, the time to the first token and the tokens, which must be
 //! the same for greedy decoding. `--slots` sets the batched pass's slots
-//! (including the megakernel).
+//! (including the megakernel). `--tokenspeed` runs the same servers again with
+//! their rounds planned by TokenSpeed's scheduler (`qwen35_tokenspeed::TsServer`,
+//! the same passes), `--tokenspeed-only` with that scheduler only; their
+//! "decode rounds" line times the rounds that only step, like the batched
+//! steps after the first.
 //!
 //! ```text
 //! serve DIR [--requests 32] [--tokens 64] [--max-len 1024] [--every 0] [--f32]
-//!           [--slots 32] [--mega] [--mega-only] [--profile-mega FILE]
+//!           [--slots 32] [--mega] [--mega-only] [--tokenspeed] [--tokenspeed-only]
+//!           [--profile-mega FILE]
 //!           [--profile-steps 3] [--profile-compute]
 //!           [--cores N [--xla-sum | --ordered-sum]]
 //! ```
@@ -26,9 +31,65 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use qwen35::{Completion, CoreSum, GenerateOptions, Model, Numerics, Request, Server, Tokenizer};
+use qwen35_tokenspeed::TsServer;
 use tpu_runtime::{Profiler, Runtime};
 
 type Failure = Box<dyn std::error::Error>;
+
+/// The batching server: qwen35's own, or TokenSpeed's scheduler.
+enum Engine<'m> {
+    Own(Server<'m>),
+    TokenSpeed(TsServer<'m>),
+}
+
+impl Engine<'_> {
+    fn submit(&mut self, request: Request) -> Result<(), Failure> {
+        match self {
+            Engine::Own(server) => server.submit(request)?,
+            Engine::TokenSpeed(server) => server.submit(request)?,
+        }
+        Ok(())
+    }
+
+    fn step(&mut self) -> Result<Vec<Completion>, Failure> {
+        Ok(match self {
+            Engine::Own(server) => server.step()?,
+            Engine::TokenSpeed(server) => server.step()?,
+        })
+    }
+
+    fn is_idle(&self) -> bool {
+        match self {
+            Engine::Own(server) => server.is_idle(),
+            Engine::TokenSpeed(server) => server.is_idle(),
+        }
+    }
+
+    fn active(&self) -> usize {
+        match self {
+            Engine::Own(server) => server.active(),
+            Engine::TokenSpeed(server) => server.active(),
+        }
+    }
+
+    fn slots(&self) -> usize {
+        match self {
+            Engine::Own(server) => server.slots(),
+            Engine::TokenSpeed(server) => server.slots(),
+        }
+    }
+
+    /// Whether the last round only stepped (TokenSpeed's scheduler only).
+    fn decoded_only(&self) -> Option<bool> {
+        match self {
+            Engine::Own(_) => None,
+            Engine::TokenSpeed(server) => {
+                let round = server.last_round();
+                Some(round.stepped && round.chunk_passes == 0)
+            }
+        }
+    }
+}
 
 fn flag<T: FromStr>(args: &[String], name: &str, default: T) -> T {
     args.iter()
@@ -57,7 +118,7 @@ fn milliseconds(d: Duration) -> f64 {
 /// `every` steps; prints the measures and returns the completions.
 fn serve(
     label: &str,
-    mut server: Server<'_>,
+    mut server: Engine<'_>,
     requests: &[Request],
     every: usize,
     sequential: (usize, Duration),
@@ -68,6 +129,7 @@ fn serve(
     let mut completions = Vec::new();
     let (mut steps, mut busy, mut batch_sizes) = (0usize, Duration::ZERO, 0usize);
     let (mut decode_busy, mut decode_steps) = (Duration::ZERO, 0usize);
+    let (mut round_busy, mut decode_rounds) = (Duration::ZERO, 0usize);
     let mut profiler = None;
     let mut captured = false;
     if every == 0 {
@@ -100,6 +162,10 @@ fn serve(
         if steps > 0 {
             decode_busy += duration;
             decode_steps += 1;
+        }
+        if server.decoded_only() == Some(true) {
+            round_busy += duration;
+            decode_rounds += 1;
         }
         batch_sizes += server.active() + finished.len();
         completions.extend(finished);
@@ -146,6 +212,12 @@ fn serve(
             milliseconds(decode_busy) / decode_steps as f64
         );
     }
+    if decode_rounds > 0 {
+        println!(
+            "{label}: decode rounds: {decode_rounds} rounds, {:.3} ms/round (host elapsed)",
+            milliseconds(round_busy) / decode_rounds as f64
+        );
+    }
     if let (Some(median), Some(max)) = (first.get(first.len() / 2), first.last()) {
         println!("{label}: time to first token: median {median:.0} ms, max {max:.0} ms");
     }
@@ -186,6 +258,8 @@ fn run() -> Result<bool, Failure> {
     let numerics = if args.iter().any(|a| a == "--f32") { Numerics::F32 } else { Numerics::Bf16 };
     let mega_only = args.iter().any(|a| a == "--mega-only");
     let mega = mega_only || args.iter().any(|a| a == "--mega");
+    let tokenspeed_only = args.iter().any(|a| a == "--tokenspeed-only");
+    let tokenspeed = tokenspeed_only || args.iter().any(|a| a == "--tokenspeed");
 
     let tokenizer = Tokenizer::from_dir(&dir)?;
     let started = Instant::now();
@@ -242,19 +316,31 @@ fn run() -> Result<bool, Failure> {
 
     let mut passed = true;
     let measured = (sequential_tokens, sequential);
-    if !mega_only {
-        let server = Server::with_slots(&model, slots)?;
+    if !mega_only && !tokenspeed_only {
+        let server = Engine::Own(Server::with_slots(&model, slots)?);
         let completions = serve("batched", server, &requests, every, measured, None)?;
         passed &= matching("batched", &completions, &alone) == completions.len() || cores > 1;
     }
-    if mega {
+    if mega && !tokenspeed_only {
         let started = Instant::now();
-        let server = Server::mega_with_slots(&model, slots)?;
+        let server = Engine::Own(Server::mega_with_slots(&model, slots)?);
         println!("megakernel compiled in {:.1}s", started.elapsed().as_secs_f32());
         let compute = args.iter().any(|a| a == "--profile-compute");
         let profile = profile_path.map(|p| (&profile_runtime, p.as_str(), profile_steps, compute));
         let completions = serve("megakernel", server, &requests, every, measured, profile)?;
         passed &= matching("megakernel", &completions, &alone) == completions.len();
+    }
+    if tokenspeed && !mega_only {
+        let server = Engine::TokenSpeed(TsServer::with_slots(&model, slots)?);
+        let label = "tokenspeed batched";
+        let completions = serve(label, server, &requests, every, measured, None)?;
+        passed &= matching(label, &completions, &alone) == completions.len() || cores > 1;
+    }
+    if tokenspeed && mega {
+        let server = Engine::TokenSpeed(TsServer::mega_with_slots(&model, slots)?);
+        let label = "tokenspeed megakernel";
+        let completions = serve(label, server, &requests, every, measured, None)?;
+        passed &= matching(label, &completions, &alone) == completions.len();
     }
     Ok(passed)
 }
