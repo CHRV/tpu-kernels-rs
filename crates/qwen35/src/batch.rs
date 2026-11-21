@@ -211,18 +211,8 @@ impl<'m> Server<'m> {
             .iter()
             .map(|slot| slot.as_ref().map(|a| (a.sampling, a.tokens.len() as u64)))
             .collect();
-        let chosen = model.choose_rows(&self.kernels, &predicted, &choices)?;
-        for (slot, token) in self.slots.iter_mut().zip(chosen) {
-            let Some(active) = slot else { continue };
-            active.tokens.push(token);
-            active.position += 1;
-            let full = active.tokens.len() >= active.max_new || active.position >= model.max_len();
-            if (token == eos || active.stop.contains(&token) || full)
-                && let Some(active) = slot.take()
-            {
-                done.push(finish(active));
-            }
-        }
+        let chosen = model.choose_rows(&self.kernels, &predicted, &choices);
+        done.extend(end_step(&mut self.slots, chosen, eos, model.max_len())?);
         Ok(done)
     }
 
@@ -250,14 +240,14 @@ impl<'m> Server<'m> {
     /// Starts over after a failed pass over the batch. The pass donated the
     /// slots' memory, so it is gone: the requests in slots (and `also`, the one
     /// being admitted) end with the returned error, the waiting ones stay, and
-    /// the next step runs on a new, zeroed batch.
+    /// the next step runs on a new, zeroed batch (or, if that cannot be made,
+    /// tries again).
     fn reset_batch(&mut self, error: Error, also: Option<u64>) -> Error {
         let mut dropped: Vec<u64> = also.into_iter().collect();
-        dropped.extend(self.slots.iter().flatten().map(|active| active.id));
+        dropped.extend(empty_slots(&mut self.slots));
         match self.model.new_batch_state(self.slots.len()) {
             Ok(batch) => {
                 self.batch = batch;
-                self.slots.iter_mut().for_each(|slot| *slot = None);
                 Error::Request(format!(
                     "{error}; requests {dropped:?} are dropped and the batch was rebuilt"
                 ))
@@ -309,6 +299,48 @@ impl<'m> Server<'m> {
     }
 }
 
+/// Gives each request in `slots` its token of a step, `chosen[slot]`, and
+/// returns the requests that finished, their slots emptied.
+///
+/// If choosing failed, the batch's memory has already read each request's
+/// last token: kept in its slot, a request would read it a second time at
+/// the next step. Every request in a slot then ends with the error, and the
+/// slots are free; admitting a request replaces all of its slot's memory.
+fn end_step(
+    slots: &mut [Option<Active>],
+    chosen: Result<Vec<u32>>,
+    eos: u32,
+    max_len: usize,
+) -> Result<Vec<Completion>> {
+    let chosen = match chosen {
+        Ok(chosen) => chosen,
+        Err(error) => {
+            let dropped = empty_slots(slots);
+            return Err(Error::Request(format!(
+                "{error}; requests {dropped:?} are dropped after their step"
+            )));
+        }
+    };
+    let mut done = Vec::new();
+    for (slot, token) in slots.iter_mut().zip(chosen) {
+        let Some(active) = slot else { continue };
+        active.tokens.push(token);
+        active.position += 1;
+        let full = active.tokens.len() >= active.max_new || active.position >= max_len;
+        if (token == eos || active.stop.contains(&token) || full)
+            && let Some(active) = slot.take()
+        {
+            done.push(finish(active));
+        }
+    }
+    Ok(done)
+}
+
+/// Empties every slot; returns the ids of the requests that were in them.
+fn empty_slots(slots: &mut [Option<Active>]) -> Vec<u64> {
+    slots.iter_mut().filter_map(Option::take).map(|active| active.id).collect()
+}
+
 fn finish(active: Active) -> Completion {
     Completion {
         id: active.id,
@@ -349,5 +381,40 @@ mod tests {
         }
         assert_eq!(ROWS, 16);
         assert_eq!(SLOTS, 32);
+    }
+
+    fn active(id: u64, position: usize, max_new: usize) -> Active {
+        Active {
+            id,
+            position,
+            tokens: vec![7],
+            max_new,
+            sampling: Sampling::greedy(),
+            stop: vec![],
+            submitted: Instant::now(),
+            first_token: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn a_step_gives_each_request_its_token_and_ends_the_finished_ones() {
+        let mut slots = vec![Some(active(1, 5, 10)), None, Some(active(2, 9, 2))];
+        let done = end_step(&mut slots, Ok(vec![4, 0, 5]), 99, 100).unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!((done[0].id, &done[0].tokens[..]), (2, &[7, 5][..]));
+        let first = slots[0].as_ref().unwrap();
+        assert_eq!((first.position, &first.tokens[..]), (6, &[7, 4][..]));
+        assert!(slots[1].is_none() && slots[2].is_none());
+    }
+
+    #[test]
+    fn a_failed_choice_ends_the_requests_whose_memory_moved_on() {
+        // The batched pass has read each slot's last token: a request kept
+        // in its slot would read it a second time at the next step.
+        let mut slots = vec![Some(active(1, 5, 10)), None, Some(active(2, 9, 10))];
+        let error = end_step(&mut slots, Err(Error::Request("no picks".into())), 99, 100);
+        let error = error.err().unwrap().to_string();
+        assert!(slots.iter().all(Option::is_none), "requests left one token behind: {error}");
+        assert!(error.contains("no picks") && error.contains("[1, 2]"), "{error}");
     }
 }
