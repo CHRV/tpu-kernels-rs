@@ -33,6 +33,8 @@ tpu-kernel ──► mosaic-ir ──► mosaic-export ──► tpu-hlo ──�
 | `qwen35` | Qwen3.5-2B and Qwen3.8-27B: checkpoint (`bf16`, int4), tokenizer, kernels, passes (one program each), chunked prompt reading, images, generation, batching (`Server` over the `Executor` trait, `ModelExecutor` on a TPU), tensor parallelism over several chips | tpu-kernel, tpu-runtime, tpu-types, tpu-checkpoint, tpu-kv-cache, tpu-transformer-kernels |
 | `tokenspeed-sys` | TokenSpeed's C++ request scheduler (`lightseekorg/tokenspeed` `tokenspeed-scheduler/csrc` at `703af0bd`, MIT, `vendor/`, unchanged) behind a C interface that catches every exception; built by `cc` with a C++20 compiler only (no Python, CMake, OpenSSL or spdlog: `cxx/include`; g++ 11.5, 13.3 and clang 18 build it); configured for one KV block of `max_len` per slot, prefix caching, host tiers, retraction and overlap off; `tests/fake_executor.rs` drives a fake executor over random workloads | none (leaf) |
 | `qwen35-tokenspeed` | `TsServer`: continuous batching with rounds planned by `tokenspeed-sys` over a `qwen35::Executor` (decode and chunked prompts, 128 tokens per round, no mixed rounds; granted prompt tokens re-cut into aligned chunks of 128, so prompts are read as `Server` reads them); `serve --tokenspeed`, `gsm8k --tokenspeed`; on a v5e, the tokens and GSM8K score of `Server`, 0.1 to 0.2 ms slower per step | qwen35, tokenspeed-sys |
+| `tokenspeed-engine/ts-*` (vendored in `tokenspeed-sys`) | TokenSpeed's Rust engine (`tokenspeed-engine` at `703af0bd`, RFC 0002, MIT): `ts-control` (event loop, ingress, output processing, its `DataPlane` trait), `ts-scheduler` (cxx facade of the scheduler, its core built by `tokenspeed-sys`, `Scheduler::new(&SchedulerConfig)`), `ts-wire`, `ts-client`, `ts-collective`, `ts-metrics`, `ts-pd`, `ts-l3`, `ts-mooncake`, `ts-grammar` (xgrammar's C++, fetched by CMake at build); Python removed, every local change listed in `tokenspeed-sys/vendor/README.md`; upstream's own tests run (`cargo test -p tokenspeed-control`) | tokenspeed-sys |
+| `qwen35-ts-engine` | `TsEngine`: Qwen3.5 served by TokenSpeed's event loop, `ExecutorPlane` its `DataPlane` over a `qwen35::Executor` (one fused rank, 128 tokens per round, no mixed rounds; prompts re-cut into aligned chunks of 128 as `TsServer` does); stop tokens, end of text and budgets decided by the engine's output processor; `serve --ts-engine`, `gsm8k --ts-engine`; checked on a host executor, not yet on a TPU | qwen35, ts-control, ts-scheduler, ts-wire, ts-collective, ts-pd |
 | `qwen38-flash-next` | separate Flash-Next native text path, original AutoRound W4A16, layer model parallelism, lazy N-gram lookup and int4/bf16 QSA/RAM KV; model validation pending | tpu-types, tpu-checkpoint, tpu-kv-cache, tpu-kernel, tpu-kiln, tpu-runtime, tpu-transformer-kernels |
 | `burn-tpu` | a Burn backend (router over Burn's IR): each traced run of operations becomes one `tpu-hlo` program whose computations are `tpu-kiln` kernels (elementwise maps, reductions, `f32` matrix products) and whose moves of elements are graph operations; PJRT on a thread of its own; `TpuDevice::Check` builds and keeps the programs without a TPU (`tests/check.rs`, `examples/burn_check --check` verify them with `check_hlo.py`); `examples/burn_check` compares with `burn-flex` on a TPU; `examples/burn_server` serves it to Burn's remote backend, so that Burn's own examples run on it unchanged (`--check` with `BURN_TPU_CHECK_STAND_INS=1` lists the operations they lack); `examples/mnist_train` trains Burn's MNIST network on `Autodiff<Tpu>` directly, backend operations and Adam (on a v5e: 600 steps of 256 images, 143 ms per step after 2 minutes of compiling, 98.05% on the 10000 test images; `Autodiff<Flex>` takes 1 s per step) | tpu-hlo, tpu-kernel, tpu-kiln, tpu-runtime, tpu-types |
 
@@ -261,6 +263,17 @@ ms and each new token 37 ms.
   tokens in 469 s (1331 tokens/s, against 1350). `Server` stays the default:
   `TsServer` matches it without being faster yet (no mixed rounds, prefix
   caching off), and the scheduler's C++ adds minutes to a clean build.
+- TokenSpeed's Rust engine (`qwen35-ts-engine::TsEngine`, `serve --ts-engine`,
+  `gsm8k --ts-engine`): the whole control plane of `tokenspeed-engine`
+  (`ts-control`'s event loop with its ingress, scheduler and output
+  processing), with Python removed, over the same passes:
+  `ExecutorPlane` implements its `DataPlane` on a `qwen35::Executor` as
+  `TsServer` runs a round (the aligned 128-token re-cut, `copy_into` after
+  the step, each slot's last token kept), and `TsEngine` is an in-process
+  frontend (requests in as `TokenizedGenerateReqInput`, outputs as
+  `StreamedOutput`), on a one-rank mesh over the loopback interface. Not yet
+  run on a TPU. Upstream has no Rust HTTP front end (its OpenAI gateway is a
+  separate project), so there is none here.
 - Int4 weights (W4A16): a checkpoint in the GPTQ format (`qweight`
   `s32[in / 8, out]`, `scales` `f16[in / group, out]`, `qzeros`, symmetric:
   every zero 8, stored as 7), such as `J-Fraudster/Qwen3.5-2B-W4A16-AutoRound`

@@ -34,6 +34,8 @@ tpu-kernel → mosaic-ir → mosaic-export → tpu-hlo → tpu-pjrt → libtpu.s
 | `qwen35` | Model loading, kernels, passes, generation and batching |
 | `tokenspeed-sys` | TokenSpeed's C++ request scheduler (MIT, vendored), built with a C++20 compiler only, no Python |
 | `qwen35-tokenspeed` | Continuous batching of `qwen35` with rounds planned by TokenSpeed's scheduler (on a v5e, the tokens and GSM8K score of `Server`) |
+| `tokenspeed-sys/vendor/tokenspeed-engine` | TokenSpeed's Rust engine (MIT, vendored), its Python removed |
+| `qwen35-ts-engine` | `qwen35` served by TokenSpeed's Rust engine over the same passes (TPU validation pending) |
 | `qwen38-flash-next` | Separate Flash-Next native text path, original W4A16 weights, lazy N-gram embeddings and QSA/RAM KV integration (model validation pending) |
 | `burn-tpu` | Burn backend using Kiln kernels and PJRT, with optional remote serving |
 
