@@ -307,6 +307,36 @@ fn execute(
         if name == "scf.yield" || name == "scf.condition" {
             return Ok(args.iter().map(|v| state.known.get(v).copied()).collect());
         }
+        if name == "tpu.yield" {
+            return Ok(Vec::new());
+        }
+        if name == "tpu.region" {
+            // A scope (`run_scoped`): its allocations die with it, so no DMA
+            // may still be using them when it ends.
+            let body = operation
+                .get_region(0)
+                .deref(ctx)
+                .get_head()
+                .ok_or_else(|| fail("missing scope body"))?;
+            let scoped: Vec<Value> = body
+                .deref(ctx)
+                .iter(ctx)
+                .filter(|op| {
+                    matches!(mlir_op_name(*op, ctx).as_str(), "memref.alloca" | "tpu.sem_alloc")
+                })
+                .map(|op| op.deref(ctx).get_result(0))
+                .collect();
+            execute(ctx, body, state, budget, depth + 1)?;
+            let outlives = |r: &Region| scoped.contains(&r.root);
+            if state
+                .active
+                .iter()
+                .any(|t| outlives(&t.semaphore) || outlives(&t.read) || outlives(&t.write))
+            {
+                return Err(fail("DMA lease outlives the scope of its memory"));
+            }
+            continue;
+        }
         if name == "scf.for" {
             let bounds = constants(&args[..3], &state.known)?;
             let (mut i, end, step) = (bounds[0], bounds[1], bounds[2]);
@@ -424,8 +454,24 @@ fn execute(
             return Err(fail(format!("nested operation {name} requires a control-flow proof")));
         }
         let (mut reads, mut writes): (Vec<Region>, Vec<Region>) = (Vec::new(), Vec::new());
-        let State { views, known, active, .. } = &mut *state;
+        let State { views, known, active, written } = &mut *state;
         match name.as_str() {
+            "memref.alloca" | "tpu.sem_alloc" => {
+                // Scoped scratch: an allocation of its own, unwritten (again,
+                // in a loop).
+                let dims = shape(ctx, results[0])?;
+                if let Some(written) = written {
+                    written.remove(&results[0]);
+                }
+                views.insert(
+                    results[0],
+                    Region {
+                        root: results[0],
+                        axes: (0..dims.len()).collect(),
+                        bounds: dims.iter().map(|&n| (0, n)).collect(),
+                    },
+                );
+            }
             "arith.constant" => {
                 if let Some(attr) = operation
                     .attributes
