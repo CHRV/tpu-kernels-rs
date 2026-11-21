@@ -136,6 +136,9 @@ def execute(code, timeout, new):
         elif kind == "error":
             failed = True
             print("\n".join(content["traceback"]), file=sys.stderr, flush=True)
+        elif kind == "execute_reply" and content.get("status") != "ok":
+            # An aborted or failed request need not come with an `error`.
+            failed = True
         elif kind == "status" and content["execution_state"] == "idle":
             break
     ws.close()
