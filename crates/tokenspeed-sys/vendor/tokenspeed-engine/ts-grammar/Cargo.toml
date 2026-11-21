@@ -1,12 +1,11 @@
 [package]
 name = "tokenspeed-grammar"
 description = "Constrained decoding for the TokenSpeed control plane: xgrammar's C++ core behind a cxx facade"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-rust-version.workspace = true
-readme.workspace = true
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/lightseekorg/tokenspeed"
+rust-version = "1.85"
 links = "ts_grammar"
 
 [lib]
@@ -19,5 +18,9 @@ cxx = "1.0"
 cmake = "0.1"
 cxx-build = "1.0"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

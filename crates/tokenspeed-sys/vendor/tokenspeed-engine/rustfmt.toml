@@ -1,0 +1,2 @@
+# Upstream formats this code with rustfmt's defaults: this file keeps the
+# workspace's rustfmt.toml from applying here.

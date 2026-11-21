@@ -1,38 +1,29 @@
 [package]
 name = "tokenspeed-scheduler"
-description = "The TokenSpeed C++ scheduler, embedded with its Python module"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-rust-version.workspace = true
-readme.workspace = true
+description = "The TokenSpeed C++ scheduler, driven from Rust (its core built by tokenspeed-sys)"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/lightseekorg/tokenspeed"
+rust-version = "1.85"
 links = "ts_scheduler"
-include = [
-    "src/**",
-    "cxx/**",
-    "build.rs",
-    "CMakeLists.txt",
-    "scheduler/CMakeLists.txt",
-    "scheduler/csrc/**",
-    "scheduler/bindings/**",
-    "scheduler/LICENSE",
-]
+include = ["src/**", "cxx/**", "build.rs"]
 
 [lib]
 name = "ts_scheduler"
 
-[features]
-abi3 = ["pyo3/abi3-py312"]
-
 [dependencies]
 cxx = "1.0"
-pyo3 = "0.30"
+# The scheduler core, compiled once (and shared with tokenspeed-sys's own
+# interface), in place of upstream's CMake build of it.
+tokenspeed-sys = { path = "../../.." }
 
 [build-dependencies]
-cmake = "0.1"
 cxx-build = "1.0"
-pyo3-build-config = "0.30"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

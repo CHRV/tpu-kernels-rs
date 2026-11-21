@@ -194,39 +194,36 @@ fn trial(c: &Value) -> Value {
         dp: None,
         ep: None,
     };
-    // Configure the same native scheduler through its embedded module, including
-    // the serving overlap depth and event generation used by this trial.
-    interpreter();
-    let scheduler = Python::attach(|py| {
-        let g = PyDict::new(py);
-        let code = format!(
-            r#"
-import tokenspeed_scheduler as ts
-cfg=ts.SchedulerConfig()
-cfg.role=ts.SchedulerConfig.Role.Fused
-cfg.prefix_granularity={page}
-cfg.max_scheduled_tokens={tokens}
-cfg.max_batch_size={rows}
-cfg.max_resident_requests={rows}
-cfg.num_device_pages={pages}+1
-cfg.num_snapshot_pages=1
-cfg.disable_l2_cache=True
-cfg.enable_l3_storage=False
-cfg.disable_prefix_cache=False
-cfg.prefix_replay_tokens=0
-cfg.overlap_schedule_depth={depth}
-cfg.decode_input_tokens=1
-cfg.enable_kv_cache_events={events}
-cfg.cache_groups=[ts.CacheGroupConfig(group_id="full_attention",block_granularity={page},total_pages={pages}+1,attn_kind=ts.AttnKind.Full)]
-result=ts.Scheduler(cfg)
-"#,
-            tokens = rows * prompt,
-            events = if enabled { "True" } else { "False" }
-        );
-        py.run(&CString::new(code).unwrap(), Some(&g), None)
-            .unwrap();
-        Scheduler::from_python(&g.get_item("result").unwrap().unwrap()).unwrap()
-    });
+    // Configure the same native scheduler, including the serving overlap
+    // depth and event generation used by this trial. Local change (no
+    // Python): upstream set this configuration through the embedded module.
+    let scheduler = {
+        let pages = pages as i32;
+        let cfg = ts_scheduler::SchedulerConfig {
+            role: ts_scheduler::Role::Fused,
+            prefix_granularity: page as i32,
+            max_scheduled_tokens: (rows * prompt) as i32,
+            max_batch_size: rows as i32,
+            max_resident_requests: rows as i32,
+            num_device_pages: pages + 1,
+            num_snapshot_pages: 1,
+            disable_l2_cache: true,
+            enable_l3_storage: false,
+            disable_prefix_cache: false,
+            prefix_replay_tokens: 0,
+            overlap_schedule_depth: depth as i32,
+            decode_input_tokens: 1,
+            enable_kv_cache_events: enabled,
+            cache_groups: vec![ts_scheduler::CacheGroupConfig::new(
+                "full_attention",
+                page as i32,
+                pages + 1,
+                ts_scheduler::AttnKind::Full,
+            )],
+            ..ts_scheduler::SchedulerConfig::default()
+        };
+        Scheduler::new(&cfg).unwrap()
+    };
     let path = std::env::temp_dir().join(format!(
         "ts-finish-{}-{}.ipc",
         std::process::id(),

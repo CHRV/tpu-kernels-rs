@@ -1,20 +1,19 @@
 [package]
 name = "tokenspeed-pd"
 description = "TokenSpeed's PD transfer peer: the P/D handshake, room states and KV transfers over the Mooncake transfer engine"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-rust-version.workspace = true
-readme.workspace = true
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/lightseekorg/tokenspeed"
+rust-version = "1.85"
 
 [lib]
 name = "ts_pd"
 
 [dependencies]
-bytes.workspace = true
+bytes = "1"
 serde_json = "1"
-thiserror.workspace = true
+thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 ts-collective = { package = "tokenspeed-collective", version = "0.1.0", path = "../ts-collective" }
@@ -26,5 +25,9 @@ zeromq = { version = "0.6", default-features = false, features = ["tokio-runtime
 [dev-dependencies]
 tracing-subscriber = "0.3"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

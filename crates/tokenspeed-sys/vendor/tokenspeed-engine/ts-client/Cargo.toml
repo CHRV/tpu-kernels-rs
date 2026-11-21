@@ -1,19 +1,18 @@
 [package]
 name = "tokenspeed-client"
 description = "Frontend client for TokenSpeed engines over the msgpack ZMQ wire"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-rust-version.workspace = true
-readme.workspace = true
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/lightseekorg/tokenspeed"
+rust-version = "1.85"
 
 [lib]
 name = "ts_client"
 
 [dependencies]
-bytes.workspace = true
-thiserror.workspace = true
+bytes = "1"
+thiserror = "2"
 ts-wire = { package = "tokenspeed-wire", version = "0.1.0", path = "../ts-wire" }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 tracing = "0.1"
@@ -25,5 +24,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 [[example]]
 name = "generate"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

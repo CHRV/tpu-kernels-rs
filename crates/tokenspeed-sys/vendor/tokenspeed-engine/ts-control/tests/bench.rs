@@ -24,11 +24,9 @@
 //! several runs each, and compare within a machine.
 
 use std::collections::BTreeSet;
-use std::ffi::CString;
-use std::sync::{mpsc, Arc, Once};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use pyo3::{prelude::*, types::PyDict};
 use ts_collective::{Group, Listener, Mesh};
 use ts_control::batch_log::BatchLogConfig;
 use ts_control::control::ControlConfig;
@@ -150,63 +148,29 @@ struct RoundShape {
     rounds: usize,
 }
 
-fn interpreter() {
-    static START: Once = Once::new();
-    START.call_once(|| {
-        std::env::set_var("PYTHONHOME", env!("TS_CONTROL_TEST_PYTHONHOME"));
-        Python::initialize();
-        Python::attach(|py| {
-            let module = ts_scheduler::python_module(py).unwrap();
-            py.import("sys")
-                .unwrap()
-                .getattr("modules")
-                .unwrap()
-                .set_item("tokenspeed_scheduler.tokenspeed_scheduler_ext", module)
-                .unwrap();
-            let package = concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../../tokenspeed-scheduler/python"
-            );
-            py.import("sys")
-                .unwrap()
-                .getattr("path")
-                .unwrap()
-                .call_method1("insert", (0, package))
-                .unwrap();
-        });
-    });
-}
-
 /// A scheduler with room for `pages` KV pages, admitting every row at once.
+// Local change (no Python): the configuration upstream set in Python.
 fn round_scheduler(shape: &RoundShape, pages: usize) -> Scheduler {
-    interpreter();
-    let code = format!(
-        r#"
-import tokenspeed_scheduler as ts
-cfg = ts.SchedulerConfig()
-cfg.prefix_granularity = {page}
-cfg.max_scheduled_tokens = {tokens}
-cfg.max_batch_size = {rows}
-cfg.max_resident_requests = {rows}
-cfg.num_device_pages = {pages} + 1
-cfg.num_snapshot_pages = 1
-cfg.cache_groups = [ts.CacheGroupConfig(group_id="full_attention", block_granularity={page},
-                                        total_pages={pages} + 1, attn_kind=ts.AttnKind.Full)]
-cfg.decode_input_tokens = {verify_width}
-cfg.overlap_schedule_depth = 1
-result = ts.Scheduler(cfg)
-"#,
-        page = shape.page,
-        rows = shape.rows,
-        tokens = shape.rows * (shape.prompt + 16),
-        verify_width = shape.verify_width,
-    );
-    Python::attach(|py| {
-        let globals = PyDict::new(py);
-        py.run(&CString::new(code).unwrap(), Some(&globals), None)
-            .unwrap();
-        Scheduler::from_python(&globals.get_item("result").unwrap().unwrap()).unwrap()
-    })
+    let pages = pages as i32;
+    let page = shape.page as i32;
+    let cfg = ts_scheduler::SchedulerConfig {
+        prefix_granularity: page,
+        max_scheduled_tokens: (shape.rows * (shape.prompt + 16)) as i32,
+        max_batch_size: shape.rows as i32,
+        max_resident_requests: shape.rows as i32,
+        num_device_pages: pages + 1,
+        num_snapshot_pages: 1,
+        cache_groups: vec![ts_scheduler::CacheGroupConfig::new(
+            "full_attention",
+            page,
+            pages + 1,
+            ts_scheduler::AttnKind::Full,
+        )],
+        decode_input_tokens: shape.verify_width as i32,
+        overlap_schedule_depth: 1,
+        ..ts_scheduler::SchedulerConfig::default()
+    };
+    Scheduler::new(&cfg).unwrap()
 }
 
 /// A device whose forwards land at once: a prefill row keeps one token, a

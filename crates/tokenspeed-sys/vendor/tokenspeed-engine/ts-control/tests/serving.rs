@@ -28,17 +28,15 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    ffi::CString,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, Once, PoisonError,
+        Arc, Mutex, PoisonError,
     },
     thread,
     time::Duration,
 };
 
-use pyo3::{prelude::*, types::PyDict};
 use ts_client::{
     ClientConfig, ClientListener, EngineClient, LoadBalance, OutputChunk, RequestStream, Routing,
 };
@@ -84,33 +82,6 @@ use ts_wire::{
     TokenizedGenerateReqInput, Value,
 };
 
-fn interpreter() {
-    static START: Once = Once::new();
-    START.call_once(|| {
-        std::env::set_var("PYTHONHOME", env!("TS_CONTROL_TEST_PYTHONHOME"));
-        Python::initialize();
-        Python::attach(|py| {
-            let module = ts_scheduler::python_module(py).unwrap();
-            py.import("sys")
-                .unwrap()
-                .getattr("modules")
-                .unwrap()
-                .set_item("tokenspeed_scheduler.tokenspeed_scheduler_ext", module)
-                .unwrap();
-            let package = concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../../tokenspeed-scheduler/python"
-            );
-            py.import("sys")
-                .unwrap()
-                .getattr("path")
-                .unwrap()
-                .call_method1("insert", (0, package))
-                .unwrap();
-        });
-    });
-}
-
 const MAX_SCHEDULED_TOKENS: usize = 256;
 
 /// The cache the scheduler manages besides the device pages.
@@ -138,104 +109,117 @@ enum Tiers {
 /// shard, so the Device keeps 512 usable Full blocks (64 on
 /// `HostL2WriteBackForcedRetraction`) and a tier with Host pages 1024, the
 /// counts the tests' numbers rely on.
+// Local change (no Python): the configuration upstream wrote as Python code.
 fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup) -> Scheduler {
-    interpreter();
-    let device_pages = setup.device_pages.unwrap_or(513);
-    let resident_requests = setup.resident_requests.unwrap_or(8);
-    let host_blocks = setup.l3_host_blocks.unwrap_or(1024);
+    use ts_scheduler::{
+        AttnKind, CacheGroupConfig, CacheTransferPolicy, DecodeAllocationPolicy, HostWritePolicy,
+        SchedulerConfig, StorageConfig, StoragePressure,
+    };
+    let device_pages = setup.device_pages.unwrap_or(513) as i32;
+    let resident_requests = setup.resident_requests.unwrap_or(8) as i32;
+    let host_blocks = setup.l3_host_blocks.unwrap_or(1024) as i32;
     let forced_interval = setup.debug_force_retraction_interval.unwrap_or(3);
-    let policy = if setup.deferred_allocation {
-        "Deferred"
+    let shards = kv_shard_count as i32;
+    let mut group = CacheGroupConfig::new("full_attention", 16, device_pages, AttnKind::Full);
+    group.cache_blocks_per_lcm_block = shards;
+    group.shard_count = shards;
+    let mut cfg = SchedulerConfig {
+        prefix_granularity: 16,
+        max_scheduled_tokens: MAX_SCHEDULED_TOKENS as i32,
+        max_batch_size: 8,
+        max_resident_requests: resident_requests,
+        num_device_pages: (device_pages - 1) / shards + 1,
+        num_snapshot_pages: 1,
+        cache_groups: vec![group],
+        role: match role {
+            Role::Plain => ts_scheduler::Role::Fused,
+            Role::Prefill => ts_scheduler::Role::P,
+            Role::Decode => ts_scheduler::Role::D,
+        },
+        ..SchedulerConfig::default()
+    };
+    if matches!(role, Role::Prefill) {
+        cfg.decode_allocation_policy = if setup.deferred_allocation {
+            DecodeAllocationPolicy::Deferred
+        } else {
+            DecodeAllocationPolicy::Early
+        };
+    }
+    if !matches!(role, Role::Plain) {
+        cfg.cache_groups[0].transfer_policy = CacheTransferPolicy::FullSuffix;
+    }
+    let storage_host_credits = 64.min(host_blocks / shards);
+    let (storage_pressure_high, storage_pressure_low) = if setup.l3_default_pressure {
+        (
+            StoragePressure {
+                queued_operations: 8,
+                queued_bytes: 256 * 1024 * 1024,
+                oldest_operation_us: 500_000,
+            },
+            StoragePressure {
+                queued_operations: 4,
+                queued_bytes: 128 * 1024 * 1024,
+                oldest_operation_us: 250_000,
+            },
+        )
     } else {
-        "Early"
+        (
+            StoragePressure {
+                queued_operations: 64,
+                queued_bytes: 1 << 40,
+                oldest_operation_us: 1_000_000_000,
+            },
+            StoragePressure {
+                queued_operations: 32,
+                queued_bytes: 1 << 39,
+                oldest_operation_us: 500_000_000,
+            },
+        )
     };
-    let role = match role {
-        Role::Plain => "Fused",
-        Role::Prefill => "P",
-        Role::Decode => "D",
+    let forced_retraction = |cfg: &mut SchedulerConfig| {
+        cfg.num_snapshot_pages = 65;
+        cfg.max_retracted_requests = 8;
+        cfg.debug_force_retraction_interval = forced_interval;
     };
-    let tiers = match tiers {
-        Tiers::DeviceOnly => "",
-        Tiers::ForcedRetraction => {
-            "cfg.num_snapshot_pages = 65\n\
-             cfg.max_retracted_requests = 8\n\
-             cfg.debug_force_retraction_interval = forced_interval"
-        }
-        Tiers::HostL2 => {
-            "cfg.disable_l2_cache = False\n\
-             cfg.num_host_pages = 1025\n\
-             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough"
-        }
-        Tiers::HostL2WriteBack => {
-            "cfg.disable_l2_cache = False\n\
-             cfg.num_host_pages = 1025\n\
-             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack"
-        }
+    let host_l2 = |cfg: &mut SchedulerConfig, policy: HostWritePolicy| {
+        cfg.disable_l2_cache = false;
+        cfg.num_host_pages = 1025;
+        cfg.host_write_policy = policy;
+    };
+    match tiers {
+        Tiers::DeviceOnly => {}
+        Tiers::ForcedRetraction => forced_retraction(&mut cfg),
+        Tiers::HostL2 => host_l2(&mut cfg, HostWritePolicy::WriteThrough),
+        Tiers::HostL2WriteBack => host_l2(&mut cfg, HostWritePolicy::WriteBack),
         Tiers::HostL2WriteBackForcedRetraction => {
-            "cfg.num_device_pages = 64 // cfg.cache_groups[0].shard_count + 1\n\
-             cfg.disable_l2_cache = False\n\
-             cfg.num_host_pages = 1025\n\
-             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteBack\n\
-             cfg.num_snapshot_pages = 65\n\
-             cfg.max_retracted_requests = 8\n\
-             cfg.debug_force_retraction_interval = forced_interval"
+            cfg.num_device_pages = 64 / cfg.cache_groups[0].shard_count + 1;
+            host_l2(&mut cfg, HostWritePolicy::WriteBack);
+            forced_retraction(&mut cfg);
         }
         Tiers::L3 => {
-            "cfg.disable_l2_cache = False\n\
-             cfg.num_host_pages = 1025\n\
-             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough\n\
-             cfg.enable_l3_storage = True\n\
-             cfg.storage_config = ts.StorageConfig(\n\
-                 8, 8, storage_host_credits, 64, 1024, 1, 10**9, 10**9,\n\
-                 storage_pressure_high, storage_pressure_low)"
+            host_l2(&mut cfg, HostWritePolicy::WriteThrough);
+            cfg.enable_l3_storage = true;
+            cfg.storage_config = vec![StorageConfig {
+                max_operations: 8,
+                max_keys_per_operation: 8,
+                max_host_blocks: storage_host_credits,
+                metadata_entries: 64,
+                max_prefetch_tokens: 1024,
+                min_prefetch_tokens: 1,
+                wait_timeout_us: 1_000_000_000,
+                ready_timeout_us: 1_000_000_000,
+                pressure_high: storage_pressure_high,
+                pressure_low: storage_pressure_low,
+            }];
         }
-    };
-    let l3_default_pressure = if setup.l3_default_pressure {
-        "True"
-    } else {
-        "False"
-    };
-    let code = format!(
-        r#"
-import tokenspeed_scheduler as ts
-cfg = ts.SchedulerConfig()
-cfg.prefix_granularity = 16
-cfg.max_scheduled_tokens = {MAX_SCHEDULED_TOKENS}
-cfg.max_batch_size = 8
-cfg.max_resident_requests = {resident_requests}
-cfg.num_device_pages = ({device_pages} - 1) // {kv_shard_count} + 1
-cfg.num_snapshot_pages = 1
-forced_interval = {forced_interval}
-cfg.cache_groups = [ts.CacheGroupConfig(group_id="full_attention", block_granularity=16,
-                                        total_pages={device_pages}, attn_kind=ts.AttnKind.Full,
-                                        cache_blocks_per_lcm_block={kv_shard_count},
-                                        shard_count={kv_shard_count})]
-cfg.role = ts.SchedulerConfig.Role.{role}
-if cfg.role == ts.SchedulerConfig.Role.P:
-    cfg.decode_allocation_policy = ts.SchedulerConfig.DecodeAllocationPolicy.{policy}
-if cfg.role != ts.SchedulerConfig.Role.Fused:
-    cfg.cache_groups[0].transfer_policy = ts.CacheTransferPolicy.FullSuffix
-storage_host_credits = min(64, {host_blocks} // {kv_shard_count})
-if {l3_default_pressure}:
-    storage_pressure_high = ts.StoragePressure(8, 256 * 1024 * 1024, 500_000)
-    storage_pressure_low = ts.StoragePressure(4, 128 * 1024 * 1024, 250_000)
-else:
-    storage_pressure_high = ts.StoragePressure(64, 2**40, 10**9)
-    storage_pressure_low = ts.StoragePressure(32, 2**39, 5 * 10**8)
-{tiers}
-if cfg.num_host_pages > 1:
-    cfg.num_host_pages = {host_blocks} // {kv_shard_count} + 1
-if cfg.num_host_pages > 1 or cfg.num_snapshot_pages > 1:
-    cfg.host_group_packing = [{kv_shard_count}]
-result = ts.Scheduler(cfg)
-"#
-    );
-    Python::attach(|py| {
-        let globals = PyDict::new(py);
-        py.run(&CString::new(code).unwrap(), Some(&globals), None)
-            .unwrap();
-        Scheduler::from_python(&globals.get_item("result").unwrap().unwrap()).unwrap()
-    })
+    }
+    if cfg.num_host_pages > 1 {
+        cfg.num_host_pages = host_blocks / shards + 1;
+    }
+    if cfg.num_host_pages > 1 || cfg.num_snapshot_pages > 1 {
+        cfg.host_group_packing = vec![shards];
+    }
+    Scheduler::new(&cfg).unwrap()
 }
 
 /// The prompt logprob the fake device reports for the token after prompt
@@ -6431,7 +6415,6 @@ fn failed_nonce_preparation_keeps_weight_namespace_metadata_on_the_previous_vers
 
     // RLIMIT_NOFILE is process-wide, so only this exact isolated test may
     // lower it. Existing sockets stay live; opening the nonce file fails.
-    interpreter();
     static ARM_EMFILE: AtomicBool = AtomicBool::new(false);
     fn fail_nonce_after_return_a_load(op: &ControlRequest) {
         let ControlRequest::UpdateWeightFromDisk(request) = op else {
@@ -6442,59 +6425,35 @@ fn failed_nonce_preparation_keeps_weight_namespace_metadata_on_the_previous_vers
         {
             return;
         }
-        Python::attach(|py| {
-            // Imported before changing the limit; importing cannot itself
-            // become the filesystem failure this test intends to observe.
-            let resource = py.import("resource").unwrap();
-            let nofile = resource.getattr("RLIMIT_NOFILE").unwrap();
-            let (_, hard): (i64, i64) = resource
-                .call_method1("getrlimit", (&nofile,))
-                .unwrap()
-                .extract()
-                .unwrap();
-            resource
-                .call_method1("setrlimit", (&nofile, (0_i64, hard)))
-                .unwrap();
-        });
+        // Local change (no Python): upstream called Python's `resource`.
+        let limits = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        rustix::process::setrlimit(
+            rustix::process::Resource::Nofile,
+            rustix::process::Rlimit {
+                current: Some(0),
+                maximum: limits.maximum,
+            },
+        )
+        .unwrap();
     }
     struct RestoreNoFile {
-        limits: (i64, i64),
+        limits: rustix::process::Rlimit,
         restored: bool,
     }
     impl RestoreNoFile {
         fn restore(&mut self) {
-            Python::attach(|py| {
-                let resource = py.import("resource").unwrap();
-                let nofile = resource.getattr("RLIMIT_NOFILE").unwrap();
-                resource
-                    .call_method1("setrlimit", (nofile, self.limits))
-                    .unwrap();
-            });
+            rustix::process::setrlimit(rustix::process::Resource::Nofile, self.limits).unwrap();
             self.restored = true;
         }
     }
     impl Drop for RestoreNoFile {
         fn drop(&mut self) {
             if !self.restored {
-                Python::attach(|py| {
-                    if let Ok(resource) = py.import("resource") {
-                        if let Ok(nofile) = resource.getattr("RLIMIT_NOFILE") {
-                            let _ = resource.call_method1("setrlimit", (nofile, self.limits));
-                        }
-                    }
-                });
+                let _ = rustix::process::setrlimit(rustix::process::Resource::Nofile, self.limits);
             }
         }
     }
-    let limits = Python::attach(|py| {
-        let resource = py.import("resource").unwrap();
-        let nofile = resource.getattr("RLIMIT_NOFILE").unwrap();
-        resource
-            .call_method1("getrlimit", (nofile,))
-            .unwrap()
-            .extract()
-            .unwrap()
-    });
+    let limits = rustix::process::getrlimit(rustix::process::Resource::Nofile);
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -8934,25 +8893,37 @@ fn a_profile_keeps_the_rounds_that_only_advance_storage() {
 }
 
 /// Read the real Prometheus files without involving a server or GPU.
+///
+/// Local change (no Python): upstream read them with `prometheus_client`'s
+/// `MmapedDict`; this reads the same layout (`ts-metrics/src/prom.rs`).
 fn exported_gauges(directory: &Path) -> HashMap<String, f64> {
-    Python::attach(|py| {
-        let globals = PyDict::new(py);
-        globals
-            .set_item("directory", directory.to_str().unwrap())
-            .unwrap();
-        py.run(c"import glob, json\nfrom prometheus_client.mmap_dict import MmapedDict\nvalues = {json.loads(key)[1]: value for path in glob.glob(directory + '/gauge_*.db') for key, value, *_ in MmapedDict.read_all_values_from_file(path)}", Some(&globals), None).unwrap();
-        globals
-            .get_item("values")
-            .unwrap()
-            .unwrap()
-            .extract()
-            .unwrap()
-    })
+    let mut values = HashMap::new();
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !(name.starts_with("gauge_") && name.ends_with(".db")) {
+            continue;
+        }
+        let data = std::fs::read(&path).unwrap();
+        let int = |at: usize| i32::from_ne_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        let used = int(0);
+        let mut pos = 8;
+        while pos < used {
+            let len = int(pos);
+            pos += 4;
+            let key = std::str::from_utf8(&data[pos..pos + len]).unwrap();
+            pos += len + (8 - (len + 4) % 8);
+            let value = f64::from_ne_bytes(data[pos..pos + 8].try_into().unwrap());
+            pos += 16;
+            let key: serde_json::Value = serde_json::from_str(key).unwrap();
+            values.insert(key[1].as_str().unwrap().to_owned(), value);
+        }
+    }
+    values
 }
 
 #[test]
 fn scheduler_metrics_follow_dispatched_forwards_and_return_to_zero() {
-    interpreter();
     for role in [Role::Plain, Role::Prefill, Role::Decode] {
         for depth in [0, 1] {
             let directory = std::env::temp_dir().join(format!(
@@ -9025,7 +8996,6 @@ fn scheduler_metrics_follow_dispatched_forwards_and_return_to_zero() {
 
 #[test]
 fn scheduler_metrics_count_ready_decode_requests_waiting_for_a_permit() {
-    interpreter();
     let directory = std::env::temp_dir().join(format!("ts-metrics-ready-{}", std::process::id()));
     let wire = Arc::new(Mutex::new(Wire {
         prefill_ranks: 1,
@@ -9079,7 +9049,6 @@ fn scheduler_metrics_count_ready_decode_requests_waiting_for_a_permit() {
 
 #[test]
 fn scheduler_metrics_keep_paused_queues_current_without_a_forward() {
-    interpreter();
     let directory = std::env::temp_dir().join(format!("ts-metrics-paused-{}", std::process::id()));
     let mut script = vec![Vec::new(); 6];
     script[0].push(EngineRequest::Add(Box::new(request(
@@ -9114,7 +9083,6 @@ fn scheduler_metrics_keep_paused_queues_current_without_a_forward() {
 
 #[test]
 fn scheduler_metrics_exclude_dp_idle_padding() {
-    interpreter();
     let directory = std::env::temp_dir().join(format!("ts-metrics-dp-{}", std::process::id()));
     let mut active = vec![Vec::new(); 20];
     active[0].push(EngineRequest::Add(Box::new(request(

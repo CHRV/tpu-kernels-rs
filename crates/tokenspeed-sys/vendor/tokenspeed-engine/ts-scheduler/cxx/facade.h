@@ -31,6 +31,7 @@
 
 namespace ts_scheduler {
 
+struct SchedulerConfig;
 struct RequestSpec;
 struct ForwardEvent;
 struct CacheEvent;
@@ -59,6 +60,8 @@ struct PeerStatsView;
 struct PeerLeaseView;
 struct PeerPageView;
 
+// Local change (no Python): the scheduler is constructed here, not in Python.
+std::unique_ptr<tokenspeed::Scheduler> new_scheduler(const SchedulerConfig& config);
 void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const RequestSpec> specs);
 std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Scheduler& scheduler,
                                                                bool allow_prefill, bool apply_prefill_watermark);

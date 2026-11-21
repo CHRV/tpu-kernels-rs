@@ -23,13 +23,11 @@
 //! one arena (`docs/rfcs/0004-peer-prefix-sharing.md`).
 
 use std::{
-    ffi::CString,
-    sync::{mpsc, Arc, Once},
+    sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
-use pyo3::{prelude::*, types::PyDict};
 use ts_control::peer::{
     geometry::{DeviceField, RankGeometry},
     landing::Timeouts,
@@ -38,7 +36,10 @@ use ts_control::peer::{
     wire::Request,
     Peer, PeerListener, PeerSettings,
 };
-use ts_scheduler::{ForwardEvent, ForwardEventKind, PeerFetchView, RequestSpec, Scheduler};
+use ts_scheduler::{
+    AttnKind, CacheGroupConfig, CacheTransferPolicy, ForwardEvent, ForwardEventKind, PeerConfig,
+    PeerFetchView, RequestSpec, Role, Scheduler, SchedulerConfig,
+};
 
 const PAGE: i32 = 16;
 const PAGE_BYTES: u64 = 64;
@@ -46,63 +47,39 @@ const PAGES: u64 = 64;
 const HOLDER_BASE: u64 = 0;
 const READER_BASE: u64 = 100_000;
 
-fn interpreter() {
-    static START: Once = Once::new();
-    START.call_once(|| {
-        std::env::set_var("PYTHONHOME", env!("TS_CONTROL_TEST_PYTHONHOME"));
-        Python::initialize();
-        Python::attach(|py| {
-            let module = ts_scheduler::python_module(py).unwrap();
-            py.import("sys")
-                .unwrap()
-                .getattr("modules")
-                .unwrap()
-                .set_item("tokenspeed_scheduler.tokenspeed_scheduler_ext", module)
-                .unwrap();
-            let package = concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../../tokenspeed-scheduler/python"
-            );
-            py.import("sys")
-                .unwrap()
-                .getattr("path")
-                .unwrap()
-                .call_method1("insert", (0, package))
-                .unwrap();
-        });
-    });
-}
-
 /// A replica's scheduler in `role` (`Fused` or `P`).
+// Local change (no Python): the configuration upstream set in Python.
 fn scheduler(name: &str, incarnation: u64, role: &str) -> Scheduler {
-    interpreter();
-    Python::attach(|py| {
-        let code = format!(
-            r#"
-import tokenspeed_scheduler as ts
-cfg = ts.SchedulerConfig()
-cfg.role = ts.SchedulerConfig.Role.{role}
-cfg.prefix_granularity = {PAGE}
-cfg.max_scheduled_tokens = 512
-cfg.max_batch_size = 8
-cfg.max_resident_requests = 8
-cfg.num_device_pages = {PAGES}
-cfg.num_snapshot_pages = 1
-cfg.disable_l2_cache = True
-cfg.cache_groups = [ts.CacheGroupConfig(group_id="full_attention", block_granularity={PAGE},
-                                        total_pages={PAGES}, attn_kind=ts.AttnKind.Full,
-                                        transfer_policy=ts.CacheTransferPolicy.FullSuffix)]
-cfg.peer_config = ts.PeerConfig(name="{name}", incarnation={incarnation}, max_leases=8,
-                                soft_pin_us=1_000_000, hard_pin_us=1_000_000,
-                                lookup_timeout_us=1_000_000, min_fetch_tokens={PAGE})
-result = ts.Scheduler(cfg)
-"#
-        );
-        let globals = PyDict::new(py);
-        py.run(&CString::new(code).unwrap(), Some(&globals), None)
-            .unwrap();
-        Scheduler::from_python(&globals.get_item("result").unwrap().unwrap()).unwrap()
-    })
+    let role = match role {
+        "Fused" => Role::Fused,
+        "P" => Role::P,
+        other => panic!("role {other}"),
+    };
+    let pages = PAGES as i32;
+    let mut group = CacheGroupConfig::new("full_attention", PAGE, pages, AttnKind::Full);
+    group.transfer_policy = CacheTransferPolicy::FullSuffix;
+    let cfg = SchedulerConfig {
+        role,
+        prefix_granularity: PAGE,
+        max_scheduled_tokens: 512,
+        max_batch_size: 8,
+        max_resident_requests: 8,
+        num_device_pages: pages,
+        num_snapshot_pages: 1,
+        disable_l2_cache: true,
+        cache_groups: vec![group],
+        peer_config: vec![PeerConfig {
+            name: name.to_owned(),
+            incarnation,
+            max_leases: 8,
+            soft_pin_us: 1_000_000,
+            hard_pin_us: 1_000_000,
+            lookup_timeout_us: 1_000_000,
+            min_fetch_tokens: PAGE,
+        }],
+        ..SchedulerConfig::default()
+    };
+    Scheduler::new(&cfg).unwrap()
 }
 
 fn geometry(base: u64) -> RankGeometry {

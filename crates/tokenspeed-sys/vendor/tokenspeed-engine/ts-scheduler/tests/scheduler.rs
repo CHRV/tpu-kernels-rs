@@ -18,80 +18,55 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! The embedded scheduler against the embedded interpreter: Python builds a
-//! scheduler the way the data plane does, Rust drives it, and a plan crosses
-//! back to Python.
+//! The embedded scheduler built from a Rust `SchedulerConfig`, the way the
+//! data plane configures it, and driven from Rust.
 
-use std::{ffi::CString, sync::Once};
+// Local change (no Python): upstream builds every scheduler by running Python
+// (`ts.SchedulerConfig`, `ts.Scheduler(cfg)`) in an embedded interpreter and
+// hands it to Rust with `Scheduler::from_python`; here the same configurations
+// are written in Rust and built with `Scheduler::new`. Removed or cut:
+// - `only_a_scheduler_object_is_accepted`: checked the Python TypeError of
+//   `Scheduler::from_python`, which no longer exists.
+// - `python_transfer_view` (helper): read a plan's transfer columns through
+//   `ExecutionPlan::into_python`; the asserts comparing it with the Rust view
+//   are dropped from `a_remote_prefill_carries_what_the_data_plane_reads`,
+//   `a_remote_partial_prefix_has_a_live_transfer_destination` and
+//   `a_remote_decode_carries_the_first_token_and_the_prompt_blocks`.
+// - `a_request_runs_from_prefill_to_finish`: its check that Python reads the
+//   same decode batch through `into_python` is dropped.
+// - `python_event_lists_keep_their_payload_after_cache_clear`: kept, its
+//   Python assertions on `drain_kv_events` rewritten on `KvEventBatch`.
 
-use pyo3::{prelude::*, types::PyDict};
 use ts_scheduler::{
-    profile, BlockTableView, CacheEvent, CacheEventKind, CacheOpKind, ForwardEvent,
-    ForwardEventKind, RequestSpec, Scheduler, StorageCancellationView, StorageDoneView,
-    StorageOpKind, StorageRound, StorageTickView, TransferBatchView,
+    profile, AttnKind, CacheEvent, CacheEventKind, CacheGroupConfig, CacheOpKind,
+    CacheTransferPolicy, ForwardEvent, ForwardEventKind, HostWritePolicy, KvEventMedium,
+    RequestSpec, Role, Scheduler, SchedulerConfig, StorageCancellationView, StorageConfig,
+    StorageDoneView, StorageOpKind, StoragePressure, StorageRound, StorageTickView,
 };
 
-/// Start the interpreter once per test process, with the scheduler module
-/// loaded and the repository's `tokenspeed_scheduler` package importable.
-fn interpreter() {
-    static START: Once = Once::new();
-    START.call_once(|| {
-        // The test binary is not in a Python prefix; point at the one the
-        // crate was built against.
-        std::env::set_var("PYTHONHOME", env!("TS_SCHEDULER_TEST_PYTHONHOME"));
-        Python::initialize();
-        Python::attach(|py| {
-            let module = ts_scheduler::python_module(py).unwrap();
-            py.import("sys")
-                .unwrap()
-                .getattr("modules")
-                .unwrap()
-                .set_item("tokenspeed_scheduler.tokenspeed_scheduler_ext", module)
-                .unwrap();
-            let package_dir = concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../../tokenspeed-scheduler/python"
-            );
-            py.import("sys")
-                .unwrap()
-                .getattr("path")
-                .unwrap()
-                .call_method1("insert", (0, package_dir))
-                .unwrap();
-        });
-    });
+// Local change (no Python): upstream's `NEW_SCHEDULER` Python configuration.
+fn new_config() -> SchedulerConfig {
+    SchedulerConfig {
+        prefix_granularity: 16,
+        max_scheduled_tokens: 512,
+        max_batch_size: 8,
+        max_resident_requests: 8,
+        num_device_pages: 64,
+        num_snapshot_pages: 1,
+        cache_groups: vec![CacheGroupConfig::new(
+            "full_attention",
+            16,
+            64,
+            AttnKind::Full,
+        )],
+        ..SchedulerConfig::default()
+    }
 }
 
-/// Run Python `code` and return its global `result`.
-fn run<'py>(py: Python<'py>, code: &str) -> Bound<'py, PyAny> {
-    let globals = PyDict::new(py);
-    py.run(&CString::new(code).unwrap(), Some(&globals), None)
-        .unwrap_or_else(|e| panic!("{e}\n{code}"));
-    globals
-        .get_item("result")
-        .unwrap()
-        .expect("code sets `result`")
+// Local change (no Python): upstream ran `NEW_SCHEDULER` in Python.
+fn new_scheduler() -> Scheduler {
+    Scheduler::new(&new_config()).unwrap()
 }
-
-const NEW_SCHEDULER: &str = r#"
-import tokenspeed_scheduler as ts
-cfg = ts.SchedulerConfig()
-cfg.prefix_granularity = 16
-cfg.max_scheduled_tokens = 512
-cfg.max_batch_size = 8
-cfg.max_resident_requests = 8
-cfg.num_device_pages = 64
-cfg.num_snapshot_pages = 1
-cfg.cache_groups = [
-    ts.CacheGroupConfig(
-        group_id="full_attention",
-        block_granularity=16,
-        total_pages=64,
-        attn_kind=ts.AttnKind.Full,
-    )
-]
-result = ts.Scheduler(cfg)
-"#;
 
 fn spec(request_id: &str, tokens: Vec<i32>) -> RequestSpec {
     RequestSpec {
@@ -108,9 +83,7 @@ fn spec(request_id: &str, tokens: Vec<i32>) -> RequestSpec {
 
 #[test]
 fn submission_errors_return_to_rust_without_inserting_the_batch() {
-    interpreter();
-    let mut scheduler =
-        Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    let mut scheduler = new_scheduler();
     scheduler
         .submit_requests(&[spec("active", vec![1, 2])])
         .unwrap();
@@ -161,14 +134,14 @@ fn event(kind: ForwardEventKind, request_id: &str, tokens: Vec<i32>) -> ForwardE
 
 #[test]
 fn delayed_prefill_drains_its_reservation_and_holds_new_admissions() {
-    interpreter();
-    let code = NEW_SCHEDULER
-        .replace("prefix_granularity = 16", "prefix_granularity = 2")
-        .replace("block_granularity=16", "block_granularity=2")
-        .replace("max_scheduled_tokens = 512", "max_scheduled_tokens = 8")
-        .replace("num_device_pages = 64", "num_device_pages = 32")
-        .replace("total_pages=64", "total_pages=32");
-    let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+    // Local change (no Python): upstream's `NEW_SCHEDULER`, edited in Python.
+    let mut config = new_config();
+    config.prefix_granularity = 2;
+    config.cache_groups[0].block_granularity = 2;
+    config.max_scheduled_tokens = 8;
+    config.num_device_pages = 32;
+    config.cache_groups[0].total_pages = 32;
+    let mut scheduler = Scheduler::new(&config).unwrap();
     let mut queued = spec("queued", vec![100, 101]);
     queued.max_new_tokens = 1;
     scheduler
@@ -222,12 +195,11 @@ fn delayed_prefill_drains_its_reservation_and_holds_new_admissions() {
 
 #[test]
 fn pending_prefill_tokens_use_the_queued_prompts_observed_cache_hit() {
-    interpreter();
-    let code = NEW_SCHEDULER.replace(
-        "max_scheduled_tokens = 512",
-        "max_scheduled_tokens = 64\ncfg.enable_short_prefill_first = True",
-    );
-    let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+    // Local change (no Python): upstream's `NEW_SCHEDULER`, edited in Python.
+    let mut config = new_config();
+    config.max_scheduled_tokens = 64;
+    config.enable_short_prefill_first = true;
+    let mut scheduler = Scheduler::new(&config).unwrap();
     scheduler
         .submit_requests(&[spec("seed", (0..32).collect())])
         .unwrap();
@@ -258,9 +230,7 @@ fn pending_prefill_tokens_use_the_queued_prompts_observed_cache_hit() {
 
 #[test]
 fn a_request_runs_from_prefill_to_finish() {
-    interpreter();
-    let mut scheduler =
-        Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    let mut scheduler = new_scheduler();
 
     scheduler
         .submit_requests(&[spec("r1", (1..=10).collect())])
@@ -295,30 +265,6 @@ fn a_request_runs_from_prefill_to_finish() {
     assert_eq!(scheduler.sizes().decoding, 1);
     assert_eq!(scheduler.sizes().running, 1);
 
-    // The data plane reads the same plan the control thread saw.
-    Python::attach(|py| {
-        let plan = decode.into_python(py).unwrap();
-        let globals = PyDict::new(py);
-        globals.set_item("plan", plan).unwrap();
-        let code = c"batch = plan.forward[0]\n\
-result = (list(batch.request_ids), list(batch.input_lengths), list(batch.request_pool_indices))";
-        py.run(code, Some(&globals), None).unwrap();
-        let seen: (Vec<String>, Vec<i32>, Vec<i32>) = globals
-            .get_item("result")
-            .unwrap()
-            .unwrap()
-            .extract()
-            .unwrap();
-        assert_eq!(
-            seen,
-            (
-                batches[0].request_ids.clone(),
-                batches[0].input_lengths.clone(),
-                batches[0].request_pool_indices.clone()
-            )
-        );
-    });
-
     scheduler
         .advance(&[
             event(ForwardEventKind::ExtendResult, "r1", vec![43]),
@@ -341,9 +287,7 @@ result = (list(batch.request_ids), list(batch.input_lengths), list(batch.request
 
 #[test]
 fn a_recording_sees_the_schedulers_phases_inside_its_calls() {
-    interpreter();
-    let mut scheduler =
-        Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    let mut scheduler = new_scheduler();
 
     profile::start();
     // Other tests share the process: this thread's spans are the marker's.
@@ -436,9 +380,7 @@ fn a_recording_sees_the_schedulers_phases_inside_its_calls() {
 
 #[test]
 fn an_event_the_state_does_not_allow_is_an_error() {
-    interpreter();
-    let mut scheduler =
-        Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    let mut scheduler = new_scheduler();
     scheduler
         .submit_requests(&[spec("r0", vec![1, 2, 3, 4])])
         .unwrap();
@@ -453,27 +395,14 @@ fn an_event_the_state_does_not_allow_is_an_error() {
 }
 
 #[test]
-fn only_a_scheduler_object_is_accepted() {
-    interpreter();
-    Python::attach(|py| {
-        let not_a_scheduler = run(py, "result = object()");
-        let error = Scheduler::from_python(&not_a_scheduler).err().unwrap();
-        assert!(error.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
-    });
-}
-
-#[test]
 fn a_forced_retraction_stores_and_restores_through_cache_events() {
-    interpreter();
-    let code = NEW_SCHEDULER.replace(
-        "result = ts.Scheduler(cfg)",
-        "cfg.num_snapshot_pages = 9\n\
-         cfg.host_group_packing = [1]\n\
-         cfg.max_retracted_requests = 4\n\
-         cfg.debug_force_retraction_interval = 1\n\
-         result = ts.Scheduler(cfg)",
-    );
-    let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+    // Local change (no Python): upstream's `NEW_SCHEDULER`, edited in Python.
+    let mut config = new_config();
+    config.num_snapshot_pages = 9;
+    config.host_group_packing = vec![1];
+    config.max_retracted_requests = 4;
+    config.debug_force_retraction_interval = 1;
+    let mut scheduler = Scheduler::new(&config).unwrap();
     scheduler
         .submit_requests(&[spec("r1", (1..=10).collect())])
         .unwrap();
@@ -537,30 +466,62 @@ fn a_forced_retraction_stores_and_restores_through_cache_events() {
     assert_eq!((sizes.decoding, sizes.retracted), (1, 0));
 }
 
+// Local change (no Python): the positional `ts.StorageConfig(...)` of upstream's
+// configurations, whose last six arguments they all share.
+fn storage_config(
+    max_operations: i32,
+    max_keys_per_operation: i32,
+    max_host_blocks: i32,
+    metadata_entries: i32,
+) -> StorageConfig {
+    StorageConfig {
+        max_operations,
+        max_keys_per_operation,
+        max_host_blocks,
+        metadata_entries,
+        max_prefetch_tokens: 32,
+        min_prefetch_tokens: 1,
+        wait_timeout_us: 1000,
+        ready_timeout_us: 1000,
+        pressure_high: StoragePressure {
+            queued_operations: 8,
+            queued_bytes: 65536,
+            oldest_operation_us: 1000,
+        },
+        pressure_low: StoragePressure {
+            queued_operations: 4,
+            queued_bytes: 32768,
+            oldest_operation_us: 500,
+        },
+    }
+}
+
 /// A small scheduler with the L3 tier and its storage credits.
-const STORAGE_SCHEDULER: &str = r#"
-import tokenspeed_scheduler as ts
-cfg = ts.SchedulerConfig()
-cfg.role = ts.SchedulerConfig.Role.Fused
-cfg.prefix_granularity = 2
-cfg.num_device_pages = 32
-cfg.num_host_pages = 8
-cfg.host_group_packing = [1]
-cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough
-cfg.num_snapshot_pages = 1
-cfg.max_scheduled_tokens = 8
-cfg.max_batch_size = 4
-cfg.max_resident_requests = 4
-cfg.disable_l2_cache = False
-cfg.enable_l3_storage = True
-cfg.storage_config = ts.StorageConfig(
-    8, 8, 4, 4, 32, 1, 1000, 1000,
-    ts.StoragePressure(8, 65536, 1000),
-    ts.StoragePressure(4, 32768, 500),
-)
-cfg.cache_groups = [ts.CacheGroupConfig("full", 2, 32, ts.AttnKind.Full)]
-result = ts.Scheduler(cfg)
-"#;
+// Local change (no Python): upstream's `STORAGE_SCHEDULER` Python configuration.
+fn storage_config_base() -> SchedulerConfig {
+    SchedulerConfig {
+        role: Role::Fused,
+        prefix_granularity: 2,
+        num_device_pages: 32,
+        num_host_pages: 8,
+        host_group_packing: vec![1],
+        host_write_policy: HostWritePolicy::WriteThrough,
+        num_snapshot_pages: 1,
+        max_scheduled_tokens: 8,
+        max_batch_size: 4,
+        max_resident_requests: 4,
+        disable_l2_cache: false,
+        enable_l3_storage: true,
+        storage_config: vec![storage_config(8, 8, 4, 4)],
+        cache_groups: vec![CacheGroupConfig::new("full", 2, 32, AttnKind::Full)],
+        ..SchedulerConfig::default()
+    }
+}
+
+// Local change (no Python): upstream ran `STORAGE_SCHEDULER` in Python.
+fn storage_scheduler() -> Scheduler {
+    Scheduler::new(&storage_config_base()).unwrap()
+}
 
 /// A round head that allows forwards and storage at `now_us`.
 fn tick(now_us: i64) -> StorageRound {
@@ -579,9 +540,7 @@ fn tick(now_us: i64) -> StorageRound {
 
 #[test]
 fn storage_operations_stay_out_of_the_device_cache_ops() {
-    interpreter();
-    let mut scheduler =
-        Python::attach(|py| Scheduler::from_python(&run(py, STORAGE_SCHEDULER)).unwrap());
+    let mut scheduler = storage_scheduler();
     scheduler.advance_head(&tick(1), &[]).unwrap();
     scheduler
         .submit_requests(&[spec("waiting", vec![1, 2, 3, 4])])
@@ -627,9 +586,7 @@ fn storage_operations_stay_out_of_the_device_cache_ops() {
 
 #[test]
 fn a_detached_request_cancels_its_storage_operation() {
-    interpreter();
-    let mut scheduler =
-        Python::attach(|py| Scheduler::from_python(&run(py, STORAGE_SCHEDULER)).unwrap());
+    let mut scheduler = storage_scheduler();
     scheduler.advance_head(&tick(1), &[]).unwrap();
     scheduler
         .submit_requests(&[spec("waiting", vec![1, 2, 3, 4])])
@@ -659,9 +616,7 @@ fn a_detached_request_cancels_its_storage_operation() {
 
 #[test]
 fn retaining_clear_separates_old_tickets_from_current_quarantine() {
-    interpreter();
-    let mut scheduler =
-        Python::attach(|py| Scheduler::from_python(&run(py, STORAGE_SCHEDULER)).unwrap());
+    let mut scheduler = storage_scheduler();
     scheduler.advance_head(&tick(1), &[]).unwrap();
     scheduler
         .submit_requests(&[spec("waiting", vec![1, 2, 3, 4])])
@@ -720,9 +675,7 @@ fn retaining_clear_separates_old_tickets_from_current_quarantine() {
 
 #[test]
 fn ordinary_clear_preparation_allows_a_query_to_drain_without_clearing_early() {
-    interpreter();
-    let mut scheduler =
-        Python::attach(|py| Scheduler::from_python(&run(py, STORAGE_SCHEDULER)).unwrap());
+    let mut scheduler = storage_scheduler();
     scheduler.advance_head(&tick(1), &[]).unwrap();
     scheduler
         .submit_requests(&[spec("waiting", vec![1, 2, 3, 4])])
@@ -756,101 +709,22 @@ fn ordinary_clear_preparation_allows_a_query_to_drain_without_clearing_early() {
 }
 
 /// A small scheduler of `role` whose one group transfers its suffix.
-fn pd_scheduler(role: &str) -> String {
-    NEW_SCHEDULER.replace(
-        "result = ts.Scheduler(cfg)",
-        &format!(
-            "cfg.role = ts.SchedulerConfig.Role.{role}\n\
-             cfg.cache_groups[0].transfer_policy = ts.CacheTransferPolicy.FullSuffix\n\
-             result = ts.Scheduler(cfg)"
-        ),
-    )
+// Local change (no Python): upstream's `pd_scheduler`, a Python configuration.
+fn pd_config(role: Role) -> SchedulerConfig {
+    let mut config = new_config();
+    config.role = role;
+    config.cache_groups[0].transfer_policy = CacheTransferPolicy::FullSuffix;
+    config
 }
 
-/// What the data plane reads off a plan's batch `stream`: its block tables
-/// (padded with -1, as `block_tables_arrays` views them) and transfer
-/// columns, in the shape of [`TransferBatchView`].
-fn python_transfer_view(plan: ts_scheduler::ExecutionPlan, stream: &str) -> TransferBatchView {
-    Python::attach(|py| {
-        let globals = PyDict::new(py);
-        globals
-            .set_item("plan", plan.into_python(py).unwrap())
-            .unwrap();
-        let code = format!(
-            "batch = plan.{stream}\n\
-             tables = batch.block_tables\n\
-             candidates = [list(ids) for ids in batch.spec_candidate_ids]\n\
-             offsets = [0]\n\
-             for ids in candidates:\n    offsets.append(offsets[-1] + len(ids))\n\
-             result = (list(batch.request_ids), list(batch.request_pool_indices),\n\
-                       list(batch.input_lengths), list(batch.prefill_lengths),\n\
-                       list(batch.extend_prefix_lens), [bool(c) for c in batch.state_prefix_cached],\n\
-                       list(batch.decode_input_ids), [i for ids in candidates for i in ids], offsets,\n\
-                       batch.num_extends(),\n\
-                       [(g, len(rows[0]) if rows else 0, [b for row in rows for b in row])\n\
-                        for g, rows in sorted(tables.items())])"
-        );
-        py.run(&CString::new(code).unwrap(), Some(&globals), None)
-            .unwrap();
-        #[allow(clippy::type_complexity)]
-        let (
-            request_ids,
-            request_pool_indices,
-            input_lengths,
-            prefill_lengths,
-            extend_prefix_lens,
-            state_prefix_cached,
-            decode_input_ids,
-            spec_candidate_ids,
-            spec_candidate_offsets,
-            num_extends,
-            tables,
-        ): (
-            Vec<String>,
-            Vec<i32>,
-            Vec<i32>,
-            Vec<i32>,
-            Vec<i32>,
-            Vec<bool>,
-            Vec<i32>,
-            Vec<i32>,
-            Vec<usize>,
-            usize,
-            Vec<(String, usize, Vec<i32>)>,
-        ) = globals
-            .get_item("result")
-            .unwrap()
-            .unwrap()
-            .extract()
-            .unwrap();
-        TransferBatchView {
-            request_ids,
-            request_pool_indices,
-            input_lengths,
-            prefill_lengths,
-            extend_prefix_lens,
-            state_prefix_cached,
-            decode_input_ids,
-            spec_candidate_ids,
-            spec_candidate_offsets,
-            num_extends,
-            block_tables: tables
-                .into_iter()
-                .map(|(group_id, columns, blocks)| BlockTableView {
-                    group_id,
-                    columns,
-                    blocks,
-                })
-                .collect(),
-        }
-    })
+// Local change (no Python): upstream ran `pd_scheduler(role)` in Python.
+fn pd_scheduler(role: Role) -> Scheduler {
+    Scheduler::new(&pd_config(role)).unwrap()
 }
 
 #[test]
 fn a_remote_prefill_carries_what_the_data_plane_reads() {
-    interpreter();
-    let mut scheduler =
-        Python::attach(|py| Scheduler::from_python(&run(py, &pd_scheduler("D"))).unwrap());
+    let mut scheduler = pd_scheduler(Role::D);
     scheduler
         .submit_requests(&[spec("r1", (1..=40).collect())])
         .unwrap();
@@ -880,16 +754,15 @@ fn a_remote_prefill_carries_what_the_data_plane_reads() {
         (sizes.remote_prefilling, sizes.prefilling, sizes.running),
         (1, 1, 0)
     );
-    assert_eq!(python_transfer_view(plan, "remote_prefill"), rows);
 }
 
 #[test]
 fn decode_slot_counts_distinguish_resident_ready_and_draining_work() {
-    interpreter();
-    let code = pd_scheduler("D")
-        .replace("max_batch_size = 8", "max_batch_size = 2")
-        .replace("max_resident_requests = 8", "max_resident_requests = 4");
-    let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+    // Local change (no Python): upstream's `pd_scheduler("D")`, edited in Python.
+    let mut config = pd_config(Role::D);
+    config.max_batch_size = 2;
+    config.max_resident_requests = 4;
+    let mut scheduler = Scheduler::new(&config).unwrap();
     scheduler
         .submit_requests(&[
             spec("a", vec![1, 2]),
@@ -984,10 +857,8 @@ fn decode_slot_counts_distinguish_resident_ready_and_draining_work() {
 
 #[test]
 fn a_remote_partial_prefix_has_a_live_transfer_destination() {
-    interpreter();
     for prefix in [7, 23, 39] {
-        let mut scheduler =
-            Python::attach(|py| Scheduler::from_python(&run(py, &pd_scheduler("D"))).unwrap());
+        let mut scheduler = pd_scheduler(Role::D);
         let mut seed = spec("seed", (1..=prefix).collect());
         seed.max_new_tokens = 1;
         scheduler.submit_requests(&[seed]).unwrap();
@@ -1023,15 +894,12 @@ fn a_remote_partial_prefix_has_a_live_transfer_destination() {
         let tail = (prefix / 16) as usize;
         assert!(blocks[..=tail].iter().all(|&block| block > 0), "{rows:?}");
         assert_ne!(blocks[tail], source, "the peer writes a private tail block");
-        assert_eq!(python_transfer_view(plan, "remote_prefill"), rows);
     }
 }
 
 #[test]
 fn a_remote_decode_carries_the_first_token_and_the_prompt_blocks() {
-    interpreter();
-    let mut scheduler =
-        Python::attach(|py| Scheduler::from_python(&run(py, &pd_scheduler("P"))).unwrap());
+    let mut scheduler = pd_scheduler(Role::P);
     scheduler
         .submit_requests(&[spec("r1", (1..=20).collect())])
         .unwrap();
@@ -1045,7 +913,6 @@ fn a_remote_decode_carries_the_first_token_and_the_prompt_blocks() {
         (forward.num_extends, forward.input_lengths.clone()),
         (1, vec![20])
     );
-    assert_eq!(python_transfer_view(prefill, "forward[0]"), forward);
     scheduler
         .advance(&[ForwardEvent {
             spec_candidate_ids: vec![42, 7, 8],
@@ -1067,14 +934,11 @@ fn a_remote_decode_carries_the_first_token_and_the_prompt_blocks() {
         (vec![42, 7, 8], vec![0, 3])
     );
     assert_eq!(rows.block_tables[0].blocks, forward.block_tables[0].blocks);
-    assert_eq!(python_transfer_view(plan, "remote_decode"), rows);
 }
 
 #[test]
 fn session_demotion_preserves_active_pages_and_reusable_cache() {
-    interpreter();
-    let mut scheduler =
-        Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    let mut scheduler = new_scheduler();
     let mut request = spec("tagged", (1..=40).collect());
     request.session_id = "session-a".into();
     scheduler.submit_requests(&[request]).unwrap();
@@ -1104,9 +968,7 @@ fn session_demotion_preserves_active_pages_and_reusable_cache() {
 
 #[test]
 fn session_demotion_counts_only_newly_aged_idle_pages() {
-    interpreter();
-    let mut scheduler =
-        Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    let mut scheduler = new_scheduler();
     let mut request = spec("tagged", (1..=40).collect());
     request.session_id = "session-a".into();
     scheduler.submit_requests(&[request]).unwrap();
@@ -1126,9 +988,7 @@ fn session_demotion_counts_only_newly_aged_idle_pages() {
 
 #[test]
 fn cache_group_ownership_survives_cut_end_and_keeps_content_matching() {
-    interpreter();
-    let mut scheduler =
-        Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    let mut scheduler = new_scheduler();
     let mut request = spec("cut-one", (1..=40).collect());
     request.session_id = "cut-session".into();
     request.cache_group_id = "teacher-group".into();
@@ -1154,9 +1014,7 @@ fn cache_group_ownership_survives_cut_end_and_keeps_content_matching() {
 
 #[test]
 fn admission_capacity_uses_native_geometry_and_live_slots() {
-    interpreter();
-    let mut scheduler =
-        Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    let mut scheduler = new_scheduler();
     let initial = scheduler.admission_snapshot(8);
     assert_eq!(initial.free_slots, initial.total_slots);
     assert_eq!(initial.available_blocks, initial.total_blocks);
@@ -1177,24 +1035,18 @@ fn admission_capacity_uses_native_geometry_and_live_slots() {
 
 #[test]
 fn shared_prefix_publication_without_storage_is_explicit_and_bounded() {
-    interpreter();
-    Python::attach(|py| {
-        let object = run(py, NEW_SCHEDULER);
-        let scheduler = Scheduler::from_python(&object).unwrap();
-        assert!(!scheduler.shared_prefix_storage_enabled());
-        let result = scheduler.shared_prefix_publication(&[1, 2, 3], 2).unwrap();
-        assert_eq!(result.status, "unsupported");
-        assert_eq!(result.confirmed_prefix_tokens, 0);
-        assert!(scheduler.shared_prefix_publication(&[1, 2, 3], 4).is_err());
-        assert!(scheduler.shared_prefix_publication(&[1, 2, 3], 0).is_err());
-    });
+    let scheduler = new_scheduler();
+    assert!(!scheduler.shared_prefix_storage_enabled());
+    let result = scheduler.shared_prefix_publication(&[1, 2, 3], 2).unwrap();
+    assert_eq!(result.status, "unsupported");
+    assert_eq!(result.confirmed_prefix_tokens, 0);
+    assert!(scheduler.shared_prefix_publication(&[1, 2, 3], 4).is_err());
+    assert!(scheduler.shared_prefix_publication(&[1, 2, 3], 0).is_err());
 }
 
 #[test]
 fn shared_prefix_publication_exposes_pressure_and_flush_epoch() {
-    interpreter();
-    let mut scheduler =
-        Python::attach(|py| Scheduler::from_python(&run(py, STORAGE_SCHEDULER)).unwrap());
+    let mut scheduler = storage_scheduler();
     assert!(scheduler.shared_prefix_storage_enabled());
     let first = scheduler
         .shared_prefix_publication(&[1, 2, 3, 4], 4)
@@ -1238,8 +1090,7 @@ fn shared_prefix_publication_exposes_pressure_and_flush_epoch() {
 
 #[test]
 fn shared_prefix_publication_rejects_in_forward_state_before_waiting() {
-    interpreter();
-    for role in ["P", "Fused"] {
+    for (role, role_kind) in [("P", Role::P), ("Fused", Role::Fused)] {
         for (state_grain, in_forward) in [
             (None, false),
             (None, true),
@@ -1247,18 +1098,26 @@ fn shared_prefix_publication_rejects_in_forward_state_before_waiting() {
             (Some(1), true),
             (Some(4), true),
         ] {
-            let state = state_grain.map_or_else(String::new, |grain| format!(
-                "cfg.cache_groups = [*cfg.cache_groups, ts.CacheGroupConfig('state', 0, 32, ts.AttnKind.State, transfer_policy=ts.CacheTransferPolicy.LatestSnapshot, checkpoint_granularity={grain})]\ncfg.host_group_packing = [1, 1]\n"
-            ));
-            let enabled = if in_forward { "True" } else { "False" };
-            let code = STORAGE_SCHEDULER.replace(
-                "result = ts.Scheduler(cfg)",
-                &format!(
-                    "cfg.role = ts.SchedulerConfig.Role.{role}\ncfg.prefix_granularity = 4\ncfg.num_host_pages = 32\ncfg.storage_config = ts.StorageConfig(8, 64, 16, 64, 32, 1, 1000, 1000, ts.StoragePressure(8, 65536, 1000), ts.StoragePressure(4, 32768, 500))\ncfg.cache_groups = [ts.CacheGroupConfig('full', 2, 32, ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix)]\ncfg.state_checkpoint_in_forward = {enabled}\n{state}result = ts.Scheduler(cfg)"
-                ),
-            );
-            let mut scheduler =
-                Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+            // Local change (no Python): upstream's `STORAGE_SCHEDULER`, edited in Python.
+            let mut config = storage_config_base();
+            config.role = role_kind;
+            config.prefix_granularity = 4;
+            config.num_host_pages = 32;
+            config.storage_config = vec![storage_config(8, 64, 16, 64)];
+            config.cache_groups = vec![CacheGroupConfig {
+                transfer_policy: CacheTransferPolicy::FullSuffix,
+                ..CacheGroupConfig::new("full", 2, 32, AttnKind::Full)
+            }];
+            config.state_checkpoint_in_forward = in_forward;
+            if let Some(grain) = state_grain {
+                config.cache_groups.push(CacheGroupConfig {
+                    transfer_policy: CacheTransferPolicy::LatestSnapshot,
+                    checkpoint_granularity: grain,
+                    ..CacheGroupConfig::new("state", 0, 32, AttnKind::State)
+                });
+                config.host_group_packing = vec![1, 1];
+            }
+            let mut scheduler = Scheduler::new(&config).unwrap();
             let supported = !(state_grain.is_some() && in_forward);
             // A router must detect the incompatible mode before submitting a group.
             assert_eq!(scheduler.shared_prefix_storage_enabled(), supported);
@@ -1294,16 +1153,24 @@ fn shared_prefix_publication_rejects_in_forward_state_before_waiting() {
 
 #[test]
 fn shared_prefix_publication_follows_real_prefill_host_copy_and_put() {
-    interpreter();
     for state_group in [false, true] {
-        let state = if state_group {
-            "cfg.cache_groups = [*cfg.cache_groups, ts.CacheGroupConfig('state', 0, 32, ts.AttnKind.State, transfer_policy=ts.CacheTransferPolicy.LatestSnapshot)]\ncfg.host_group_packing = [1, 1]\n"
-        } else {
-            ""
-        };
-        let code = STORAGE_SCHEDULER.replace("result = ts.Scheduler(cfg)", &format!(
-            "cfg.role = ts.SchedulerConfig.Role.P\ncfg.num_host_pages = 32\ncfg.cache_groups = [ts.CacheGroupConfig('full', 2, 32, ts.AttnKind.Full, transfer_policy=ts.CacheTransferPolicy.FullSuffix)]\ncfg.storage_config = ts.StorageConfig(8, 64, 16, 64, 32, 1, 1000, 1000, ts.StoragePressure(8, 65536, 1000), ts.StoragePressure(4, 32768, 500))\n{state}result = ts.Scheduler(cfg)"));
-        let mut scheduler = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+        // Local change (no Python): upstream's `STORAGE_SCHEDULER`, edited in Python.
+        let mut config = storage_config_base();
+        config.role = Role::P;
+        config.num_host_pages = 32;
+        config.cache_groups = vec![CacheGroupConfig {
+            transfer_policy: CacheTransferPolicy::FullSuffix,
+            ..CacheGroupConfig::new("full", 2, 32, AttnKind::Full)
+        }];
+        config.storage_config = vec![storage_config(8, 64, 16, 64)];
+        if state_group {
+            config.cache_groups.push(CacheGroupConfig {
+                transfer_policy: CacheTransferPolicy::LatestSnapshot,
+                ..CacheGroupConfig::new("state", 0, 32, AttnKind::State)
+            });
+            config.host_group_packing = vec![1, 1];
+        }
+        let mut scheduler = Scheduler::new(&config).unwrap();
         let tokens = vec![1, 2, 3, 4, 5]; // Includes a real partial-page prompt endpoint.
         scheduler.advance_head(&tick(1), &[]).unwrap();
         scheduler
@@ -1414,7 +1281,7 @@ fn shared_prefix_publication_follows_real_prefill_host_copy_and_put() {
 
         // A separate P has no producer-local tail table. The hint discovers
         // the actual unaligned checkpoint through its own Query/GET/load path.
-        let mut consumer = Python::attach(|py| Scheduler::from_python(&run(py, &code)).unwrap());
+        let mut consumer = Scheduler::new(&config).unwrap();
         let mut request = spec("consumer", vec![1, 2, 3, 4, 5, 6, 7]);
         request.shared_prefix_tokens = vec![5];
         consumer.advance_head(&tick(1), &[]).unwrap();
@@ -1536,9 +1403,7 @@ fn shared_prefix_publication_follows_real_prefill_host_copy_and_put() {
 
 #[test]
 fn rejected_forward_conversion_does_not_apply_a_partial_batch() {
-    interpreter();
-    let mut scheduler =
-        Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    let mut scheduler = new_scheduler();
     scheduler
         .submit_requests(&[spec("r", vec![1, 2, 3])])
         .unwrap();
@@ -1561,14 +1426,15 @@ fn rejected_forward_conversion_does_not_apply_a_partial_batch() {
 }
 
 #[test]
+// Local change (no Python): upstream reads the events through the Python
+// scheduler; here through `Scheduler::drain_kv_events`, asserting the same.
 fn python_event_lists_keep_their_payload_after_cache_clear() {
-    interpreter();
-    let code = NEW_SCHEDULER.replace(
-        "result = ts.Scheduler(cfg)",
-        "cfg.enable_kv_cache_events = True\ncfg.disable_l2_cache = True\ncfg.enable_l3_storage = False\nresult = ts.Scheduler(cfg)",
-    );
-    let owner = Python::attach(|py| run(py, &code).unbind());
-    let mut scheduler = Python::attach(|py| Scheduler::from_python(owner.bind(py)).unwrap());
+    // Local change (no Python): upstream's `NEW_SCHEDULER`, edited in Python.
+    let mut config = new_config();
+    config.enable_kv_cache_events = true;
+    config.disable_l2_cache = true;
+    config.enable_l3_storage = false;
+    let mut scheduler = Scheduler::new(&config).unwrap();
     scheduler
         .submit_requests(&[spec("r", (1..=33).collect())])
         .unwrap();
@@ -1580,33 +1446,49 @@ fn python_event_lists_keep_their_payload_after_cache_clear() {
         ])
         .unwrap();
     assert!(!scheduler.next_execution_plan(true, false).needs_device());
-    Python::attach(|py| {
-        let scope = PyDict::new(py);
-        scope.set_item("scheduler", owner.bind(py)).unwrap();
-        py.run(
-            c"events = scheduler.drain_kv_events()\n\
-              assert [e.kind for e in events] == ['BlockStored'] * 3\n\
-              assert [e.medium for e in events] == [None] * 3\n\
-              hashes = [e.block_hashes[0] for e in events]\n\
-              assert [e.parent_block_hash for e in events] == [None, *hashes[:-1]]\n\
-              assert scheduler.clear_cache()\n\
-              removed = scheduler.drain_kv_events()\n\
-              assert [e.kind for e in removed] == ['BlockRemoved'] * 3\n\
-              assert [e.block_hashes[0] for e in removed] == hashes[::-1]\n\
-              assert [t for e in events for t in e.token_ids] == list(range(1, 34))\n\
-              assert [e.block_size for e in events] == [16, 16, 16]",
-            Some(&scope),
-            None,
-        )
-        .unwrap();
-    });
+    let events = scheduler.drain_kv_events();
+    assert_eq!(
+        events.iter().map(|e| e.stored).collect::<Vec<_>>(),
+        [true; 3]
+    );
+    assert!(events.iter().all(|e| e.medium == KvEventMedium::Device));
+    let hashes: Vec<u64> = events.iter().map(|e| e.block_hashes[0]).collect();
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| e.has_parent.then_some(e.parent_block_hash))
+            .collect::<Vec<_>>(),
+        [None, Some(hashes[0]), Some(hashes[1])]
+    );
+    assert!(scheduler.clear_cache());
+    let removed = scheduler.drain_kv_events();
+    assert_eq!(
+        removed.iter().map(|e| e.stored).collect::<Vec<_>>(),
+        [false; 3]
+    );
+    assert_eq!(
+        removed
+            .iter()
+            .map(|e| e.block_hashes[0])
+            .collect::<Vec<_>>(),
+        hashes.iter().rev().copied().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        events
+            .iter()
+            .flat_map(|e| e.token_ids.iter().copied())
+            .collect::<Vec<_>>(),
+        (1..34).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        events.iter().map(|e| e.block_size).collect::<Vec<_>>(),
+        [16, 16, 16]
+    );
 }
 
 #[test]
 fn frozen_rounds_do_not_forward_or_abort_waiting_requests() {
-    interpreter();
-    let mut scheduler =
-        Python::attach(|py| Scheduler::from_python(&run(py, NEW_SCHEDULER)).unwrap());
+    let mut scheduler = new_scheduler();
     scheduler
         .submit_requests(&[spec("paused", vec![1, 2, 3])])
         .unwrap();

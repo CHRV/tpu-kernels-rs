@@ -56,6 +56,119 @@ void record_profile_span(const char* name, std::int64_t begin_ns, std::int64_t e
 
 }  // namespace
 
+// Local change (no Python): what the Python `SchedulerConfig` set, field
+// for field (`bindings/python_module.cpp` upstream).
+std::unique_ptr<tokenspeed::Scheduler> new_scheduler(const SchedulerConfig& config) {
+    tokenspeed::SchedulerConfig out{};
+    out.prefix_granularity = config.prefix_granularity;
+    out.device_allocator.total_pages = config.num_device_pages;
+    out.host_allocator.total_pages = config.num_host_pages;
+    out.snapshot_allocator.total_pages = config.num_snapshot_pages;
+    out.max_retracted_requests = config.max_retracted_requests;
+    out.debug_force_retraction_interval = config.debug_force_retraction_interval;
+    for (const CacheGroupConfig& group : config.cache_groups) {
+        tokenspeed::CacheGroupConfig g{};
+        g.group_id = std::string(group.group_id);
+        g.block_granularity = group.block_granularity;
+        g.total_pages = group.total_pages;
+        g.cache_blocks_per_lcm_block = group.cache_blocks_per_lcm_block;
+        switch (group.attn_kind) {
+            case AttnKind::Full: g.attn_kind = tokenspeed::AttnKind::kFull; break;
+            case AttnKind::SlidingWindow: g.attn_kind = tokenspeed::AttnKind::kSlidingWindow; break;
+            case AttnKind::State: g.attn_kind = tokenspeed::AttnKind::kState; break;
+            default: throw std::invalid_argument("unknown attn_kind");
+        }
+        if (group.sliding_window_tokens != 0) g.sliding_window_tokens = group.sliding_window_tokens;
+        g.sink_tokens = group.sink_tokens;
+        g.replayable = group.replayable;
+        switch (group.transfer_policy) {
+            case CacheTransferPolicy::Unspecified: g.transfer_policy = tokenspeed::CacheTransferPolicy::Unspecified; break;
+            case CacheTransferPolicy::FullSuffix: g.transfer_policy = tokenspeed::CacheTransferPolicy::FullSuffix; break;
+            case CacheTransferPolicy::LatestSnapshot:
+                g.transfer_policy = tokenspeed::CacheTransferPolicy::LatestSnapshot;
+                break;
+            default: throw std::invalid_argument("unknown transfer_policy");
+        }
+        g.shard_count = group.shard_count;
+        g.checkpoint_granularity = group.checkpoint_granularity;
+        out.cache_groups.push_back(std::move(g));
+    }
+    out.host_group_packing.assign(config.host_group_packing.begin(), config.host_group_packing.end());
+    switch (config.host_write_policy) {
+        case HostWritePolicy::Unspecified:
+            out.host_write_policy = tokenspeed::SchedulerConfig::HostWritePolicy::kUnspecified;
+            break;
+        case HostWritePolicy::WriteThrough:
+            out.host_write_policy = tokenspeed::SchedulerConfig::HostWritePolicy::kWriteThrough;
+            break;
+        case HostWritePolicy::WriteBack:
+            out.host_write_policy = tokenspeed::SchedulerConfig::HostWritePolicy::kWriteBack;
+            break;
+        default: throw std::invalid_argument("unknown host_write_policy");
+    }
+    out.max_scheduled_tokens = config.max_scheduled_tokens;
+    out.max_kv_page_num = config.max_kv_page_num;
+    out.max_batch_size = config.max_batch_size;
+    out.max_resident_requests = config.max_resident_requests;
+    out.decode_input_tokens = config.decode_input_tokens;
+    out.overlap_schedule_depth = config.overlap_schedule_depth;
+    out.disable_l2_cache = config.disable_l2_cache;
+    out.enable_l3_storage = config.enable_l3_storage;
+    if (config.storage_config.size() > 1 || config.peer_config.size() > 1 ||
+        config.checkpoint_retention_requests.size() > 1) {
+        throw std::invalid_argument("an optional SchedulerConfig field holds more than one value");
+    }
+    const auto pressure = [](const StoragePressure& p) {
+        return tokenspeed::StoragePressure{p.queued_operations, p.queued_bytes, p.oldest_operation_us};
+    };
+    for (const StorageConfig& storage : config.storage_config) {
+        out.storage_config = tokenspeed::StorageConfig{
+            storage.max_operations,      storage.max_keys_per_operation, storage.max_host_blocks,
+            storage.metadata_entries,    storage.max_prefetch_tokens,    storage.min_prefetch_tokens,
+            storage.wait_timeout_us,     storage.ready_timeout_us,       pressure(storage.pressure_high),
+            pressure(storage.pressure_low),
+        };
+    }
+    for (const PeerConfig& peer : config.peer_config) {
+        out.peer_config = tokenspeed::PeerConfig{
+            std::string(peer.name), peer.incarnation,       peer.max_leases,       peer.soft_pin_us,
+            peer.hard_pin_us,       peer.lookup_timeout_us, peer.min_fetch_tokens,
+        };
+    }
+    out.enable_kv_cache_events = config.enable_kv_cache_events;
+    out.enable_mixed_prefill_decode = config.enable_mixed_prefill_decode;
+    out.prefill_decode_interval = config.prefill_decode_interval;
+    out.prefill_decode_min_interval = config.prefill_decode_min_interval;
+    out.enable_short_prefill_first = config.enable_short_prefill_first;
+    switch (config.role) {
+        case Role::Fused: out.role = tokenspeed::Role::kFused; break;
+        case Role::P: out.role = tokenspeed::Role::kP; break;
+        case Role::D: out.role = tokenspeed::Role::kD; break;
+        default: throw std::invalid_argument("unknown role");
+    }
+    switch (config.decode_allocation_policy) {
+        case DecodeAllocationPolicy::None: break;
+        case DecodeAllocationPolicy::Early:
+            out.decode_allocation_policy = tokenspeed::SchedulerConfig::DecodeAllocationPolicy::kEarly;
+            break;
+        case DecodeAllocationPolicy::Deferred:
+            out.decode_allocation_policy = tokenspeed::SchedulerConfig::DecodeAllocationPolicy::kDeferred;
+            break;
+        default: throw std::invalid_argument("unknown decode_allocation_policy");
+    }
+    out.disable_prefix_cache = config.disable_prefix_cache;
+    out.prefix_replay_tokens = config.prefix_replay_tokens;
+    out.state_checkpoint_in_forward = config.state_checkpoint_in_forward;
+    out.drop_short_prompt_end_checkpoints = config.drop_short_prompt_end_checkpoints;
+    out.demote_superseded_state_checkpoints = config.demote_superseded_state_checkpoints;
+    for (const std::int64_t requests : config.checkpoint_retention_requests) {
+        out.checkpoint_retention_requests = requests;
+    }
+    out.checkpoint_retention_leaf_distance = config.checkpoint_retention_leaf_distance;
+    out.prefill_chunk_yield_tokens = config.prefill_chunk_yield_tokens;
+    return std::make_unique<tokenspeed::Scheduler>(std::move(out));
+}
+
 void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const RequestSpec> specs) {
     std::vector<tokenspeed::RequestSpec> converted;
     {

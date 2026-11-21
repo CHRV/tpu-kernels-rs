@@ -20,13 +20,10 @@
 
 //! Synchronized completion bursts through the real output processor and scheduler.
 //! See benches/README.md for timing boundaries and explicit configuration.
-use pyo3::{prelude::*, types::PyDict};
 use rustix::time::{clock_gettime, ClockId};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::CString,
-    sync::Once,
     time::Instant,
 };
 use ts_control::{
@@ -35,7 +32,9 @@ use ts_control::{
     request::RequestState,
     transport::output_batch,
 };
-use ts_scheduler::{profile, ForwardBatchView, RequestSpec, Scheduler};
+use ts_scheduler::{
+    profile, AttnKind, CacheGroupConfig, ForwardBatchView, RequestSpec, Scheduler, SchedulerConfig,
+};
 use ts_wire::EngineOutput;
 
 #[global_allocator]
@@ -53,75 +52,34 @@ struct Shape {
     profile: bool,
 }
 
-fn interpreter() {
-    static START: Once = Once::new();
-    START.call_once(|| {
-        std::env::set_var("PYTHONHOME", env!("TS_CONTROL_TEST_PYTHONHOME"));
-        Python::initialize();
-        Python::attach(|py| {
-            let module = ts_scheduler::python_module(py).unwrap();
-            py.import("sys")
-                .unwrap()
-                .getattr("modules")
-                .unwrap()
-                .set_item("tokenspeed_scheduler.tokenspeed_scheduler_ext", module)
-                .unwrap();
-            py.import("sys")
-                .unwrap()
-                .getattr("path")
-                .unwrap()
-                .call_method1(
-                    "insert",
-                    (
-                        0,
-                        concat!(
-                            env!("CARGO_MANIFEST_DIR"),
-                            "/../../../tokenspeed-scheduler/python"
-                        ),
-                    ),
-                )
-                .unwrap();
-        });
-    });
-}
-
+// Local change (no Python): the configuration upstream set in Python.
 fn scheduler(s: Shape) -> Scheduler {
-    interpreter();
-    let pages = s.batch * ((s.prompt + s.steps).div_ceil(s.page) + 4) * 2;
-    let code = format!(
-        r#"
-import tokenspeed_scheduler as ts
-cfg = ts.SchedulerConfig()
-cfg.role = ts.SchedulerConfig.Role.Fused
-cfg.prefix_granularity = {page}
-cfg.prefix_replay_tokens = 0
-cfg.max_scheduled_tokens = {tokens}
-cfg.max_batch_size = {batch}
-cfg.max_resident_requests = {batch}
-cfg.num_device_pages = {pages} + 1
-cfg.num_snapshot_pages = 1
-cfg.disable_l2_cache = True
-cfg.enable_l3_storage = False
-cfg.disable_prefix_cache = {disabled}
-cfg.enable_kv_cache_events = {events}
-cfg.overlap_schedule_depth = 0
-cfg.decode_input_tokens = 1
-cfg.cache_groups = [ts.CacheGroupConfig(group_id="full_attention", block_granularity={page},
-    total_pages={pages} + 1, attn_kind=ts.AttnKind.Full)]
-result = ts.Scheduler(cfg)
-"#,
-        page = s.page,
-        tokens = s.batch * s.prompt,
-        batch = s.batch,
-        disabled = if s.prefix_cache { "False" } else { "True" },
-        events = if s.events { "True" } else { "False" }
-    );
-    Python::attach(|py| {
-        let globals = PyDict::new(py);
-        py.run(&CString::new(code).unwrap(), Some(&globals), None)
-            .unwrap();
-        Scheduler::from_python(&globals.get_item("result").unwrap().unwrap()).unwrap()
-    })
+    let pages = (s.batch * ((s.prompt + s.steps).div_ceil(s.page) + 4) * 2) as i32;
+    let page = s.page as i32;
+    let cfg = SchedulerConfig {
+        role: ts_scheduler::Role::Fused,
+        prefix_granularity: page,
+        prefix_replay_tokens: 0,
+        max_scheduled_tokens: (s.batch * s.prompt) as i32,
+        max_batch_size: s.batch as i32,
+        max_resident_requests: s.batch as i32,
+        num_device_pages: pages + 1,
+        num_snapshot_pages: 1,
+        disable_l2_cache: true,
+        enable_l3_storage: false,
+        disable_prefix_cache: !s.prefix_cache,
+        enable_kv_cache_events: s.events,
+        overlap_schedule_depth: 0,
+        decode_input_tokens: 1,
+        cache_groups: vec![CacheGroupConfig::new(
+            "full_attention",
+            page,
+            pages + 1,
+            AttnKind::Full,
+        )],
+        ..SchedulerConfig::default()
+    };
+    Scheduler::new(&cfg).unwrap()
 }
 
 fn requests(s: Shape, prompt: usize, steps: usize) -> Vec<RequestSpec> {

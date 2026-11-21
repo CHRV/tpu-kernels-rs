@@ -62,6 +62,13 @@ fn main() {
         build.file(csrc.join(source));
     }
     build.compile("tokenspeed_scheduler");
+    // For the vendored engine's cxx facade (`ts-scheduler`), which compiles
+    // against the same headers and links this library's core
+    // (`DEP_TOKENSPEED_SCHEDULER_CSRC`, `_SHIMS`).
+    let root = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let root = Path::new(&root);
+    println!("cargo:csrc={}", root.join(csrc).display());
+    println!("cargo:shims={}", root.join("cxx/include").display());
     println!("cargo:rerun-if-changed=cxx");
     println!("cargo:rerun-if-changed=vendor/tokenspeed-scheduler/csrc");
 }

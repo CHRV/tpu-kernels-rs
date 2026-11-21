@@ -1,6 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = [
+    "crates/*",
+    # TokenSpeed's engine crates, vendored (crates/tokenspeed-sys/vendor/README.md).
+    "crates/tokenspeed-sys/vendor/tokenspeed-engine/ts-*",
+]
 
 [workspace.package]
 version = "0.1.0"

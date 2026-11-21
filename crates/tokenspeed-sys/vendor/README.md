@@ -52,3 +52,63 @@ the commit above, and run `cargo test -p tokenspeed-sys -p qwen35-tokenspeed`.
   - the Python scripts: `ts-control/benches/run_*.py` (benchmark drivers) and
     the `tests/fixtures/generate.py` / `pd_planning_capture.py` that wrote
     the fixtures (the fixtures themselves are copied).
+
+## Local changes to the engine crates (removing Python)
+
+Everything else is as fetched.
+
+- Every manifest: upstream's crates inherited their package fields, `bytes`,
+  `thiserror` and lints from the engine's workspace, which is not vendored.
+  They now state them (`version = "0.1.0"`, `edition = "2021"`,
+  `license = "MIT"`, `rust-version = "1.85"`, the repository URL,
+  `bytes = "1"`, `thiserror = "2"`, and the engine workspace's lints:
+  `unsafe_code = "deny"`, `missing_docs = "warn"`, clippy `all = "warn"`);
+  `readme` (the workspace's README) is dropped. `tokenspeed-engine/rustfmt.toml`
+  keeps rustfmt's defaults, which upstream formats with, instead of this
+  workspace's settings.
+- `ts-scheduler`:
+  - `Cargo.toml`: no `pyo3`, `pyo3-build-config`, `cmake` or `abi3`
+    feature; depends on `tokenspeed-sys` for the scheduler core.
+  - `CMakeLists.txt` and `cxx/embed.cc` (nanobind, the Python module, the
+    CMake build of the core) are removed; `build.rs` compiles only the cxx
+    facade, against the headers `tokenspeed-sys` exports
+    (`DEP_TOKENSPEED_SCHEDULER_CSRC`, `_SHIMS`), and the core is linked once,
+    from `tokenspeed-sys`'s library. Choosing this facade rather than
+    `tokenspeed-sys`'s own C interface keeps `ts-control` unchanged: it uses
+    some 60 functions and views of this facade; `tokenspeed-sys` has 8.
+  - `src/lib.rs`: `python_module`, `execute_scheduler_module`,
+    `Scheduler::from_python`, `ExecutionPlan::into_python` and their
+    `extern "C"` functions are removed; `Scheduler` owns its C++ object
+    (`UniquePtr`) instead of borrowing a Python one. New: the shared structs
+    and enums `SchedulerConfig`, `CacheGroupConfig`, `StorageConfig`,
+    `StoragePressure`, `PeerConfig`, `AttnKind`, `CacheTransferPolicy`,
+    `Role`, `HostWritePolicy`, `DecodeAllocationPolicy` (the fields and
+    defaults of the Python `SchedulerConfig` and its parts), `impl Default
+    for SchedulerConfig`, `CacheGroupConfig::new` and `Scheduler::new`.
+    `use tokenspeed_sys as _;` links the core, which no Rust item uses.
+  - `cxx/facade.{h,cc}`: `new_scheduler`, which builds the
+    `tokenspeed::SchedulerConfig` from them as the nanobind module did.
+  - `tests/scheduler.rs`: the schedulers it built in Python are built from
+    `SchedulerConfig`; the tests of the Python bridge itself are removed
+    (listed at the top of the file).
+- `ts-l3`: the `python` feature, its `pyo3` dependency and
+  `Settings::from_python` are removed.
+- `ts-control`:
+  - `build.rs` (it pointed the tests at a Python home) and the `pyo3`
+    dev-dependency are removed; the `rustix` dev-dependency gains the
+    `process` feature.
+  - `tests/{serving,peer,bench,finish_burst}.rs`,
+    `tests/support/finish_event_loop.rs`: the schedulers they configured in
+    Python are configured with `SchedulerConfig`; `serving.rs` lowers the
+    open-file limit with `rustix` instead of Python's `resource`, and reads
+    the Prometheus gauge files (the layout `ts-metrics` writes) in Rust
+    instead of with `prometheus_client`.
+- Not changed, but to know: `ts-grammar`'s build fetches xgrammar 0.2.8's
+  C++ sources (2.7 MB, the SHA-256 its `CMakeLists.txt` pins) from PyPI with
+  CMake, once per clean build; `FETCHCONTENT_SOURCE_DIR_XGRAMMAR` points it at
+  an unpacked copy instead. No Python runs.
+- Built but unused on a TPU host: `ts-pd` (prefill/decode disaggregation
+  over ZeroMQ), `ts-mooncake` (Mooncake's transfer engine and store, loaded
+  with `libloading` only when configured), `ts-l3`. Nothing in these crates
+  is GPU-, CUDA- or NCCL-specific at build time: the GPU paths of TokenSpeed
+  are in its Python data plane, which is not vendored.
