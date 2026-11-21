@@ -12,12 +12,16 @@
 //! [`Runtime::compile_graph`] compiles the whole chain into a
 //! [`CompiledProgram`], which one PJRT execution runs.
 //!
-//! The plugin path comes from `TPU_LIBRARY_PATH`, the variable JAX uses for
-//! the same purpose. Compiled programs can be kept on disk
-//! ([`Runtime::with_compilation_cache`], `TPU_COMPILATION_CACHE_DIR`).
+//! [`Runtime::from_env`] finds the plugin with `tpu-libtpu`:
+//! `TPU_LIBRARY_PATH` (the variable JAX reads), else a release fetched into
+//! the cache by `scripts/libtpu-fetch.sh` (`TPU_LIBTPU_VERSION`, else the
+//! pin of `libtpu.lock`), else a host Python package; it identifies the file
+//! by its sha256 and applies `TPU_LIBTPU_POLICY` before loading it.
+//! Compiled programs can be kept on disk ([`Runtime::with_compilation_cache`],
+//! `TPU_COMPILATION_CACHE_DIR`).
 
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod cache;
 mod validated;
@@ -28,12 +32,14 @@ pub use mosaic_export::ExportOptions;
 use mosaic_export::{ExportError, export};
 pub use tpu_hlo::{Graph, GraphError, Groups, MosaicCall, ReduceOp, Value};
 use tpu_kernel::{Kernel, OperandSpec};
+use tpu_libtpu::{Env, Lock, Probe, Source, Verify};
+pub use tpu_libtpu::{Libtpu, Policy};
 pub use tpu_pjrt::Profiler;
 use tpu_pjrt::{Client, CompileOptions, Device, LoadedExecutable, Plugin};
 use tpu_types::{HostArray, TensorSpec};
 
 /// Environment variable holding the path of `libtpu.so`.
-pub const TPU_LIBRARY_PATH: &str = "TPU_LIBRARY_PATH";
+pub const TPU_LIBRARY_PATH: &str = tpu_libtpu::TPU_LIBRARY_PATH;
 
 /// Environment variable naming a directory where [`Runtime::from_env`] keeps
 /// compiled programs ([`Runtime::with_compilation_cache`]).
@@ -51,9 +57,9 @@ pub enum Error {
     /// A program was put together wrongly.
     #[error(transparent)]
     Graph(#[from] GraphError),
-    /// `TPU_LIBRARY_PATH` is not set.
-    #[error("set {TPU_LIBRARY_PATH} to the path of libtpu.so")]
-    NoLibrary,
+    /// No `libtpu.so` was found, or the policy refuses the one found.
+    #[error(transparent)]
+    Libtpu(#[from] tpu_libtpu::Error),
     /// The host data given to [`CompiledKernel::run`] does not match the
     /// kernel signature.
     #[error("bad kernel arguments: {0}")]
@@ -171,8 +177,8 @@ pub struct Runtime {
     /// The cores arrays are uploaded to and kernels compiled for.
     cores: usize,
     export_options: ExportOptions,
-    /// The plugin's path, used to fingerprint its contents for caching.
-    library: OsString,
+    /// The plugin file and what it is; its sha256 identifies cached programs.
+    libtpu: Libtpu,
     /// Compiler flags in effect when the plugin was loaded.
     libtpu_init_args: Option<OsString>,
     /// Where compiled programs are kept, if anywhere.
@@ -184,11 +190,29 @@ impl Runtime {
     /// Loads the plugin at `libtpu` and selects its devices. They are
     /// numbered in the order PJRT would run one replica on each, which
     /// follows the chips' interconnect (on a v5e-8 it differs from the
-    /// order the client lists them in).
+    /// order the client lists them in). The file is identified and
+    /// `TPU_LIBTPU_POLICY` applied as for [`Runtime::from_env`].
     pub fn new(libtpu: impl AsRef<OsStr>) -> Result<Self> {
-        let library = libtpu.as_ref().to_owned();
+        let env = Env::from_process();
+        let lock = Lock::embedded()?;
+        let path = Path::new(libtpu.as_ref());
+        let libtpu = tpu_libtpu::identify(path, Source::Explicit, lock, Verify::from_env(&env)?)?;
+        Self::load(libtpu, Policy::from_env(&env)?)
+    }
+
+    /// Loads an identified plugin ([`tpu_libtpu::resolve`],
+    /// [`tpu_libtpu::identify`]) if `policy` accepts it, printing its
+    /// warning, if any, on stderr; then checks its PJRT C API by XLA's rule
+    /// ([`tpu_libtpu::check_api`]).
+    pub fn load(libtpu: Libtpu, policy: Policy) -> Result<Self> {
+        let env = Env::from_process();
+        // Before dlopen, which runs the plugin's initializers.
+        if let Some(warning) = policy.check(&libtpu, Lock::embedded()?)? {
+            eprintln!("{warning}");
+        }
         let libtpu_init_args = std::env::var_os("LIBTPU_INIT_ARGS");
-        let plugin = Plugin::load(libtpu)?;
+        let plugin = Plugin::load(&libtpu.path)?;
+        tpu_libtpu::check_api(&libtpu, plugin.api_version(), Plugin::header_version(), &env)?;
         let client = plugin.create_client()?;
         let mut devices = client.addressable_devices()?;
         if devices.is_empty() {
@@ -209,7 +233,7 @@ impl Runtime {
             ids,
             cores: 1,
             export_options: ExportOptions::default(),
-            library,
+            libtpu,
             libtpu_init_args,
             cache: None,
             cache_identity: None,
@@ -219,13 +243,15 @@ impl Runtime {
     /// Keeps every program compiled from now on in `dir`, and loads it from
     /// there instead of compiling it again (in this process or a later one):
     /// a large model's passes take minutes to compile. A program is found by
-    /// a hash of its StableHLO, compile options, plugin contents and hardware.
-    /// If the plugin file or device kinds cannot be read, caching is skipped.
+    /// a hash of its StableHLO, compile options, the plugin's sha256 (the one
+    /// [`Runtime::libtpu`] gives) and hardware. If the device kinds cannot
+    /// be read, caching is skipped.
     pub fn with_compilation_cache(mut self, dir: impl Into<PathBuf>) -> Self {
         self.cache_identity =
             self.devices.iter().map(Device::kind).collect::<Result<Vec<_>, _>>().ok().and_then(
                 |kinds| {
-                    cache::identity(&self.library, &kinds, self.client.plugin().api_version()).ok()
+                    let version = self.client.plugin().api_version();
+                    cache::identity(&self.libtpu.sha256, &kinds, version).ok()
                 },
             );
         self.cache = Some(dir.into());
@@ -272,11 +298,15 @@ impl Runtime {
         Ok(DeviceArray { buffers: vec![buffer], spec: array.spec.clone() })
     }
 
-    /// Like [`Runtime::new`], with the path taken from `TPU_LIBRARY_PATH`,
-    /// and a compilation cache in `TPU_COMPILATION_CACHE_DIR` if it is set.
+    /// Like [`Runtime::new`], with the plugin found by
+    /// [`tpu_libtpu::resolve`] (`TPU_LIBRARY_PATH`, `TPU_LIBTPU_VERSION` or
+    /// the pin in the cache, a host Python package) and `TPU_LIBTPU_POLICY`
+    /// applied, and a compilation cache in `TPU_COMPILATION_CACHE_DIR` if it
+    /// is set.
     pub fn from_env() -> Result<Self> {
-        let path = std::env::var_os(TPU_LIBRARY_PATH).ok_or(Error::NoLibrary)?;
-        let runtime = Self::new(path)?;
+        let probe = Probe::from_env();
+        let libtpu = tpu_libtpu::resolve(&probe, Lock::embedded()?)?;
+        let runtime = Self::load(libtpu, Policy::from_env(&probe.env)?)?;
         Ok(match std::env::var_os(TPU_COMPILATION_CACHE_DIR) {
             Some(dir) => runtime.with_compilation_cache(dir),
             None => runtime,
@@ -292,6 +322,11 @@ impl Runtime {
     /// The Mosaic version kernels are exported with.
     pub fn export_options(&self) -> ExportOptions {
         self.export_options
+    }
+
+    /// The plugin file and what it is.
+    pub fn libtpu(&self) -> &Libtpu {
+        &self.libtpu
     }
 
     /// The loaded plugin.
@@ -494,12 +529,7 @@ impl Runtime {
         };
         let encoded = options.encode();
         let flags = self.libtpu_init_args.as_deref().unwrap_or(OsStr::new(""));
-        let key = cache::key(&[
-            &identity.to_le_bytes(),
-            stablehlo.as_bytes(),
-            &encoded,
-            flags.as_encoded_bytes(),
-        ]);
+        let key = cache::program_key(identity, stablehlo, &encoded, flags.as_encoded_bytes());
         let path = dir.join(format!("{key:032x}.pjrt"));
         if let Ok(bytes) = std::fs::read(&path)
             && let Ok(executable) = self.client.deserialize(&bytes)

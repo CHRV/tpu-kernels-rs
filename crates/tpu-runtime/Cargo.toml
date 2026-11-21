@@ -12,6 +12,7 @@ mosaic-export.workspace = true
 thiserror.workspace = true
 tpu-hlo.workspace = true
 tpu-kernel.workspace = true
+tpu-libtpu.workspace = true
 tpu-pjrt.workspace = true
 tpu-types.workspace = true
 
