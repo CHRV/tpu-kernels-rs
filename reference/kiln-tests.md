@@ -37,7 +37,7 @@ table lists the tests added after `4b2709094`.
 | ScalarMismatchedTypes, DType*, TypeHelpers, ConstructsShapes | n/a | C++ API surface; type checks are in `tests/errors.rs` |
 | DTypeInTileAndScalarOps, UnsignedAndSignedCasts | covered | `casts`, `narrow_casts`, `neg_inf` |
 | DynamicMemrefSliceSizesAndAll / e2e DynamicMemrefSliceSizesAndScopedDma | covered, with a libtpu limit | `dynamic_dma`, `dynamic_swap` (see AGENTS.md: static tiles at dynamic offsets) |
-| DynamicShapeSliceAndAlloca... / HbmAndSemaphore... / DmaValidation... | covered where meaningful | `errors.rs` (priority, grid rank, bounds, dynamic operands, steps) |
+| DynamicShapeSliceAndAlloca... / HbmAndSemaphore... / DmaValidation... | covered where meaningful | `errors.rs` (priority, grid rank, bounds, dynamic operands, steps); upstream split `HbmAndSemaphoreValidationErrors` into the validation tests of the second table (9f62e55a6) |
 | SemaphoreAndBarrierOperations | covered | `semaphores`, `remote_copy`, `DmaSemaphoreGrid` / `SemaphoreGrid` |
 | DmaOperations | covered | local, remote, priority (`dma_options`); remote by `core_id` not applicable (one core) |
 | UnboundedDynamicDma / e2e DynamicHbmTiledLoopWithDma | covered | `dynamic_scale` (3 row counts) |
@@ -57,8 +57,8 @@ Added upstream after `4b2709094` (2026-10-30 to 2026-11-21):
 | EmitPipelineContraction (73a0c4eb0) | covered | `PipelineOperand::block_index`, `PipelineBlock { vmem, index, is_first_step, is_last_step }` (`kiln_ports.rs`: five `i32` carries, one block index per step, the yield order); every DMA, wait and access followed by the memory and initialization checks for blocks in order, reversed, uneven, of one block, beside an output of a block per step and from negative and positive `begin` (`kiln_ports.rs`); typed: `Piped::block_index`, `tpu_kiln::PipelineBlock` (`tpu-kiln/tests/streams.rs`, the same Mosaic as raw) |
 | e2e PipelinedBlockPairSums, PipelinedBlocksInAnyOrder (73a0c4eb0) | covered, TPU run pending | `examples/pipelined_blocks_any_order` (pairs, reversed pairs, uneven blocks; 1 and 3 pairs) |
 | torch_tpu `matmul.cc` (46d1e1deb, a Kiln kernel, not a test) | covered, TPU run pending | `examples/pipelined_matmul_acc`: `bf16` `[256, 512] @ [512, 384]` in 128-blocks, the `k` steps of an output block accumulated in its slot; checked by `checked_initialization` at build time |
-| EmitPipelineMultiSlotInput, EmitPipelineRejectsInvalidNumSlots (d22dc96a2) | covered | `PipelineOperand::num_slots` (inputs; outputs keep 2, fewer than 2 is a `KernelError`), `Piped::num_slots` in tpu-kiln (`kiln_ports.rs`, `streams.rs`); 3 and 4 slots with 1, 2, 3, 4 and 7 steps, mixed 2, 3 and 4 slots from `begin` 1 and -3, with and without a block index, pass the memory and initialization checks (`kiln_ports.rs`) |
-| e2e PipelinedMultiSlotInput, PipelinedMixedSlots1dWithNonZeroBegin (d22dc96a2) | covered, TPU run pending | `examples/pipelined_multi_slot` (`--slots 4` for four), `examples/pipelined_mixed_slots` |
+| EmitPipelineMultiSlotInput, EmitPipelineRejectsInvalidNumSlots (d22dc96a2) | covered | `PipelineOperand::num_slots` (inputs; outputs keep 2, fewer than 2 is a `KernelError`), `Piped::num_slots` in tpu-kiln (`kiln_ports.rs`, `streams.rs`); 3 and 4 slots with 1, 2, 3, 4 and 7 steps, mixed 2, 3 and 4 slots from `begin` 1 and -3, and from a run-time `begin` of -2, with and without a block index, pass the memory and initialization checks (`kiln_ports.rs`) |
+| e2e PipelinedMultiSlotInput, PipelinedMixedSlots1dWithNonZeroBegin (d22dc96a2) | covered, TPU run pending | `examples/pipelined_multi_slot` (`--slots 4` for four), `examples/pipelined_mixed_slots` (`begin` a run-time 1, as upstream) |
 | EmitPipelineWithSqueezedDim, EmitPipelineWithSqueezedOutputDim, EmitPipelineRejectsSqueezedMinorDims, e2e PipelinedSumOfSqueezedSlices, PipelinedSqueezedInputOutputStreaming (216b47a32) | not covered | squeezed block dimensions (`pl.squeezed`) |
 | ScalesTheSecondMinorDimByTheBitwidthRatio (10 cases), UntypedRefBitcastPreservesMemorySpace, RejectsInvalidShapesAndDTypes, e2e BitcastU8RowsToI32Words (41b084a5c) | not covered | `tpu.memref_bitcast` is not in `mosaic-ir`; it needs the op, a Pallas golden and an example |
 | e2e EqualityOfBoolMasks, InequalityOfBoolMasks (db208e9fd) | IR only, TPU run pending | `mask_eq` = `mask_not(mask_xor)`, `mask_ne` = `mask_xor`, as Kiln lowers them (no `arith.cmpi` on `i1` vectors); built in `kiln_ports.rs`, Mosaic accepted by `check.py`; no example runs them yet, and tpu-kiln has no `==` / `!=` of `Mask` tiles yet |
@@ -71,7 +71,7 @@ Added upstream after `4b2709094` (2026-10-30 to 2026-11-21):
 | SemaphoreArrayIndexingIsValidated | covered | wrong index count or a constant index out of range: `KernelError::Index` (`kiln_ports.rs`) |
 | SmemLoadAndStoreRequire0dRefs | covered, Rust form | `smem_load` / `smem_store` take one index per dimension, checked (`kiln_ports.rs`) |
 | SemaphoreAllocationRequiresStaticPositiveShape, SemaphoreSignalAndWaitAreValidated | not covered | `ScratchSpec::DmaSemaphores(0)`, an empty `SemaphoreGrid` and a `signal` of 0 are not rejected here; a DMA semaphore cannot be signalled (types) and amounts are `i32` (types) |
-| RewrapHandleWithMismatchedTypeFails, DTypePropertiesTest | n/a | C++ handle and `DType` API |
+| RewrapHandleWithMismatchedTypeFails | n/a | C++ handle API |
 
 Kiln's 9f62e55a6, e7c97ad21, ae1996edd, f735d6ce8, 750668025, 4c6745694 and
 2f4208ea2 (refs typed by memory space, `ValueHandle`, errors returned instead

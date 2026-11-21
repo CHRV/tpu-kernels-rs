@@ -27,8 +27,8 @@ use crate::values::{
     private,
 };
 
-/// Pipelined operands have two slots: the body works on one while the other
-/// is being copied.
+/// Pipelined operands have two slots by default, and outputs always: the
+/// body works on one while the other is being copied.
 const SLOTS: i32 = 2;
 
 /// The part of an HBM operand one pipeline block covers (Kiln's
@@ -318,16 +318,18 @@ impl OutputState {
 
 impl KernelBuilder<'_> {
     /// Software-pipelines a loop over the steps `begin..end` that streams
-    /// HBM operands through double-buffered VMEM blocks (Kiln's
-    /// `EmitPipeline`): while `body` works on step `s`, the input copies of
-    /// step `s + 1` and the copy out of the previous output block may be in
-    /// flight. `begin` may be negative.
+    /// HBM operands through buffered VMEM blocks (Kiln's `EmitPipeline`):
+    /// while `body` works on step `s`, the input copies of the next
+    /// `num_slots - 1` steps (step `s + 1` with the default two slots) and the
+    /// copy out of the previous output block may be in flight. `begin` may be
+    /// negative.
     ///
-    /// The VMEM blocks (two per operand) and their DMA semaphores are
-    /// allocated in a `tpu.region` that lives for the pipeline; every copy has
-    /// finished when this returns. `body` gets the step and the blocks of
-    /// the step ([`PipelineStep`]); as in [`Self::fori_loop`], DMAs it starts
-    /// must be waited for within the step. Slots alternate from `begin`.
+    /// The VMEM blocks (`num_slots` per input, two per output) and their DMA
+    /// semaphores are allocated in a `tpu.region` that lives for the pipeline;
+    /// every copy has finished when this returns. `body` gets the step and the
+    /// blocks of the step ([`PipelineStep`]); as in [`Self::fori_loop`], DMAs
+    /// it starts must be waited for within the step. Slots are used in turn
+    /// from `begin`.
     ///
     /// An output without a block index has a block per step: its slot is
     /// reused two steps later, so the copy out of step `s - 2` is waited for

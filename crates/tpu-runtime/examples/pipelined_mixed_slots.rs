@@ -1,5 +1,5 @@
-//! Inputs of two and three VMEM slots in one pipeline that starts at step 1
-//! (Kiln's e2e `PipelinedMixedSlots1dWithNonZeroBegin`): `out = a + 2 b`
+//! Inputs of two and three VMEM slots in one pipeline that starts at step 1,
+//! a run-time value (Kiln's e2e `PipelinedMixedSlots1dWithNonZeroBegin`): `out = a + 2 b`
 //! over the 128-element chunks of two vectors but the first, the output's
 //! block of step `s` being `s - 1` (`PipelineOperand::block_index`). Each
 //! slot count has its own prefetch guard, and 1-D slots sit side by side in
@@ -40,13 +40,16 @@ fn build_kernel() -> Result<Kernel, KernelError> {
             let (a, b, out) = (args.hbm_input(0)?, args.hbm_input(1)?, args.hbm_output(0)?);
             let n = k.dim(&a.at([]), 0)?;
             let end = k.idiv(n, CHUNK as i32);
+            // A value of the kernel, as Kiln's `I32(1)`: the slots are then
+            // `(step - begin) % n` for both slot counts.
+            let begin = k.constant(BEGIN);
             let inputs = [
                 PipelineOperand::new(a, [CHUNK], chunk).num_slots(2),
                 PipelineOperand::new(b, [CHUNK], chunk).num_slots(3),
             ];
             let output = PipelineOperand::new(out, [CHUNK], chunk)
-                .block_index(|k, step| Ok(k.isub(step, BEGIN)));
-            k.emit_pipeline(BEGIN, end, &inputs, &[output], |k, step| {
+                .block_index(move |k, step| Ok(k.isub(step, begin)));
+            k.emit_pipeline(begin, end, &inputs, &[output], |k, step| {
                 let (x, y) = (k.load(&step.inputs[0])?, k.load(&step.inputs[1])?);
                 let two = k.splat(2.0, y)?;
                 let y = k.mul(y, two)?;

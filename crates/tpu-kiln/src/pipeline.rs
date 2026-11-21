@@ -1,4 +1,5 @@
-//! `emit_pipeline`: HBM operands streamed through double-buffered VMEM blocks.
+//! `emit_pipeline`: HBM operands streamed through buffered VMEM blocks (two slots, or more for
+//! an input given [`Piped::num_slots`]).
 
 use std::marker::PhantomData;
 use std::ops::Deref;
@@ -107,7 +108,7 @@ impl<'a, 'c, const E: usize, K: Data> Deref for PipelineBlock<'a, 'c, E, K> {
 
 impl<'c> Kx<'c> {
     /// Runs `body(step, inputs, outputs)` for the steps `begin..end`, the inputs' blocks filled
-    /// by the DMA of the step before, the outputs' blocks copied to HBM after the last step of
+    /// by DMAs started at earlier steps, the outputs' blocks copied to HBM after the last step of
     /// each (`emit_pipeline`). `inputs` and `outputs` are the blocks of the step, in the order
     /// of the operands.
     #[track_caller]

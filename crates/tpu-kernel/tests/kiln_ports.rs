@@ -1283,6 +1283,55 @@ fn checked_multi_slot(
     })
 }
 
+/// A pipeline from a `begin` known only as a value of the kernel (here -2):
+/// slots are `(step - begin) % n`, never negative, for an input of two and
+/// one of three slots, an output of a block per step and one with a block
+/// index, under the memory and initialization checks.
+#[test]
+fn a_run_time_negative_begin_passes_the_memory_checks() {
+    const STEPS: i64 = 5;
+    let vector = spec::f32([STEPS * BLOCK]);
+    let kernel = Kernel::builder("run_time_begin")
+        .checked_initialization()
+        .input(OperandSpec::hbm(vector.clone()))
+        .input(OperandSpec::hbm(vector.clone()))
+        .output(OperandSpec::hbm(vector.clone()))
+        .output(OperandSpec::hbm(vector))
+        .build(|k, args| {
+            let begin = k.constant(-2);
+            let end = k.iadd(begin, STEPS as i32);
+            let chunk = |k: &mut KernelBuilder<'_>, block: Scalar| {
+                let first = k.imul(block, BLOCK as i32);
+                let first = k.multiple_of(first, BLOCK as i32);
+                Ok(BlockRegion::new(vec![first.into()], vec![ScalarArg::Const(BLOCK as i32)]))
+            };
+            let from_begin = move |k: &mut KernelBuilder<'_>, step: Scalar| {
+                let block = k.isub(step, begin);
+                chunk(k, block)
+            };
+            let inputs = [
+                PipelineOperand::new(args.hbm_input(0)?, [BLOCK], from_begin),
+                PipelineOperand::new(args.hbm_input(1)?, [BLOCK], from_begin).num_slots(3),
+            ];
+            let outputs = [
+                PipelineOperand::new(args.hbm_output(0)?, [BLOCK], from_begin),
+                PipelineOperand::new(args.hbm_output(1)?, [BLOCK], chunk)
+                    .block_index(move |k, step| Ok(k.isub(step, begin))),
+            ];
+            k.emit_pipeline(begin, end, &inputs, &outputs, |k, step| {
+                let (x, y) = (k.load(&step.inputs[0])?, k.load(&step.inputs[1])?);
+                let sum = k.add(x, y)?;
+                k.store(&step.outputs[0], sum)?;
+                k.store(&step.outputs[1], sum)
+            })
+        })
+        .unwrap();
+    // Every slot of the step, `(step - begin) % n`.
+    let names = op_names(&kernel);
+    let body = names.iter().position(|n| n == "scf.for").unwrap();
+    assert!(count(&names[body..], "arith.subi") >= count(&names[body..], "arith.remsi"));
+}
+
 /// Kiln's e2e `PipelinedMultiSlotInput` and
 /// `PipelinedMixedSlots1dWithNonZeroBegin`, under the memory checks: no slot
 /// is read while a copy into it runs, and every copy is waited for.
