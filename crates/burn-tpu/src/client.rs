@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use burn_backend::{DType, DTypeUsage, DTypeUsageSet, ExecutionError, Shape, TensorData};
+use burn_backend::{DType, DTypeUsageSet, ExecutionError, Shape, TensorData};
 use burn_ir::{GraphBindings, GraphId, OperationIr, TensorId, TensorIr, TensorStatus};
 use burn_router::{Graph, MultiBackendBridge, RouterChannel, RouterClient, RouterTensor};
 use burn_std::future::DynFut;
@@ -33,7 +33,7 @@ fn log_state(state: &State) {
         state.pending.len(),
         state.stored.len(),
         state.dead.len(),
-        state.aliases.len(),
+        state.views.len(),
         state.graphs.len(),
         state.failed.len(),
         cache.entries,
@@ -136,7 +136,7 @@ pub(crate) struct State {
     /// it has run ([`crate::schedule`]).
     pub(crate) dead: HashSet<TensorId>,
     /// Tensors that stand for others (fusion aliases).
-    pub(crate) aliases: HashMap<TensorId, TensorId>,
+    pub(crate) views: Views,
     /// Graphs registered by `register_and_execute_graph`.
     graphs: HashMap<GraphId, Graph>,
     /// Where the keys of random operations come from.
@@ -145,11 +145,67 @@ pub(crate) struct State {
 
 impl State {
     /// The tensor `id` stands for.
-    pub(crate) fn resolve(&self, mut id: TensorId) -> TensorId {
-        while let Some(&source) = self.aliases.get(&id) {
-            id = source;
+    pub(crate) fn resolve(&self, id: TensorId) -> TensorId {
+        self.views.resolve(id)
+    }
+}
+
+/// Handles that stand for the value of another tensor, their source: the
+/// aliases `burn-fusion` makes when a tensor crosses streams
+/// (`RouterClient::register_alias`). Each handle dies on its own (a drop, a
+/// `ReadWrite` read), and the source's value lives until the source and all
+/// its aliases are dead, as Burn's other backends share a buffer between
+/// handles.
+#[derive(Debug, Default)]
+pub(crate) struct Views {
+    /// The source of each live alias (never an alias itself).
+    sources: HashMap<TensorId, TensorId>,
+    /// How many live aliases each source has.
+    counts: HashMap<TensorId, usize>,
+    /// Sources whose own handle is dead, kept for their aliases.
+    released: HashSet<TensorId>,
+}
+
+impl Views {
+    /// The tensor whose value `id` has: its source, or itself.
+    pub(crate) fn resolve(&self, id: TensorId) -> TensorId {
+        self.sources.get(&id).copied().unwrap_or(id)
+    }
+
+    /// Makes `alias` a handle of the value of `source` (or of what `source`
+    /// stands for).
+    fn add(&mut self, alias: TensorId, source: TensorId) {
+        let source = self.resolve(source);
+        if alias == source || self.sources.contains_key(&alias) {
+            return;
         }
-        id
+        self.sources.insert(alias, source);
+        *self.counts.entry(source).or_default() += 1;
+    }
+
+    /// Forgets the handle `id`, whose last use has run (no waiting operation
+    /// reads it): the tensor whose value can be freed, if `id` was the last
+    /// handle of that value.
+    pub(crate) fn release(&mut self, id: TensorId) -> Option<TensorId> {
+        let Some(source) = self.sources.remove(&id) else {
+            if self.counts.contains_key(&id) {
+                self.released.insert(id);
+                return None;
+            }
+            return Some(id);
+        };
+        let count = self.counts.entry(source).or_default();
+        *count = count.saturating_sub(1);
+        if *count > 0 {
+            return None;
+        }
+        self.counts.remove(&source);
+        self.released.remove(&source).then_some(source)
+    }
+
+    /// How many aliases are alive.
+    pub(crate) fn len(&self) -> usize {
+        self.sources.len()
     }
 }
 
@@ -220,10 +276,11 @@ impl TpuClient {
             }
         });
         // A read that consumes the tensor (`ReadWrite`: `into_data`) is its
-        // last use, which no `Drop` follows.
+        // last use, which no `Drop` follows. It ends this handle only, not
+        // the others of the value (`Views`).
         if tensor.status == TensorStatus::ReadWrite {
             let mut state = lock(&self.inner.state);
-            state.dead.insert(id);
+            state.dead.insert(tensor.id);
             let freeable = trace::freeable(&mut state);
             trace::free(&mut state, self.engine()?.as_ref(), freeable);
         }
@@ -277,10 +334,7 @@ impl RouterClient for TpuClient {
     }
 
     fn dtype_usage(&self, dtype: DType) -> DTypeUsageSet {
-        match dtype::element(dtype) {
-            Ok(_) => DTypeUsage::general(),
-            Err(_) => DTypeUsageSet::empty(),
-        }
+        dtype::usage(dtype)
     }
 
     fn register_and_execute_graph(
@@ -306,10 +360,41 @@ impl RouterClient for TpuClient {
     }
 
     fn register_alias(&self, new_id: TensorId, src_id: TensorId) {
-        let mut state = lock(&self.inner.state);
-        let source = state.resolve(src_id);
-        if source != new_id {
-            state.aliases.insert(new_id, source);
+        lock(&self.inner.state).views.add(new_id, src_id);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use burn_backend::ops::FloatTensorOps;
+    use burn_backend::{Backend, TensorData, TensorMetadata};
+    use burn_router::{RouterClient, RouterTensor};
+
+    use crate::{Tpu, TpuDevice, lock};
+
+    #[test]
+    fn the_last_handle_of_a_value_frees_it_and_forgets_the_others() {
+        // A number no other test takes: a device's client is shared.
+        let device = TpuDevice::Check(103);
+        let x = Tpu::float_from_data(TensorData::from([1.0f32, 2.0]), &device);
+        let client = x.client.clone();
+        let (source, view) = (x.id(), client.create_empty_handle());
+        client.register_alias(view, source);
+        let view = RouterTensor::new(view, x.shape(), x.dtype(), client.clone());
+        drop(x);
+        Tpu::sync(&device).expect("sync");
+        {
+            let state = lock(&client.inner.state);
+            assert!(state.stored.contains_key(&source), "the other handle keeps the value");
+            assert_eq!(state.views.len(), 1);
         }
+        drop(view);
+        Tpu::sync(&device).expect("sync");
+        let state = lock(&client.inner.state);
+        assert!(!state.stored.contains_key(&source), "freed with its last handle");
+        assert_eq!(state.views.len(), 0);
+        assert!(state.views.counts.is_empty() && state.views.released.is_empty());
+        assert!(state.dead.is_empty());
     }
 }

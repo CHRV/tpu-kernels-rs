@@ -47,11 +47,14 @@ impl Pending {
 /// order, as in Burn's other backends: those of `stream` all, those of
 /// another stream up to the last one that a target or an operation run
 /// depends on (a stream's prefix, as `burn-fusion` drains the stream that
-/// produced a tensor another stream reads).
+/// produced a tensor another stream reads). An operation depends on the
+/// tensors its inputs stand for (`resolve`: the source of an alias);
+/// `targets` are such tensors already.
 pub(crate) fn split(
     pending: Vec<Pending>,
     targets: &[TensorId],
     stream: u64,
+    resolve: impl Fn(TensorId) -> TensorId,
 ) -> (Vec<Pending>, Vec<Pending>) {
     // The last position each stream runs to, inclusive.
     let mut until: HashMap<u64, usize> = HashMap::new();
@@ -66,7 +69,7 @@ pub(crate) fn split(
             .iter()
             .enumerate()
             .filter(|&(index, entry)| runs(&until, index, entry))
-            .flat_map(|(_, entry)| entry.op.inputs().map(|t| t.id))
+            .flat_map(|(_, entry)| entry.op.inputs().map(|t| resolve(t.id)))
             .chain(targets.iter().copied())
             .collect();
         let mut grew = false;
@@ -89,8 +92,12 @@ pub(crate) fn split(
 
 /// The operations of `pending` in canonical order: among the operations
 /// whose inputs are computed, the first one of the stream with the smallest
-/// number, again and again.
-pub(crate) fn canonical(pending: Vec<Pending>) -> Result<Vec<OperationIr>, Vec<Pending>> {
+/// number, again and again. An input depends on the operation that computes
+/// what it stands for (`resolve`: the source of an alias).
+pub(crate) fn canonical(
+    pending: Vec<Pending>,
+    resolve: impl Fn(TensorId) -> TensorId,
+) -> Result<Vec<OperationIr>, Vec<Pending>> {
     let producers: HashMap<TensorId, usize> = pending
         .iter()
         .enumerate()
@@ -104,7 +111,7 @@ pub(crate) fn canonical(pending: Vec<Pending>) -> Result<Vec<OperationIr>, Vec<P
         let mut sources: HashSet<usize> = entry
             .op
             .inputs()
-            .filter_map(|t| producers.get(&t.id).copied())
+            .filter_map(|t| producers.get(&resolve(t.id)).copied())
             .filter(|&source| source != index)
             .collect();
         // Data dependencies alone do not preserve a stream's order: a later
@@ -170,8 +177,9 @@ mod tests {
     #[test]
     fn later_independent_operation_does_not_pass_waiting_stream_predecessor() {
         // Stream 1's first op needs stream 2. Its second op is independent.
-        let ordered = super::canonical(vec![unary(2, 10, 11), unary(1, 11, 12), unary(1, 20, 21)])
-            .expect("acyclic");
+        let ordered =
+            super::canonical(vec![unary(2, 10, 11), unary(1, 11, 12), unary(1, 20, 21)], |id| id)
+                .expect("acyclic");
         let outputs: Vec<_> =
             ordered.iter().flat_map(|op| op.outputs().map(|t| t.id.value())).collect();
         assert_eq!(outputs, [11, 12, 21]);
@@ -180,7 +188,7 @@ mod tests {
     #[test]
     fn cycle_is_reported_without_discarding_operations() {
         let pending = vec![unary(1, 11, 12), unary(1, 10, 11)];
-        assert_eq!(super::canonical(pending).expect_err("cycle").len(), 2);
+        assert_eq!(super::canonical(pending, |id| id).expect_err("cycle").len(), 2);
     }
 
     /// The output of a read, which is ready at once.
