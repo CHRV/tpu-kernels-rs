@@ -16,6 +16,7 @@ use crate::kernels::{self, CACHE_BLOCK, CONV_TAPS, DELTA_CHUNK, DELTA_HEAD_DIM, 
 use crate::loader::{Loader, Part};
 use crate::passes::{self, Calls, Memory, Pass, PassModel};
 use crate::sampling::Sampling;
+use crate::speculative::{self, Limits, Speculated, Verifier};
 use crate::split::{CoreSum, Split};
 use crate::vision::{ImageEmbedding, VisionTower};
 use crate::weights::{Layer, Weights, weight_specs};
@@ -623,16 +624,9 @@ impl Model {
         })
     }
 
-    /// [`Self::generate`] with greedy speculative decoding.
-    ///
-    /// The model has read the tokens before position `committed`; `pending`
-    /// are produced tokens it has yet to read, the last of them is followed
-    /// by the guess `draft`. One chunked pass reads `pending + [draft]`: if
-    /// its prediction after `pending` is `draft`, both `draft` and the
-    /// prediction after it are new tokens and the pass is kept; otherwise its
-    /// prediction replaces `draft`, the recurrent states are put back, and
-    /// `pending` grows by that token. The multi-token head then guesses the
-    /// next draft from the hidden states the pass computed.
+    /// [`Self::generate`] with greedy speculative decoding
+    /// ([`speculative::speculate`]): the multi-token head guesses each draft
+    /// from the hidden states of the pass before.
     fn generate_speculative(&self, prompt: &[u32], max_new: usize) -> Result<Generation> {
         let eos = self.config.eos_token_id;
         let started = Instant::now();
@@ -654,44 +648,10 @@ impl Model {
         let prompt_time = started.elapsed();
 
         let started = Instant::now();
-        let mut tokens = vec![first];
-        let (mut committed, mut pending) = (prompt.len(), vec![first]);
-        let (mut drafted, mut accepted) = (0, 0);
-        while tokens.len() < max_new && !tokens.contains(&eos) {
-            if committed + pending.len() + 1 > self.max_len || pending.len() + 1 > CHUNK {
-                break;
-            }
-            let mut block = pending.clone();
-            block.push(draft);
-            let mut saved = Vec::new();
-            let chunks = self.read_chunks(&mut state, &block, committed, Some(&mut saved))?;
-            let (x, _) = chunks.first().ok_or_else(|| Error::Request("nothing read".into()))?;
-            let predicted = self.predictions(x)?;
-            let r = pending.len();
-            drafted += 1;
-            if predicted[r - 1] == draft {
-                accepted += 1;
-                let bonus = predicted[r];
-                tokens.extend([draft, bonus]);
-                let mut next = block[1..].to_vec();
-                next.push(bonus);
-                draft = self.mtp_draft(&mut state, x, &next, committed)?;
-                committed += r + 1;
-                pending = vec![bonus];
-            } else {
-                let correct = predicted[r - 1];
-                tokens.push(correct);
-                self.restore(&mut state, saved);
-                let mut next = pending[1..].to_vec();
-                next.push(correct);
-                draft = self.mtp_draft(&mut state, x, &next, committed)?;
-                pending.push(correct);
-            }
-        }
-        if let Some(end) = tokens.iter().position(|&t| t == eos) {
-            tokens.truncate(end + 1);
-        }
-        tokens.truncate(max_new);
+        let limits = Limits { prompt_len: prompt.len(), max_new, max_len: self.max_len, eos };
+        let mut device = OnDevice { model: self, state: &mut state, saved: Vec::new(), x: None };
+        let Speculated { tokens, drafted, accepted } =
+            speculative::speculate(&mut device, limits, first, draft)?;
         Ok(Generation {
             prompt_tokens: prompt.len(),
             tokens,
@@ -701,12 +661,6 @@ impl Model {
             drafted,
             accepted,
         })
-    }
-
-    /// The greedy prediction after each of the first [`ROWS`] rows of a
-    /// chunk's last-layer output.
-    fn predictions(&self, x: &DeviceArray) -> Result<Vec<u32>> {
-        picks(&self.head_of(x, 0)?.picks)
     }
 
     /// Runs the multi-token head on the chunk `x` of hidden states at
@@ -1290,6 +1244,39 @@ fn hidden(results: Vec<DeviceArray>) -> Result<Hidden> {
 }
 
 /// The token picked for each row (`s32[ROWS, 128]`, lane 0).
+/// Speculative decoding on the device: the chunked pass, the head and the
+/// multi-token head of `model`, on `state`.
+struct OnDevice<'a> {
+    model: &'a Model,
+    state: &'a mut State,
+    /// The recurrent states the last pass replaced.
+    saved: Vec<(DeviceArray, DeviceArray)>,
+    /// The last pass's last-layer output.
+    x: Option<DeviceArray>,
+}
+
+impl Verifier for OnDevice<'_> {
+    fn read(&mut self, block: &[u32], start: usize, row: usize) -> Result<Vec<u32>> {
+        let mut saved = Vec::new();
+        let chunks = self.model.read_chunks(self.state, block, start, Some(&mut saved))?;
+        self.saved = saved;
+        let (x, _) =
+            chunks.into_iter().next().ok_or_else(|| Error::Request("nothing read".into()))?;
+        let predicted = picks(&self.model.head_of(&x, row)?.picks)?;
+        self.x = Some(x);
+        Ok(predicted)
+    }
+
+    fn undo(&mut self) {
+        self.model.restore(self.state, std::mem::take(&mut self.saved));
+    }
+
+    fn draft(&mut self, next: &[u32], start: usize) -> Result<u32> {
+        let x = self.x.as_ref().ok_or_else(lost)?;
+        self.model.mtp_draft(self.state, x, next, start)
+    }
+}
+
 fn picks(array: &DeviceArray) -> Result<Vec<u32>> {
     let values = array.to_host()?.to_f32().map_err(array_error)?;
     Ok(values.chunks(LANES).map(|row| row[0] as u32).collect())
