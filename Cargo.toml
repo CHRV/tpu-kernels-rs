@@ -23,6 +23,7 @@ tpu-hlo = { path = "crates/tpu-hlo" }
 tpu-kiln = { path = "crates/tpu-kiln" }
 tpu-kiln-macros = { path = "crates/tpu-kiln-macros" }
 tpu-kernel = { path = "crates/tpu-kernel" }
+tpu-libtpu = { path = "crates/tpu-libtpu" }
 tpu-pjrt = { path = "crates/tpu-pjrt" }
 tpu-pjrt-sys = { path = "crates/tpu-pjrt-sys" }
 tpu-runtime = { path = "crates/tpu-runtime" }
@@ -46,6 +47,7 @@ pliron = "=0.20.0"
 safetensors = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 
@@ -68,4 +70,9 @@ debug = "line-tables-only"
 # The host references of tpu-ops are loops over 128x128 states in `f64`: too
 # slow to test unoptimized.
 [profile.dev.package.tpu-ops]
+opt-level = 3
+
+# tpu-libtpu hashes a libtpu.so it cannot identify otherwise (450 to 630 MB):
+# about 11 s of CPU unoptimized, 0.5 s optimized (measured on 450 MB).
+[profile.dev.package.sha2]
 opt-level = 3

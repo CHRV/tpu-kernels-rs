@@ -1,0 +1,72 @@
+# The libtpu releases this workspace knows, and the one it is pinned to.
+#
+# `tpu-libtpu` embeds this file (include_str!) to identify the libtpu.so it
+# loads by its sha256; `scripts/libtpu-fetch.sh` reads it with grep, so keep
+# one `key = value` per line and arrays on one line. Hashes come from each
+# wheel's RECORD; the .so is the same in every Python tag of a release, and
+# the wheel named here is the cp312 one. Adopting a release: AGENTS.md.
+
+# The release kernels are validated on, fetched by default.
+pinned = "0.0.50"
+# The JAX of .venv-jax (tools/mosaic/requirements.txt): verifier and goldens.
+jax = "0.11.2"
+# stable_mosaic.version exported (mosaic_export::DEFAULT_VERSION): a floor,
+# which newer libtpu releases upgrade themselves.
+mosaic_version = 17
+
+# status: validated (kernels and models checked on a TPU), unvalidated (only
+# its hashes are known) or broken (refused whatever TPU_LIBTPU_POLICY says).
+# evidence: examples run on a TPU with this release; notes: what they found.
+
+[[release]]
+version = "0.0.50"
+status = "validated"
+so_sha256 = "eb7cbd2bc7c7283c9f6e89a8d23dfbd2b275a3215b121c8f9bc3face842fc7c7"
+so_size = 630899976
+pjrt_api = [0, 116]
+wheel = "https://files.pythonhosted.org/packages/ca/21/45e8730500cad24df6783cffd72b0b27aaa6c3ee708c66d3277a79f56cbb/libtpu-0.0.50-cp312-cp312-manylinux_2_31_x86_64.whl"
+wheel_sha256 = "b5e382937a33a42972e5b6ff228ad5467314ae40483c82c205f48649a7643706"
+evidence = ["bitwise", "narrow_arith", "narrow_casts", "dynamic_dma", "moe_check", "kernel_check"]
+notes = ["f16 vectors cannot be loaded", "8-bit vectors cannot be added or multiplied", "maxui/minui not legalized", "top-k outputs written [tokens, 8] come out wrong"]
+
+[[release]]
+version = "0.0.50.1"
+status = "unvalidated"
+so_sha256 = "e0a1eca41601969ba976898cac06fdab3cf81ec1faa828d674984dee579deac2"
+so_size = 630900056
+wheel = "https://files.pythonhosted.org/packages/6a/88/258a5b500a0ee589d1bdab9ddb4bbd506fd8e15e6ecccac8b38867cb06b0/libtpu-0.0.50.1-cp312-cp312-manylinux_2_31_x86_64.whl"
+wheel_sha256 = "47bf18e64eeb4a190f5bbfb22815193ee25462de67420deb377b749ae133b167"
+
+[[release]]
+version = "0.0.51"
+status = "unvalidated"
+so_sha256 = "ad0b2a3bc5d4de96f653b3701aaed8769a691776ca0e14c791dcdca785d43e42"
+so_size = 574812664
+wheel = "https://files.pythonhosted.org/packages/47/15/c9bb6cbff8447574da7dd5ff4f0ab079d17e49f87059e10e162ebca3ac26/libtpu-0.0.51-cp312-cp312-manylinux_2_31_x86_64.whl"
+wheel_sha256 = "aeb662a3174a89fd9a94ac64c965a72f43c65436f5546abbcb8968c9d9552631"
+evidence = ["bitwise"]
+notes = ["maxui/minui compile but compute signed results"]
+
+[[release]]
+version = "0.0.52"
+status = "unvalidated"
+so_sha256 = "f86de4d04a058e6b5101f73e0824b95f27e2cec996d2b9191d9cffda75c03077"
+so_size = 467479448
+wheel = "https://files.pythonhosted.org/packages/af/48/dacabd7ec15cfd3e57c2836831359d17c53f4b74eb5c0c091675f8e235bd/libtpu-0.0.52-cp312-cp312-manylinux_2_31_x86_64.whl"
+wheel_sha256 = "f76ab1f4d697c346371c50058796f6baa93317b89be8cf8a1012715a2655120d"
+
+[[release]]
+version = "0.0.53"
+status = "unvalidated"
+so_sha256 = "3800d36f46c8b21164617d15ba9237fdcd67a2e71e0dd73c17001733fb582187"
+so_size = 451900352
+wheel = "https://files.pythonhosted.org/packages/b8/ea/8dc97a5d66541b39e987fdf5df564301c5af1a58f90287c4dd9f447aa8aa/libtpu-0.0.53-cp312-cp312-manylinux_2_31_x86_64.whl"
+wheel_sha256 = "7a3d65f2223a9dddbf69f4c1df5ec224d1cf82e5a9b49ba77bb684d0325bea76"
+
+[[release]]
+version = "0.0.53.1"
+status = "unvalidated"
+so_sha256 = "9b098d865d7ed58592646df3d7ebe988dadfb3f444011ddae99b230bbfcb3dc8"
+so_size = 451904656
+wheel = "https://files.pythonhosted.org/packages/0b/a8/a9e7f024a094642879cbea2af67b4e43004fab292d22e77cc8b186aff47f/libtpu-0.0.53.1-cp312-cp312-manylinux_2_31_x86_64.whl"
+wheel_sha256 = "54eff1c73872c1c5697d70e158b52e0c4a5286184c3582e2075d439b4ea028cf"
