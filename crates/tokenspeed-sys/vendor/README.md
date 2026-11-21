@@ -93,6 +93,13 @@ Everything else is as fetched.
     (listed at the top of the file).
 - `ts-l3`: the `python` feature, its `pyo3` dependency and
   `Settings::from_python` are removed.
+- `ts-metrics`: `tests/prometheus.rs` keeps its relay-format test only; the
+  six tests that read the multiprocess files back with Python's
+  `prometheus_client` (`tests/fixtures/generate.py --render`) are removed
+  (listed in the file).
+- `ts-pd`: `tests/cancellation.rs` sums its transfer counters from the
+  multiprocess files in Rust instead of with Python's `prometheus_client`
+  (`transfer_counter`).
 - `ts-control`:
   - `build.rs` (it pointed the tests at a Python home) and the `pyo3`
     dev-dependency are removed; the `rustix` dev-dependency gains the

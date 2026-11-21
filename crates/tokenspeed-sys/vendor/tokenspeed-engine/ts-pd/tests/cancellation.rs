@@ -379,23 +379,36 @@ fn a_revocation_whose_deregistration_fails_keeps_waiting_for_acknowledgments() {
     assert!(refused.contains("kept it registered"), "{refused}");
 }
 
+// Local change (no Python): upstream summed the counter with Python's
+// `prometheus_client` (`MultiProcessCollector`); this reads the same
+// multiprocess files (the layout `ts-metrics` writes) and sums the samples
+// named `name` across them.
 fn transfer_counter(directory: &std::path::Path, name: &str) -> f64 {
-    let result = std::process::Command::new("python3")
-        .env("PROMETHEUS_MULTIPROC_DIR", directory)
-        .arg("-c")
-        .arg("import sys; from prometheus_client import CollectorRegistry, multiprocess; r=CollectorRegistry(); multiprocess.MultiProcessCollector(r); print(sum(s.value for m in r.collect() for s in m.samples if s.name == sys.argv[1]))")
-        .arg(name)
-        .output().unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    String::from_utf8(result.stdout)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap()
+    let mut total = 0.0;
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !(file.starts_with("counter_") && file.ends_with(".db")) {
+            continue;
+        }
+        let data = std::fs::read(&path).unwrap();
+        let int = |at: usize| i32::from_ne_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        let used = int(0);
+        let mut pos = 8;
+        while pos < used {
+            let len = int(pos);
+            pos += 4;
+            let key = std::str::from_utf8(&data[pos..pos + len]).unwrap();
+            pos += len + (8 - (len + 4) % 8);
+            let value = f64::from_ne_bytes(data[pos..pos + 8].try_into().unwrap());
+            pos += 16;
+            let key: serde_json::Value = serde_json::from_str(key).unwrap();
+            if key[1].as_str() == Some(name) {
+                total += value;
+            }
+        }
+    }
+    total
 }
 
 fn room_end_metrics(name: &str, cancel_decode: Option<bool>) {
