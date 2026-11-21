@@ -50,6 +50,19 @@ def now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).isoformat()
 
 
+def private_dir() -> None:
+    """Creates STATE_DIR readable by its owner only: its files hold the token."""
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+
+
+def open_private(path: Path):
+    """Opens `path` for writing (truncated) with mode 0600, even if it exists."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, "wb")
+
+
 def die(msg: str, code: int = 1) -> None:
     print(f"nbdrive: {msg}", file=sys.stderr)
     raise SystemExit(code)
@@ -106,9 +119,10 @@ class Session:
             self.data.update(json.loads(self.path.read_text()))
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        private_dir()
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.data, indent=1))
+        with open_private(tmp) as f:
+            f.write(json.dumps(self.data, indent=1).encode())
         tmp.replace(self.path)
 
     # -- accès serveur -----------------------------------------------------
@@ -161,8 +175,8 @@ def cmd_serve(s: Session, a: argparse.Namespace) -> None:
     root = Path(a.dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
     token = a.token or uuid.uuid4().hex
+    private_dir()
     log = (STATE_DIR / f"{s.name}-server.log").resolve()
-    log.parent.mkdir(parents=True, exist_ok=True)
 
     cmd = ["uv", "run", "--no-project", "--with", "jupyter-server", "--with", "ipykernel"]
     for pkg in a.with_pkg or []:
@@ -179,7 +193,7 @@ def cmd_serve(s: Session, a: argparse.Namespace) -> None:
     ]
 
     print(f"→ démarrage : {shlex.join(cmd)}")
-    fh = open(log, "wb")
+    fh = open_private(log)  # the server prints its URL, token included
     proc = subprocess.Popen(
         cmd, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True, cwd=str(root)
     )

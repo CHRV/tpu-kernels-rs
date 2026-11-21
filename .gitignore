@@ -2,3 +2,5 @@
 /.venv-jax
 __pycache__/
 /code-reference/
+# scripts/nbdrive.py state: the Jupyter URL and token
+.nbdrive/
