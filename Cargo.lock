@@ -4445,6 +4445,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "qwen35-ts-engine"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "qwen35",
+ "thiserror 2.0.21",
+ "tokenspeed-collective",
+ "tokenspeed-control",
+ "tokenspeed-pd",
+ "tokenspeed-scheduler",
+ "tokenspeed-wire",
+]
+
+[[package]]
 name = "qwen38-flash-next"
 version = "0.1.0"
 dependencies = [

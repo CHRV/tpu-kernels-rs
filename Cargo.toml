@@ -20,6 +20,7 @@ mosaic-export = { path = "crates/mosaic-export" }
 mosaic-ir = { path = "crates/mosaic-ir" }
 qwen35 = { path = "crates/qwen35" }
 qwen35-tokenspeed = { path = "crates/qwen35-tokenspeed" }
+qwen35-ts-engine = { path = "crates/qwen35-ts-engine" }
 qwen38-flash-next = { path = "crates/qwen38-flash-next" }
 tpu-checkpoint = { path = "crates/tpu-checkpoint" }
 tpu-kv-cache = { path = "crates/tpu-kv-cache" }

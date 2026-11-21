@@ -1,0 +1,21 @@
+[package]
+name = "qwen35-ts-engine"
+description = "Qwen3.5 served by TokenSpeed's Rust engine (ts-control's event loop) over qwen35's passes, without Python."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+qwen35.workspace = true
+thiserror.workspace = true
+ts-collective = { package = "tokenspeed-collective", path = "../tokenspeed-sys/vendor/tokenspeed-engine/ts-collective" }
+ts-control = { package = "tokenspeed-control", path = "../tokenspeed-sys/vendor/tokenspeed-engine/ts-control" }
+ts-pd = { package = "tokenspeed-pd", path = "../tokenspeed-sys/vendor/tokenspeed-engine/ts-pd" }
+ts-scheduler = { package = "tokenspeed-scheduler", path = "../tokenspeed-sys/vendor/tokenspeed-engine/ts-scheduler" }
+ts-wire = { package = "tokenspeed-wire", path = "../tokenspeed-sys/vendor/tokenspeed-engine/ts-wire" }
+parking_lot = "0.12"
+
+[lints]
+workspace = true
