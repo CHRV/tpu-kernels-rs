@@ -7,4 +7,11 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 python3 -m venv "$root/.venv-jax"
 "$root/.venv-jax/bin/pip" install -q -r "$root/tools/mosaic/requirements.txt"
-"$root/.venv-jax/bin/python" -I -c "import jax; print('jax', jax.__version__)"
+# requirements.txt and libtpu.lock name the same jax (a tpu-libtpu test checks it).
+want="$(sed -n 's/^jax *= *"\([^"]*\)".*/\1/p' "$root/libtpu.lock")"
+"$root/.venv-jax/bin/python" -I -c "
+import sys, jax
+print('jax', jax.__version__)
+if jax.__version__ != sys.argv[1]:
+    sys.exit(f'jax {jax.__version__} installed, libtpu.lock pins {sys.argv[1]}')
+" "$want"

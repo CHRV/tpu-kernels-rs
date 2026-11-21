@@ -3,6 +3,13 @@
 Environment of the Colab TPU v5e runtime (2026-10-22): jax/jaxlib 0.11.2,
 libtpu 0.0.50 (PJRT C API 0.116), torch_tpu 0.2.0rc4.
 
+`libtpu.lock` at the root of the repository is the record of releases: the
+pin (0.0.50), the hashes of every release since (0.0.50.1, 0.0.51, 0.0.52,
+0.0.53, 0.0.53.1, read from their wheels' `RECORD`), and for each the
+examples run on a TPU and what they found. The findings below name the
+release they were made with; a new finding goes there too, as a note of its
+release's row.
+
 ## Verified on hardware
 
 - JAX emits Mosaic at `stable_mosaic.version = 17` (MLIR bytecode, base64 in

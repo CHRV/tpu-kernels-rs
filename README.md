@@ -130,9 +130,11 @@ resource cleanup without loading libtpu.
 
 ## Run on a TPU
 
-The documented hardware baseline is TPU v5e with libtpu 0.0.50. See
-[the reference notes](reference/README.md) for validated versions,
-compiler behavior and numerical limitations.
+The documented hardware baseline is TPU v5e with libtpu 0.0.50, the
+release `libtpu.lock` pins. The lock lists the other releases with their
+hashes and what was checked with them; see
+[the reference notes](reference/README.md) for compiler behavior and
+numerical limitations.
 
 The audit fixes were validated on one Colab v5e chip with Qwen3.5-2B on
 2026-11-06: 43 kernel cases, compilation cache reuse, text generation,
@@ -143,19 +145,38 @@ bf16 near-tie differences and follow-up CPU-only checks. The 27B model and
 multi-chip execution were not tested in this run.
 
 ```sh
-export TPU_LIBRARY_PATH=/absolute/path/to/libtpu.so
+# Once per host: the pinned libtpu.so, checked against libtpu.lock, into
+# ~/.cache/tpu-rs (or $TPU_LIBTPU_HOME, or a directory given after the version).
+scripts/libtpu-fetch.sh
 cargo run --release -p tpu-runtime --example matmul
+
+# Which libtpu.so would be loaded, and what it is (no TPU needed).
+cargo run -p tpu-libtpu --example which
 
 # Optional: persist compiled executables between runs.
 export TPU_COMPILATION_CACHE_DIR=/path/to/local/cache
 ```
 
+`Runtime::from_env` loads `TPU_LIBRARY_PATH` if it is set (as JAX does),
+else `TPU_LIBTPU_VERSION` from the cache, else the pinned release from the
+cache, else a host Python package's `libtpu/libtpu.so`. It identifies the
+file by its sha256 against `libtpu.lock`, from the hash file the fetch
+script writes or the package's `RECORD` when it can, and applies
+`TPU_LIBTPU_POLICY`: `warn` (default) prints one line for a release that is
+not validated, `strict` refuses it, `off` loads it silently. A release the
+lock marks broken is always refused. `TPU_LIBTPU_VERBOSE=1` prints what was
+loaded, with the platform version and attributes the plugin reports.
+`TPU_XLA_OPTIONS="xla_tpu_autofdo=false,..."` (or `Runtime::with_xla_option`)
+overrides XLA options in every compilation; none are set by default.
+
 The PJRT header currently describes API 0.117; the documented libtpu
-baseline reports 0.116. The loader checks the major ABI and copies only
-complete fields covered by the plugin's `struct_size`. Missing trailing
-functions return `MissingFunction` when requested. Required event and resource
-lifecycle functions are checked at load time. A different major ABI
-or incomplete version header is rejected.
+baseline reports 0.116. The plugin is accepted by XLA's rule: the same major
+and a minor of at least 29, or exactly the header's version with
+`ENABLE_PJRT_COMPATIBILITY=false`. The loader copies only complete fields
+covered by the plugin's `struct_size`. Missing trailing functions return
+`MissingFunction` when requested. Required event and resource lifecycle
+functions are checked at load time. An incomplete version header is
+rejected.
 
 Execution rejects unequal argument counts across replicas, invalid donation
 indices and buffers belonging to another client before calling the native
@@ -164,14 +185,13 @@ to the executable. `Arg::Donate` consumes device arrays at the runtime
 level; the lower-level PJRT donation method requires callers to stop using
 donated buffers.
 
-Compilation cache keys include the program, compile options, plugin file
-contents, PJRT API version and the hardware kinds of the runtime's devices.
-Writers use exclusive temporary files and atomic rename. Unreadable or
-rejected entries are recompiled; cache write failures do not prevent
-execution. Caching is skipped if the plugin file or hardware identity cannot
-be inspected, so use an absolute plugin path. Keep the plugin file unchanged
-while a runtime is alive. The fingerprint is computed when caching is enabled;
-it is not an integrity check for untrusted cache files.
+Compilation cache keys include the program, compile options (XLA option
+overrides included), the plugin's sha256, PJRT API version and the hardware
+kinds of the runtime's devices. Writers use exclusive temporary files and
+atomic rename. Unreadable or rejected entries are recompiled; cache write
+failures do not prevent execution. Caching is skipped if the hardware
+identity cannot be inspected. Keep the plugin file unchanged while a runtime
+is alive. The key is not an integrity check for untrusted cache files.
 
 ### TPU profiling
 
