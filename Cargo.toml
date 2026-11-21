@@ -29,6 +29,7 @@ tpu-pjrt-sys = { path = "crates/tpu-pjrt-sys" }
 tpu-runtime = { path = "crates/tpu-runtime" }
 tpu-types = { path = "crates/tpu-types" }
 tpu-transformer-kernels = { path = "crates/tpu-transformer-kernels" }
+tokenspeed-sys = { path = "crates/tokenspeed-sys" }
 
 # External crates.
 base64 = "0.22"

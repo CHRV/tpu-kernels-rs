@@ -1,0 +1,23 @@
+[package]
+name = "tokenspeed-sys"
+description = "TokenSpeed's C++ request scheduler (MIT, vendored), behind a C interface, with no Python."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# The vendored scheduler is MIT (vendor/tokenspeed-scheduler/LICENSE); the
+# rest of the crate is the workspace's.
+license = "MIT AND Apache-2.0"
+publish.workspace = true
+links = "tokenspeed_scheduler"
+
+[dependencies]
+thiserror.workspace = true
+
+[build-dependencies]
+cc = { version = "1.9", features = ["parallel"] }
+
+[dev-dependencies]
+sha2.workspace = true
+
+[lints]
+workspace = true

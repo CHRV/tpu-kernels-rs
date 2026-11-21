@@ -1,0 +1,5 @@
+This repository is licensed under the Apache License 2.0, except:
+
+- crates/tokenspeed-sys/vendor/tokenspeed-scheduler: TokenSpeed's request
+  scheduler, Copyright (c) 2026 LightSeek Foundation, MIT License
+  (crates/tokenspeed-sys/vendor/tokenspeed-scheduler/LICENSE).
