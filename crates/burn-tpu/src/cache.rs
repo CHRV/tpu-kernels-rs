@@ -21,6 +21,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use burn_ir::{IrVisitorMut, OperationIr, ScalarIr, TensorId, TensorIr, TensorStatus};
 
 use crate::engine::Program;
+use crate::lru::{Lru, Stats};
 use crate::operands::operand_mut;
 use crate::{Error, lock};
 
@@ -157,21 +158,13 @@ pub(crate) struct Entry {
     pub(crate) results: Vec<usize>,
 }
 
-/// An entry and when it was last used.
-struct Slot {
-    used: u64,
-    entry: Arc<Entry>,
-}
+static CACHE: LazyLock<Mutex<Lru<Key, Arc<Entry>>>> =
+    LazyLock::new(|| Mutex::new(Lru::new(CAPACITY)));
 
-#[derive(Default)]
-struct Cache {
-    entries: HashMap<Key, Slot>,
-    /// Counts uses, so that the least recently used entry is the one with the
-    /// smallest `used`.
-    clock: u64,
+/// The number of entries and the counts of the cache so far.
+pub(crate) fn stats() -> Stats {
+    lock(&CACHE).stats()
 }
-
-static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
 #[cfg(test)]
 thread_local! {
@@ -189,29 +182,18 @@ pub(crate) fn hits() -> u64 {
 /// The entry kept for a run with `key`, which becomes the most recently
 /// used.
 pub(crate) fn get(key: &Key) -> Option<Arc<Entry>> {
-    let mut cache = lock(&CACHE);
-    cache.clock += 1;
-    let clock = cache.clock;
-    let slot = cache.entries.get_mut(key)?;
-    slot.used = clock;
+    let entry = lock(&CACHE).get(key).map(Arc::clone);
     #[cfg(test)]
-    HITS.with(|hits| hits.set(hits.get() + 1));
-    Some(Arc::clone(&slot.entry))
+    if entry.is_some() {
+        HITS.with(|hits| hits.set(hits.get() + 1));
+    }
+    entry
 }
 
 /// Keeps `entry` for runs with `key`, dropping the least recently used
 /// entry if the cache is full.
 pub(crate) fn insert(key: Key, entry: Entry) {
-    let mut cache = lock(&CACHE);
-    if !cache.entries.contains_key(&key) && cache.entries.len() >= CAPACITY {
-        let oldest = cache.entries.iter().min_by_key(|(_, slot)| slot.used).map(|(k, _)| k.clone());
-        if let Some(oldest) = oldest {
-            cache.entries.remove(&oldest);
-        }
-    }
-    cache.clock += 1;
-    let used = cache.clock;
-    cache.entries.insert(key, Slot { used, entry: Arc::new(entry) });
+    lock(&CACHE).insert(key, Arc::new(entry));
 }
 
 #[cfg(test)]

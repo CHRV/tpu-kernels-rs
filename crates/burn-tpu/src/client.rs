@@ -18,6 +18,30 @@ use crate::{Error, TpuDevice, dtype, lock, trace};
 
 /// Ids of tensors, unique in the process (router tensors of every client).
 static TENSOR_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Runs so far, for the diagnostics.
+static DIAGNOSTIC_RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// Every 50 runs, logs the sizes of `state` and of the structural cache.
+fn log_state(state: &State) {
+    let runs = DIAGNOSTIC_RUNS.fetch_add(1, Ordering::Relaxed) + 1;
+    if !runs.is_multiple_of(50) {
+        return;
+    }
+    let cache = crate::cache::stats();
+    eprintln!(
+        "burn-tpu state runs={runs} pending={} stored={} dead={} aliases={} graphs={} failed={} cache_entries={} cache_hits={} cache_misses={} cache_evictions={}",
+        state.pending.len(),
+        state.stored.len(),
+        state.dead.len(),
+        state.aliases.len(),
+        state.graphs.len(),
+        state.failed.len(),
+        cache.entries,
+        cache.hits,
+        cache.misses,
+        cache.evictions,
+    );
+}
 
 fn fresh_id() -> TensorId {
     TensorId::new(TENSOR_COUNTER.fetch_add(1, Ordering::Relaxed))
@@ -167,7 +191,11 @@ impl TpuClient {
             return Ok(());
         }
         let engine = self.engine()?;
-        trace::run(&mut state, engine.as_ref(), target)
+        let result = trace::run(&mut state, engine.as_ref(), target);
+        if crate::diagnostics() {
+            log_state(&state);
+        }
+        result
     }
 
     /// The value of `tensor`, after running what it waits for.

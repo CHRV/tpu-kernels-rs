@@ -34,11 +34,20 @@ tpu-kernel → mosaic-ir → mosaic-export → tpu-hlo → tpu-pjrt → libtpu.s
 | `tpu-transformer-kernels` | Shared parameterized transformer TPU kernels |
 | `qwen35` | Model loading, kernels, passes, generation and batching |
 | `qwen38-flash-next` | Separate Flash-Next native text path, original W4A16 weights, lazy N-gram embeddings and QSA/RAM KV integration (model validation pending) |
+| `burn-tpu` | Burn backend using Kiln kernels and PJRT, with optional remote serving |
 
 The execution stack does not depend on pliron. Kernels and programs can be
 lowered and inspected without a TPU or an installed `libtpu.so`.
 
-The Burn backend lowers unpadded global 2-D average pooling (including SqueezeNet's
+The Burn backend retains up to 32 compiled PJRT executables per TPU core,
+evicting the least recently used executable when the cache is full. Set
+`BURN_TPU_EXECUTABLE_CACHE_SIZE` to a positive entry count to change this
+limit; eviction may require recompilation later. This bounds the number of
+cached executables, not their total bytes or allocations held by libtpu.
+Set `BURN_TPU_DIAGNOSTICS=1` to log compilation times, cache counts, live
+buffer counts and logical sizes, and client state periodically. Logical buffer
+sizes are not measured TPU memory usage.
+The backend lowers unpadded global 2-D average pooling (including SqueezeNet's
 13×13 window) to a spatial reduction. Other average-pooling windows and its
 backward pass remain unsupported. Its Mosaic has been verified locally;
 numerical validation on TPU is pending.

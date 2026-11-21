@@ -6,15 +6,18 @@
 //! compiled program, and the engine of each core sends it commands.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use tpu_runtime::{CompiledProgram, DeviceArray, Runtime};
 use tpu_types::HostArray;
 
 use super::{BufferId, Engine, Program};
 use crate::Error;
+use crate::lru::{Lru, Stats};
 
 enum Command {
     Upload(BufferId, usize, HostArray, Sender<Result<(), Error>>),
@@ -132,9 +135,16 @@ fn serve(commands: &Receiver<Command>, ready: &Sender<Result<usize, String>>) {
     };
     let _ = ready.send(Ok(cores.len()));
     let mut arrays: HashMap<BufferId, DeviceArray> = HashMap::new();
-    // Compiled programs of each core, by their text.
-    let mut programs: Vec<HashMap<String, CompiledProgram>> =
-        cores.iter().map(|_| HashMap::new()).collect();
+    // Unlike the structural cache, these entries own loaded PJRT executables.
+    let capacity = std::env::var("BURN_TPU_EXECUTABLE_CACHE_SIZE")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(32);
+    let diagnostics = crate::diagnostics();
+    let mut programs: Vec<Lru<String, CompiledProgram>> =
+        cores.iter().map(|_| Lru::new(capacity)).collect();
+    let (mut runs, mut compile_ms) = (0u64, 0u128);
     let missing = |id: BufferId| Error::Engine(format!("no array {id}"));
     while let Ok(command) = commands.recv() {
         match command {
@@ -167,26 +177,60 @@ fn serve(commands: &Receiver<Command>, ready: &Sender<Result<usize, String>>) {
             Command::Run(core, program, inputs, outputs, reply) => {
                 let mut run = || -> Result<(), Error> {
                     let compiled = &mut programs[core];
-                    if !compiled.contains_key(program.text.as_str()) {
-                        let program = cores[core].compile_stablehlo(
-                            program.text.clone(),
-                            program.inputs.clone(),
-                            program.outputs.clone(),
-                            Vec::new(),
-                        )?;
-                        compiled.insert(program.stablehlo().to_owned(), program);
-                    }
+                    let executable = match compiled.get(program.text.as_str()) {
+                        Some(executable) => executable,
+                        None => {
+                            let start = Instant::now();
+                            let executable = cores[core].compile_stablehlo(
+                                program.text.clone(),
+                                program.inputs.clone(),
+                                program.outputs.clone(),
+                                Vec::new(),
+                            )?;
+                            let elapsed = start.elapsed().as_millis();
+                            compile_ms += elapsed;
+                            if diagnostics {
+                                let mut hash = DefaultHasher::new();
+                                program.text.hash(&mut hash);
+                                eprintln!(
+                                    "burn-tpu compile core={core} hash={:016x} text_bytes={} inputs={} outputs={} ms={elapsed}",
+                                    hash.finish(),
+                                    program.text.len(),
+                                    program.inputs.len(),
+                                    program.outputs.len()
+                                );
+                            }
+                            compiled.insert(program.text.clone(), executable)
+                        }
+                    };
                     let args = inputs
                         .iter()
                         .map(|id| arrays.get(id).ok_or_else(|| missing(*id)))
                         .collect::<Result<Vec<_>, _>>()?;
-                    let results = compiled[program.text.as_str()].run_device(&args)?;
+                    let results = executable.run_device(&args)?;
                     for (id, array) in outputs.iter().zip(results) {
                         arrays.insert(*id, array);
                     }
                     Ok(())
                 };
-                let _ = reply.send(run());
+                let result = run();
+                runs += 1;
+                if diagnostics && runs.is_multiple_of(50) {
+                    let bytes: usize =
+                        arrays.values().filter_map(|a| a.spec().size_in_bytes()).sum();
+                    let cache: Stats = programs.iter().map(Lru::stats).sum();
+                    let text_bytes: usize =
+                        programs.iter().flat_map(Lru::keys).map(String::len).sum();
+                    eprintln!(
+                        "burn-tpu engine runs={runs} hits={} misses={} evictions={} compile_ms={compile_ms} entries={} text_bytes={text_bytes} buffers={} logical_bytes={bytes}",
+                        cache.hits,
+                        cache.misses,
+                        cache.evictions,
+                        cache.entries,
+                        arrays.len()
+                    );
+                }
+                let _ = reply.send(result);
             }
         }
     }

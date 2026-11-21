@@ -68,8 +68,8 @@ pub(crate) trait Engine: Send + Sync {
 pub(crate) fn open(device: TpuDevice) -> Result<Arc<dyn Engine>, Error> {
     Ok(match device {
         TpuDevice::Tpu(core) => Arc::new(pjrt::Pjrt::start(usize::from(core))?),
-        TpuDevice::Check(_) => Arc::new(check::Check::new(
-            std::env::var_os("BURN_TPU_CHECK_STAND_INS").is_some_and(|v| v == "1"),
-        )),
+        TpuDevice::Check(_) => {
+            Arc::new(check::Check::new(crate::env_flag("BURN_TPU_CHECK_STAND_INS")))
+        }
     })
 }

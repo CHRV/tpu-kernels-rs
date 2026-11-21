@@ -34,6 +34,7 @@ mod dtype;
 mod engine;
 mod kernels;
 mod lower;
+mod lru;
 mod operands;
 mod schedule;
 mod trace;
@@ -47,6 +48,19 @@ pub use engine::take_checked_programs;
 /// own errors.
 pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether the environment variable `name` is `1`.
+pub(crate) fn env_flag(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v == "1")
+}
+
+/// Whether `BURN_TPU_DIAGNOSTICS=1`, read once: the logs of compilations,
+/// caches and buffers.
+pub(crate) fn diagnostics() -> bool {
+    static DIAGNOSTICS: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| env_flag("BURN_TPU_DIAGNOSTICS"));
+    *DIAGNOSTICS
 }
 
 /// The backend: Burn's router over [`TpuChannel`].
