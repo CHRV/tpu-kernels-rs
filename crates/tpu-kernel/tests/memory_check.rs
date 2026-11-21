@@ -1,6 +1,7 @@
 //! Checked memory policy exercised through real authoring and DMA operations.
 use tpu_kernel::{
-    CmpIPredicate, Grid, Ix, Kernel, KernelDef, KernelError, OperandSpec, ScratchSpec,
+    CmpIPredicate, Grid, Ix, Kernel, KernelDef, KernelError, OperandSpec, PipelineOperand,
+    ScratchSpec,
 };
 use tpu_types::spec;
 
@@ -146,13 +147,13 @@ fn alignment_promises_are_checked_even_if_unused() {
 #[test]
 fn nested_regions_and_grids_require_separate_proofs() {
     rejected(kernel().grid(Grid::new([2])).build(|_, _| Ok(())), "empty grid");
-    rejected(
-        kernel().build(|k, _| {
+    // A scope (`tpu.region`) is followed: what it allocates dies with it.
+    kernel()
+        .build(|k, _| {
             k.run_scoped(&[], |_, _| Ok(()))?;
             Ok(())
-        }),
-        "control-flow",
-    );
+        })
+        .unwrap();
 }
 
 #[test]
@@ -408,4 +409,52 @@ fn stream_prefetch_retains_source_lease() {
             }),
         "conflicts",
     );
+}
+
+#[test]
+fn scoped_scratch_and_pipelines_are_followed() {
+    // `run_scoped` (a `tpu.region` with its own allocations), through the
+    // copies of `sync_copy_in` / `sync_copy_out` and of `emit_pipeline`.
+    let t = spec::f32([8, 128]);
+    Kernel::builder("scoped")
+        .checked_initialization()
+        .input(OperandSpec::hbm(t.clone()))
+        .output(OperandSpec::hbm(t.clone()))
+        .scratch(ScratchSpec::Vmem(t))
+        .build(|k, a| {
+            let (src, dst, buffer) = (a.hbm_input(0)?, a.hbm_output(0)?, a.take_vmem(0)?);
+            k.sync_copy_in(src, &buffer)?;
+            k.sync_copy_out(&buffer, dst)
+        })
+        .unwrap();
+    for (begin, end) in [(0, 1), (0, 2), (0, 5), (3, 5)] {
+        let rows = i64::from(end) * 8;
+        Kernel::builder("pipelined")
+            .checked_initialization()
+            .input(OperandSpec::hbm(spec::f32([rows, 128])))
+            .output(OperandSpec::hbm(spec::f32([rows, 128])))
+            .build(|k, a| {
+                let (src, dst) = (a.hbm_input(0)?, a.hbm_output(0)?);
+                let input = PipelineOperand::rows(src, [8, 128]);
+                let output = PipelineOperand::rows(dst, [8, 128]);
+                if begin > 0 {
+                    // The rows before `begin` are copied first.
+                    let head = Ix::ds(0, i64::from(begin) * 8);
+                    let tile = k.full(&[i64::from(begin) * 8, 128], tpu_kernel::DType::F32, 0.0)?;
+                    k.run_scoped(
+                        &[ScratchSpec::Vmem(spec::f32([i64::from(begin) * 8, 128]))],
+                        |k, s| {
+                            let buffer = s.take_vmem(0)?;
+                            k.store(&buffer, tile)?;
+                            k.sync_copy_out(&buffer, dst.at([head]))
+                        },
+                    )?;
+                }
+                k.emit_pipeline(begin, end, &[input], &[output], |k, step| {
+                    let x = k.load(&step.inputs[0])?;
+                    k.store(&step.outputs[0], x)
+                })
+            })
+            .unwrap();
+    }
 }

@@ -221,6 +221,138 @@ fn an_unsigned_pipeline_shifts_logically() -> Result {
     same(&raw, &typed)
 }
 
+/// The block of an output step in the raw pipeline below: `step / 2`, from the last pair down
+/// (`last_pair - step / 2`), or always block 0.
+#[derive(Clone, Copy)]
+enum Blocks {
+    Pairs,
+    Reversed,
+    One,
+}
+
+/// Pairs of 128-element chunks summed into the output blocks given by `blocks`: the first
+/// step of a block stores its chunk, the next ones add theirs (Kiln's e2e
+/// `PipelinedBlockPairSums` / `PipelinedBlocksInAnyOrder`), raw and typed.
+fn pair_sums(blocks: Blocks) -> Result<(Kernel, Kernel)> {
+    const WIDTH: i64 = 128;
+    let (input, output) = (spec::f32([6 * WIDTH]), spec::f32([3 * WIDTH]));
+    let raw = Kernel::builder("pipelined_pairs")
+        .input(OperandSpec::hbm(input.clone()))
+        .output(OperandSpec::hbm(output.clone()))
+        .build(|k, args| {
+            let (src, dst) = (args.hbm_input(0)?, args.hbm_output(0)?);
+            let n = k.dim(&src.at([]), 0)?;
+            let steps = k.idiv(n, WIDTH as i32);
+            let pairs = k.idiv(steps, 2);
+            let last_pair = k.isub(pairs, 1);
+            let input = PipelineOperand::rows(src, [WIDTH]);
+            let output = PipelineOperand::rows(dst, [WIDTH]).block_index(move |k, step| {
+                Ok(match blocks {
+                    Blocks::Pairs => k.idiv(step, 2),
+                    Blocks::Reversed => {
+                        let pair = k.idiv(step, 2);
+                        k.isub(last_pair, pair)
+                    }
+                    Blocks::One => k.constant(0),
+                })
+            });
+            k.emit_pipeline(0, steps, &[input], &[output], |k, step| {
+                let (x, acc) = (k.load(&step.inputs[0])?, &step.outputs[0]);
+                let first = step.outputs[0]
+                    .is_first_step
+                    .ok_or("no flag")
+                    .map_err(|e| tpu_kernel::KernelError::Operand(e.to_owned()))?;
+                k.when_else(
+                    first,
+                    |k| k.store(acc, x),
+                    |k| {
+                        let sum = k.load(acc)?;
+                        let sum = k.add(sum, x)?;
+                        k.store(acc, sum)
+                    },
+                )
+            })
+        })?;
+
+    let f32s = FloatDType::F32;
+    let mut signature = Signature::new("pipelined_pairs");
+    let src = signature.input_hbm(Spec::new(f32s, [6 * WIDTH]));
+    let dst = signature.output_hbm(Spec::new(f32s, [3 * WIDTH]));
+    let typed = signature.build(|kx, args| {
+        let (src, dst) = (kx.open_hbm_in(args, src)?, kx.open_hbm_out(args, dst)?);
+        let steps = src.dim(0) / WIDTH as i32;
+        let last_pair = steps / 2 - 1;
+        let input = Piped::rows(&src.all(), [WIDTH]);
+        let output = Piped::rows(&dst.all(), [WIDTH]);
+        let output = match blocks {
+            Blocks::Pairs => output.block_index(|step| step / 2),
+            Blocks::Reversed => output.block_index(move |step| last_pair - step / 2),
+            Blocks::One => output.block_index(move |_| kx.int(0)),
+        };
+        kx.emit_pipeline(0, steps, &[input], &[output], |_, inputs, outputs| {
+            let (x, acc) = (inputs[0].load(), &outputs[0]);
+            // Every step of an input is the first of its block: nothing is recorded for it.
+            assert_eq!(inputs[0].is_first_step().known(), Some(true));
+            assert_eq!(acc.is_first_step().known(), None);
+            kx.when_else(acc.is_first_step(), || acc.store(x), || acc.store(acc.load() + x));
+        });
+        Ok(())
+    })?;
+    Ok((raw, typed))
+}
+
+#[test]
+fn an_accumulating_pipeline_records_what_the_raw_one_records() -> Result {
+    for blocks in [Blocks::Pairs, Blocks::Reversed, Blocks::One] {
+        let (raw, typed) = pair_sums(blocks)?;
+        same(&raw, &typed)?;
+        // Five carries (block, slot, next block, previous block, whether there is one).
+        let text = mosaic(&typed)?;
+        assert!(text.contains("-> (i32, i32, i32, i32, i32)"), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_multi_slot_pipeline_records_what_the_raw_one_records() -> Result {
+    const WIDTH: i64 = 128;
+    let vector = spec::f32([7 * WIDTH]);
+    let raw = Kernel::builder("pipelined_slots")
+        .input(OperandSpec::hbm(vector.clone()))
+        .input(OperandSpec::hbm(vector.clone()))
+        .output(OperandSpec::hbm(vector.clone()))
+        .build(|k, args| {
+            let (a, b, dst) = (args.hbm_input(0)?, args.hbm_input(1)?, args.hbm_output(0)?);
+            let inputs =
+                [PipelineOperand::rows(a, [WIDTH]).num_slots(3), PipelineOperand::rows(b, [WIDTH])];
+            let output = PipelineOperand::rows(dst, [WIDTH]);
+            k.emit_pipeline(0, 7, &inputs, &[output], |k, step| {
+                let (x, y) = (k.load(&step.inputs[0])?, k.load(&step.inputs[1])?);
+                let sum = k.add(x, y)?;
+                k.store(&step.outputs[0], sum)
+            })
+        })?;
+
+    let f32s = FloatDType::F32;
+    let mut signature = Signature::new("pipelined_slots");
+    let a = signature.input_hbm(Spec::new(f32s, [7 * WIDTH]));
+    let b = signature.input_hbm(Spec::new(f32s, [7 * WIDTH]));
+    let dst = signature.output_hbm(Spec::new(f32s, [7 * WIDTH]));
+    let typed = signature.build(|kx, args| {
+        let (a, b) = (kx.open_hbm_in(args, a)?, kx.open_hbm_in(args, b)?);
+        let dst = kx.open_hbm_out(args, dst)?;
+        let inputs = [Piped::rows(&a.all(), [WIDTH]).num_slots(3), Piped::rows(&b.all(), [WIDTH])];
+        let output = Piped::rows(&dst.all(), [WIDTH]);
+        kx.emit_pipeline(0, 7, &inputs, &[output], |_, inputs, outputs| {
+            outputs[0].store(inputs[0].load() + inputs[1].load());
+        });
+        Ok(())
+    })?;
+    // Three slots of 128 elements side by side.
+    assert!(mosaic(&typed)?.contains("memref<384xf32"));
+    same(&raw, &typed)
+}
+
 /// `(rows, columns, rows per chunk, pair)` of each source.
 const SOURCES: [(i64, i64, i64, usize); 4] =
     [(1024, 256, 256, 0), (128, 256, 128, 0), (512, 512, 128, 1), (512, 256, 256, 0)];

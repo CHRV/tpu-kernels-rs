@@ -186,7 +186,7 @@ pub use kind::{
     Target, UInt, UIntDType,
 };
 pub use mem::{Dim, Vmem};
-pub use pipeline::Piped;
+pub use pipeline::{Piped, PipelineBlock};
 pub use region::Carry;
 pub use remote::{Peer, RemoteCopy, RemoteSide, Sem, SemGrid, Sems};
 pub use stream::{Chunk, Slots, Source, Stream};
