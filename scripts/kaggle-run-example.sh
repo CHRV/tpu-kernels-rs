@@ -11,10 +11,12 @@
 # Defaults: package `tpu-runtime`, every example of the package. `args` is
 # passed to each example as the words of a shell command on the notebook.
 # Sources go to /kaggle/tmp/tpu-src, the build to /kaggle/tmp/tpu-target
-# (kept between runs), and the examples run against libtpu 0.0.50, installed
-# once in /kaggle/tmp/libtpu050 (the notebook's own libtpu is another
-# release), with compiled programs kept in /kaggle/tmp/tpu-cache
-# (TPU_COMPILATION_CACHE_DIR).
+# (kept between runs), and the examples run against the libtpu.so of
+# libtpu.lock, fetched and checked by scripts/libtpu-fetch.sh into
+# /kaggle/tmp/libtpu once (the notebook's own libtpu is another release),
+# with TPU_LIBTPU_POLICY=strict and compiled programs kept in
+# /kaggle/tmp/tpu-cache (TPU_COMPILATION_CACHE_DIR). LIBTPU_VERSION and
+# RUN_ENV work as in scripts/colab-run-example.sh.
 #
 # Exits non-zero unless the build and every example succeed: run.py raises
 # on a failure, which makes jupyter.py exit 1, and the line run.py prints
@@ -36,12 +38,13 @@ passed="run-example: all examples passed"
 
 tar -C "$root" -czf "$work/src.tgz" \
   --exclude=target --exclude=.git \
-  Cargo.toml Cargo.lock rustfmt.toml clippy.toml crates reference
+  Cargo.toml Cargo.lock rustfmt.toml clippy.toml libtpu.lock scripts/libtpu-fetch.sh crates reference
 
 # The arguments reach run.py as data (base64), never as Python source.
 b64() { printf %s "$1" | base64 | tr -d '\n'; }
-printf 'import base64\npackage, examples, args, PASSED = (base64.b64decode(v).decode() for v in "%s %s %s %s".split(" "))\n' \
-  "$(b64 "$package")" "$(b64 "$examples")" "$(b64 "$args")" "$(b64 "$passed")" >"$work/run.py"
+printf 'import base64\npackage, examples, args, PASSED, version, run_env = (base64.b64decode(v).decode() for v in "%s %s %s %s %s %s".split(" "))\n' \
+  "$(b64 "$package")" "$(b64 "$examples")" "$(b64 "$args")" "$(b64 "$passed")" \
+  "$(b64 "${LIBTPU_VERSION:-}")" "$(b64 "${RUN_ENV:-}")" >"$work/run.py"
 cat >>"$work/run.py" <<'EOF'
 import os, shlex, subprocess
 
@@ -52,13 +55,16 @@ def sh(cmd):
     if r.returncode != 0:
         raise SystemExit(f"command failed with exit code {r.returncode}")
 
-lib = "/kaggle/tmp/libtpu050/libtpu/libtpu.so"
-if not os.path.exists(lib):
-    sh("pip install -q --no-deps --target /kaggle/tmp/libtpu050 libtpu==0.0.50")
 sh("command -v cargo || ~/.cargo/bin/cargo --version || "
    "(curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal)")
 sh("rm -rf /kaggle/tmp/tpu-src && mkdir -p /kaggle/tmp/tpu-src && "
    "tar -xzf /kaggle/working/tpu-src.tgz -C /kaggle/tmp/tpu-src && rm /kaggle/working/tpu-src.tgz")
+# The release of libtpu.lock (its pin unless LIBTPU_VERSION), checked by hash.
+sh("cd /kaggle/tmp/tpu-src && bash scripts/libtpu-fetch.sh "
+   f"{shlex.quote(version)} /kaggle/tmp/libtpu")
+policy = "warn" if version else "strict"
+libtpu = (f"env -u TPU_LIBRARY_PATH TPU_LIBTPU_HOME=/kaggle/tmp/libtpu TPU_LIBTPU_POLICY={policy} "
+          + (f"TPU_LIBTPU_VERSION={shlex.quote(version)} " if version else ""))
 names = examples.split() or sorted(
     os.path.splitext(f)[0] for f in os.listdir(f"/kaggle/tmp/tpu-src/crates/{package}/examples")
     if f.endswith(".rs"))
@@ -67,7 +73,7 @@ sh("cd /kaggle/tmp/tpu-src && CARGO_TARGET_DIR=/kaggle/tmp/tpu-target ~/.cargo/b
 failed = []
 for name in names:
     try:
-        sh(f"cd /kaggle/tmp/tpu-src && TPU_LIBRARY_PATH={lib} TPU_STDERR_LOG_LEVEL=3 "
+        sh(f"cd /kaggle/tmp/tpu-src && {libtpu}TPU_STDERR_LOG_LEVEL=3 {run_env} "
            f"TPU_COMPILATION_CACHE_DIR=/kaggle/tmp/tpu-cache "
            f"/kaggle/tmp/tpu-target/release/examples/{shlex.quote(name)} {args}")
     except SystemExit:

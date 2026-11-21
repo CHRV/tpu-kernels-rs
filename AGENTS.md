@@ -97,8 +97,11 @@ Eight chips (a v5e-8) come from a Kaggle notebook: its Jupyter proxy URL
 repository) in `JUPYTER_URL` or a file named by `JUPYTER_URL_FILE`;
 `tools/kaggle/jupyter.py` runs code and uploads files through it (it needs
 `websocket-client`), and `scripts/kaggle-run-example.sh` builds and runs
-examples there like the Colab script, against libtpu 0.0.50 (installed in
-`/kaggle/tmp/libtpu050`; the notebook's own libtpu is another release).
+examples there like the Colab script, against the pinned libtpu of
+`libtpu.lock` (fetched by `scripts/libtpu-fetch.sh` into `/kaggle/tmp/libtpu`,
+`TPU_LIBTPU_POLICY=strict`; the notebook's own libtpu is another release).
+Both scripts take `LIBTPU_VERSION=X` (another release of the lock, policy
+`warn`) and `RUN_ENV` (prepended to each example, e.g. `TPU_XLA_OPTIONS=..`).
 Large files go to `/kaggle/tmp` (1 TB), not `/kaggle/working` (20 GB).
 
 ## libtpu: the lock, the resolver, adopting a release
