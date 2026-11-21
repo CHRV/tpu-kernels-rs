@@ -114,6 +114,18 @@ impl State {
             })
             .sum()
     }
+
+    /// The rotary position of the text token at cache position `position`.
+    fn rotary(&self, position: usize) -> usize {
+        (position as i64 + self.rope_delta).max(0) as usize
+    }
+
+    /// The M-RoPE positions of row `r` of a chunk of text at cache position
+    /// `at`: its rotary position on every axis, as [`Model::step`] rotates
+    /// the same token.
+    fn text_rotary(&self, at: usize, r: usize) -> [usize; 3] {
+        [self.rotary(at + r); 3]
+    }
 }
 
 /// What the model predicts after a token: the logits and the greedy choice,
@@ -491,8 +503,10 @@ impl Model {
         Ok(self.runtime.upload(&array)?)
     }
 
-    /// Reads `tokens` at positions `start..`, [`CHUNK`] tokens at a time,
-    /// and returns the hidden state of the last one.
+    /// Reads `tokens` at cache positions `start..`, [`CHUNK`] tokens at a
+    /// time, and returns the hidden state of the last one. After an image
+    /// ([`Self::read_segments`]), the tokens are rotated at their M-RoPE
+    /// positions, as [`Self::step`] rotates them.
     pub fn read(&self, state: &mut State, tokens: &[u32], start: usize) -> Result<Hidden> {
         let chunks = self.read_chunks(state, tokens, start, None)?;
         let (x, count) = chunks.last().ok_or_else(|| Error::Request("nothing to read".into()))?;
@@ -513,7 +527,7 @@ impl Model {
         for (n, chunk) in tokens.chunks(CHUNK).enumerate() {
             let at = start + n * CHUNK;
             let x = self.embed_chunk(chunk)?;
-            let rope = self.rotation(CHUNK, |r| [at + r; 3])?;
+            let rope = self.rotation(CHUNK, |r| state.text_rotary(at, r))?;
             let x = self.read_chunk(state, &x, (at, chunk.len()), &rope, saved.as_deref_mut())?;
             chunks.push((x, chunk.len()));
         }
@@ -540,7 +554,7 @@ impl Model {
         let ids = self.ints(&[(token / 16) as i32, (token % 16) as i32])?;
         let span = self.ints(&[position as i32, 1])?;
         // Every row is the token, at its position.
-        let rotary = (position as i64 + state.rope_delta).max(0) as usize;
+        let rotary = state.rotary(position);
         let [cos, sin_lo, sin_hi] = self.rotation(ROWS as usize, |_| [rotary; 3])?;
         let inputs = [&ids, &span, &cos, &sin_lo, &sin_hi];
         hidden(self.run_pass(&self.passes.step, &inputs, &mut state.layers, None)?)
@@ -1341,4 +1355,22 @@ fn compile_passes(
         head: calls.head_of(&model)?.compile(runtime)?,
         mtp: calls.mtp(&model)?.map(|g| g.compile(runtime)).transpose()?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_read_in_chunks_is_rotated_like_text_read_token_by_token() {
+        // `read_segments` leaves a negative delta after an image, whose
+        // tokens take fewer positions than cache rows; `step` clamps at 0.
+        for rope_delta in [0, -667, -2000] {
+            let state = State { rope_delta, layers: Vec::new(), mtp: None };
+            for (at, r) in [(1000, 0), (1000, 5), (1024, 127)] {
+                let stepped = state.rotary(at + r);
+                assert_eq!(state.text_rotary(at, r), [stepped; 3], "delta {rope_delta}");
+            }
+        }
+    }
 }
