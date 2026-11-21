@@ -5,7 +5,7 @@
 use tpu_kernel::{
     Comparison, DType, Ix, Kernel, OperandSpec, PipelineOperand, ScratchSpec, StreamSource,
 };
-use tpu_kiln::{Dim, FloatDType, Piped, Signature, Source, Spec};
+use tpu_kiln::{Dim, FloatDType, Piped, Signature, Source, Spec, UIntDType};
 use tpu_types::{TensorSpec, spec};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -158,6 +158,43 @@ fn emit_pipeline_records_what_the_raw_emit_pipeline_records() -> Result {
         acc.sync_copy_out(&dst.all());
         Ok(())
     })?;
+    same(&raw, &typed)
+}
+
+#[test]
+fn an_unsigned_pipeline_shifts_logically() -> Result {
+    const WIDTH: i64 = 128;
+    let vector = TensorSpec::new(DType::U32, [4 * WIDTH]);
+    let raw = Kernel::builder("pipelined_shift")
+        .input(OperandSpec::hbm(vector.clone()))
+        .output(OperandSpec::hbm(vector))
+        .build(|k, args| {
+            let (src, dst) = (args.hbm_input(0)?, args.hbm_output(0)?);
+            let input = PipelineOperand::rows(src, [WIDTH]);
+            let output = PipelineOperand::rows(dst, [WIDTH]);
+            k.emit_pipeline(0, 4, &[input], &[output], |k, step| {
+                let x = k.load(&step.inputs[0])?;
+                let y = k.shift_right(x, x)?;
+                k.store(&step.outputs[0], y)
+            })
+        })?;
+
+    let u32s = UIntDType::U32;
+    let mut signature = Signature::new("pipelined_shift");
+    let src = signature.input_hbm(Spec::new(u32s, [4 * WIDTH]));
+    let dst = signature.output_hbm(Spec::new(u32s, [4 * WIDTH]));
+    let typed = signature.build(|kx, args| {
+        let (src, dst) = (kx.open_hbm_in(args, src)?, kx.open_hbm_out(args, dst)?);
+        let (input, output) = (Piped::rows(&src.all(), [WIDTH]), Piped::rows(&dst.all(), [WIDTH]));
+        kx.emit_pipeline(0, 4, &[input], &[output], |_, inputs, outputs| {
+            let x = inputs[0].load();
+            outputs[0].store(x >> x);
+        });
+        Ok(())
+    })?;
+    // A `UInt` chunk holds a u32 tile, so `>>` is logical, as on the raw u32 block.
+    let text = mosaic(&typed)?;
+    assert!(text.contains("arith.shrui") && !text.contains("arith.shrsi"));
     same(&raw, &typed)
 }
 

@@ -12,7 +12,7 @@ use tpu_kernel::{
     BlockRegion, DType, Grid, HbmRef, Ix, Kernel, KernelError, OperandSpec, PipelineOperand,
     ScalarArg, ScratchSpec, Tile,
 };
-use tpu_types::{DYNAMIC, spec};
+use tpu_types::{DYNAMIC, TensorSpec, spec};
 
 const BLOCK: i64 = 128;
 
@@ -185,6 +185,62 @@ fn emit_pipeline_with_outputs() {
     assert_eq!(count(&names, "tpu.enqueue_dma"), 3);
     assert_eq!(count(&names, "tpu.wait_dma2"), 4);
     assert_eq!(alloca_shapes(&kernel), [vec![2 * BLOCK], vec![2 * BLOCK]]);
+}
+
+/// A kernel pipelining a `dtype` vector through a shift right of each block
+/// by itself, with the dtypes of the blocks and of the loaded tile.
+fn pipelined_shift(dtype: DType) -> Result<(Kernel, Vec<DType>), KernelError> {
+    let vector = TensorSpec::new(dtype, [4 * BLOCK]);
+    let mut seen = Vec::new();
+    let kernel = Kernel::builder("emit_pipeline_shift")
+        .input(OperandSpec::hbm(vector.clone()))
+        .output(OperandSpec::hbm(vector))
+        .build(|k, args| {
+            let (src, dst) = (args.hbm_input(0)?, args.hbm_output(0)?);
+            let input = PipelineOperand::rows(src, [BLOCK]);
+            let output = PipelineOperand::rows(dst, [BLOCK]);
+            k.emit_pipeline(0, 4, &[input], &[output], |k, step| {
+                seen.extend([step.inputs[0].dtype(), step.outputs[0].dtype()]);
+                let x = k.load(&step.inputs[0])?;
+                seen.push(x.dtype());
+                let y = k.shift_right(x, x)?;
+                k.store(&step.outputs[0], y)
+            })
+        })?;
+    Ok((kernel, seen))
+}
+
+#[test]
+fn emit_pipeline_keeps_unsigned_arrays_unsigned() {
+    // Mosaic's `i32` is signless: the blocks take the array's dtype, so the
+    // shift of a u32 block is logical and that of an s32 block arithmetic.
+    let (kernel, seen) = pipelined_shift(DType::U32).unwrap();
+    assert_eq!(seen, [DType::U32; 3]);
+    let names = op_names(&kernel);
+    assert_eq!(count(&names, "arith.shrui"), 1);
+    assert_eq!(count(&names, "arith.shrsi"), 0);
+
+    let (kernel, seen) = pipelined_shift(DType::S32).unwrap();
+    assert_eq!(seen, [DType::S32; 3]);
+    let names = op_names(&kernel);
+    assert_eq!(count(&names, "arith.shrsi"), 1);
+    assert_eq!(count(&names, "arith.shrui"), 0);
+}
+
+#[test]
+fn emit_pipeline_takes_pred_but_not_64_bit_arrays() {
+    let pipeline = |dtype| {
+        Kernel::builder("pipeline")
+            .input(OperandSpec::hbm(TensorSpec::new(dtype, [4 * BLOCK])))
+            .build(|k, args| {
+                let src = args.hbm_input(0)?;
+                k.emit_pipeline(0, 4, &[PipelineOperand::rows(src, [BLOCK])], &[], |_, _| Ok(()))
+            })
+    };
+    assert!(pipeline(DType::Pred).is_ok());
+    for dtype in [DType::S64, DType::U64] {
+        assert!(matches!(pipeline(dtype), Err(KernelError::Operand(_))), "{dtype:?}");
+    }
 }
 
 /// A kernel pipelining `operand(input)` from step `begin`.

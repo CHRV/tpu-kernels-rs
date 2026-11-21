@@ -14,11 +14,10 @@ use std::rc::Rc;
 
 use mosaic_ir::dialects::arith::CmpIPredicate::{Sge, Sgt, Slt};
 use mosaic_ir::dialects::tpu::{EnqueueDmaOp, WaitDma2Op};
-use mosaic_ir::pliron::context::Context;
 use mosaic_ir::pliron::r#type::TypeHandle;
 use mosaic_ir::pliron::value::Value;
 use mosaic_ir::types::{MemRefType, MemorySpace, scalar_type};
-use tpu_types::{DType, TensorSpec};
+use tpu_types::TensorSpec;
 
 use crate::KernelError;
 use crate::builder::KernelBuilder;
@@ -315,8 +314,8 @@ impl KernelBuilder<'_> {
     ) -> Result<Pipelined<'p>, KernelError> {
         let view = &operand.hbm;
         let (hbm, hbm_ty) = self.memref_view(view.base.value, view.base.memref_ty, &view.index)?;
-        let (dims, elem) = match hbm_ty.deref(self.ctx).downcast_ref::<MemRefType>() {
-            Some(memref) => (memref.shape().to_vec(), memref.elem()),
+        let dims = match hbm_ty.deref(self.ctx).downcast_ref::<MemRefType>() {
+            Some(memref) => memref.shape().to_vec(),
             None => {
                 let message = "pipelined operands must be HBM arrays";
                 return Err(KernelError::Operand(message.to_owned()));
@@ -332,7 +331,16 @@ impl KernelBuilder<'_> {
         if block.iter().any(|&size| size <= 0 || i32::try_from(size).is_err()) {
             return Err(KernelError::Shape(format!("block {block:?} must have positive sizes")));
         }
-        let dtype = element_dtype(self.ctx, elem)?;
+        // The array's own dtype, not one read back from the memref: Mosaic
+        // integers are signless, so `i32` would not tell `u32` from `s32`, and
+        // the slots' dtype picks the signed or unsigned ops on loaded tiles.
+        let dtype = view.base.dtype;
+        // There are no 64-bit tiles (as in Pallas) to load a block into.
+        if dtype.bit_width() > 32 {
+            return Err(KernelError::Operand(format!(
+                "pipelined arrays have elements of at most 32 bits, got {dtype:?}"
+            )));
+        }
         let slot_dims = if let [size] = block.as_slice() {
             // A `[2, B]` buffer would be tiled two rows at a time, so one row
             // (one slot) could not be the target of a DMA. The slots go side
@@ -475,17 +483,4 @@ fn sized(start: ScalarArg, size: ScalarArg, block: i64) -> Result<Ix, KernelErro
         ScalarArg::Const(size) => Ok(Ix::ds(start, i64::from(size))),
         ScalarArg::Value(size) => Ok(Ix::ds_dynamic(start, size)),
     }
-}
-
-/// The element type of an array, from its MLIR type. Mosaic integers are
-/// signless, so an integer array is seen as signed.
-fn element_dtype(ctx: &Context, elem: TypeHandle) -> Result<DType, KernelError> {
-    [DType::F32, DType::BF16, DType::F16, DType::S32, DType::S16, DType::S8]
-        .into_iter()
-        .find(|&dtype| scalar_type(ctx, dtype) == elem)
-        .ok_or_else(|| {
-            KernelError::Operand(
-                "pipelined arrays have 32-, 16- or 8-bit float or integer elements".to_owned(),
-            )
-        })
 }
