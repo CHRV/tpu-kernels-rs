@@ -261,22 +261,25 @@ pub fn linear_partial(
     n: i64,
     numerics: Numerics,
 ) -> Result<Kernel, KernelError> {
-    let bn = block_width(n, k)?;
-    let mut kernel = Signature::new("linear_partial");
-    kernel.grid(Grid::new([n / bn]).semantics([Parallel]));
-    let x = kernel.input(Spec::new(numerics.float_dtype(), [rows, k]));
-    let w = kernel.input_blocked(Spec::new(FloatDType::BF16, [n, k]), [bn, k], rows_of_weight());
-    let out = kernel.output_blocked(
-        Spec::new(FloatDType::F32, [rows, n]),
-        [rows, bn],
-        columns_of_activation(),
-    );
-    Ok(kernel.build(move |kx, args| {
-        let x = kx.open_in(args, x)?.load();
-        let w = kx.open_in(args, w)?.load();
-        kx.open_out(args, out)?.store(project_tiles(x, w));
-        Ok(())
-    })?)
+    Ok(project_part(rows, k, n, block_width(n, k)?, numerics.float_dtype())?)
+}
+
+/// [`linear_partial`], `bn` outputs per grid step.
+#[tpu_kiln::kernel(name = "linear_partial", grid = [n / bn], parallel)]
+fn project_part(
+    #[vmem(dtype, [rows, k])] x: &Vmem<2, Float>,
+    #[blocked(FloatDType::BF16, [n, k], [bn, k], rows_of_weight())] w: &Vmem<2, Float>,
+    #[blocked(FloatDType::F32, [rows, n], [rows, bn], columns_of_activation())] out: &mut Vmem<
+        2,
+        Float,
+    >,
+    rows: i64,
+    k: i64,
+    n: i64,
+    bn: i64,
+    dtype: FloatDType,
+) {
+    out.store(project_tiles(x.load(), w.load()));
 }
 
 /// `silu(x @ gate.T) * (x @ up.T)`: the gated MLP up-projection.
@@ -284,26 +287,27 @@ pub fn linear_partial(
 /// Inputs: `x` (`[rows, k]`), `gate` and `up` (`bf16[n, k]`). Output:
 /// `[rows, n]`; activations of the `numerics` type.
 pub fn swiglu(rows: i64, k: i64, n: i64, numerics: Numerics) -> Result<Kernel, KernelError> {
-    let dtype = numerics.float_dtype();
     // Two weight blocks per step: half the width of a plain product.
-    let bn = block_width(n, 2 * k)?;
-    let mut kernel = Signature::new("swiglu");
-    kernel.grid(Grid::new([n / bn]).semantics([Parallel]));
-    let x = kernel.input(Spec::new(dtype, [rows, k]));
-    let gate = kernel.input_blocked(Spec::new(FloatDType::BF16, [n, k]), [bn, k], rows_of_weight());
-    let up = kernel.input_blocked(Spec::new(FloatDType::BF16, [n, k]), [bn, k], rows_of_weight());
-    let out =
-        kernel.output_blocked(Spec::new(dtype, [rows, n]), [rows, bn], columns_of_activation());
-    Ok(kernel.build(move |kx, args| {
-        let x = kx.open_in(args, x)?.load();
-        let gate_w = kx.open_in(args, gate)?.load();
-        let up_w = kx.open_in(args, up)?.load();
-        let gate = project_tiles(x, gate_w);
-        let up = project_tiles(x, up_w);
-        let y = silu_tile(gate) * up;
-        kx.open_out(args, out)?.store(y.cast(dtype));
-        Ok(())
-    })?)
+    Ok(gated(rows, k, n, block_width(n, 2 * k)?, numerics.float_dtype())?)
+}
+
+/// [`swiglu`], `bn` outputs per grid step.
+#[tpu_kiln::kernel(name = "swiglu", grid = [n / bn], parallel)]
+fn gated(
+    #[vmem(dtype, [rows, k])] x: &Vmem<2, Float>,
+    #[blocked(FloatDType::BF16, [n, k], [bn, k], rows_of_weight())] gate: &Vmem<2, Float>,
+    #[blocked(FloatDType::BF16, [n, k], [bn, k], rows_of_weight())] up: &Vmem<2, Float>,
+    #[blocked(dtype, [rows, n], [rows, bn], columns_of_activation())] out: &mut Vmem<2, Float>,
+    rows: i64,
+    k: i64,
+    n: i64,
+    bn: i64,
+    dtype: FloatDType,
+) {
+    let (x, gate_w, up_w) = (x.load(), gate.load(), up.load());
+    let gate = project_tiles(x, gate_w);
+    let up = project_tiles(x, up_w);
+    out.store((silu_tile(gate) * up).cast(dtype));
 }
 
 /// Weights of an int4 matrix packed in an `s32`: [`INT4_PER_WORD`] of them.

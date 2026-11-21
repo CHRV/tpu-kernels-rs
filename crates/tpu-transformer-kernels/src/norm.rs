@@ -1,7 +1,7 @@
 //! RMS normalization.
 
 use tpu_kernel::{Kernel, KernelError};
-use tpu_kiln::{Float, FloatDType, Signature, Spec, Tile as Typed};
+use tpu_kiln::{Float, FloatDType, Tile as Typed, Vmem};
 
 use super::Numerics;
 
@@ -11,17 +11,21 @@ use super::Numerics;
 /// Inputs: `x` and `scale` (`f32[1, width]`; for Qwen3.5 the checkpoint
 /// weight plus one, which the loader adds). Output: `[rows, width]`.
 pub fn rmsnorm(rows: i64, width: i64, eps: f32, numerics: Numerics) -> Result<Kernel, KernelError> {
-    let dtype = numerics.float_dtype();
-    let mut kernel = Signature::new("rmsnorm");
-    let x = kernel.input(Spec::new(dtype, [rows, width]));
-    let scale = kernel.input(Spec::new(FloatDType::F32, [1, width]));
-    let out = kernel.output(Spec::new(dtype, [rows, width]));
-    Ok(kernel.build(move |k, args| {
-        let x = k.open_in(args, x)?.load().cast(FloatDType::F32);
-        let scale = k.open_in(args, scale)?.load();
-        k.open_out(args, out)?.store(normalize_tiles(x, scale, eps).cast(dtype));
-        Ok(())
-    })?)
+    Ok(normalize(rows, width, eps, numerics.float_dtype())?)
+}
+
+/// [`rmsnorm`] in `dtype`.
+#[tpu_kiln::kernel(name = "rmsnorm")]
+fn normalize(
+    #[vmem(dtype, [rows, width])] x: &Vmem<2, Float>,
+    #[vmem(FloatDType::F32, [1, width])] scale: &Vmem<2, Float>,
+    #[vmem(dtype, [rows, width])] out: &mut Vmem<2, Float>,
+    rows: i64,
+    width: i64,
+    eps: f32,
+    dtype: FloatDType,
+) {
+    out.store(normalize_tiles(x.load().cast(FloatDType::F32), scale.load(), eps).cast(dtype));
 }
 
 /// `x / sqrt(mean(x^2) + eps) * scale` on an `f32` tile, `scale` being `f32[1, width]`.

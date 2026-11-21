@@ -1,9 +1,8 @@
 //! The end of a product split over cores by inputs: the cores' parts added
 //! up in a fixed order.
 
-use tpu_kernel::DimensionSemantics::Parallel;
-use tpu_kernel::{Grid, IndexMap, Kernel, KernelError};
-use tpu_kiln::{FloatDType, Signature, Spec};
+use tpu_kernel::{IndexMap, Kernel, KernelError};
+use tpu_kiln::{Float, FloatDType, Vmem};
 
 use super::Numerics;
 
@@ -34,25 +33,32 @@ pub fn sum_parts(
         .map(|m| m * 128)
         .find(|&b| width % b == 0 && fits(b))
         .ok_or_else(|| KernelError::Shape(format!("no block for {cores} parts of {width}")))?;
-    let columns = || IndexMap::new(|ib, grid| Ok(vec![ib.constant(0), grid[0]]));
-    let dtype = numerics.float_dtype();
-    let mut kernel = Signature::new("sum_parts");
-    kernel.grid(Grid::new([width / block]).semantics([Parallel]));
-    let parts = kernel.input_blocked(
-        Spec::new(FloatDType::F32, [cores * rows, width]),
-        [cores * rows, block],
-        columns(),
-    );
-    let residual = kernel.input_blocked(Spec::new(dtype, [rows, width]), [rows, block], columns());
-    let out = kernel.output_blocked(Spec::new(dtype, [rows, width]), [rows, block], columns());
-    Ok(kernel.build(move |kx, args| {
-        let parts = kx.open_in(args, parts)?.load();
-        let mut sum = parts.slice([0, 0], [rows, block]);
-        for core in 1..cores {
-            sum += parts.slice([core * rows, 0], [rows, block]);
-        }
-        let residual = kx.open_in(args, residual)?.load().cast(FloatDType::F32);
-        kx.open_out(args, out)?.store((sum + residual).cast(dtype));
-        Ok(())
-    })?)
+    Ok(add_parts(cores, rows, width, block, numerics.float_dtype())?)
+}
+
+/// Column block `grid[0]`.
+fn columns() -> IndexMap {
+    IndexMap::new(|ib, grid| Ok(vec![ib.constant(0), grid[0]]))
+}
+
+/// [`sum_parts`], `block` columns per grid step.
+#[tpu_kiln::kernel(name = "sum_parts", grid = [width / block], parallel)]
+fn add_parts(
+    #[blocked(FloatDType::F32, [cores * rows, width], [cores * rows, block], columns())]
+    parts: &Vmem<2, Float>,
+    #[blocked(dtype, [rows, width], [rows, block], columns())] residual: &Vmem<2, Float>,
+    #[blocked(dtype, [rows, width], [rows, block], columns())] out: &mut Vmem<2, Float>,
+    cores: i64,
+    rows: i64,
+    width: i64,
+    block: i64,
+    dtype: FloatDType,
+) {
+    let parts = parts.load();
+    let mut sum = parts.slice([0, 0], [rows, block]);
+    for core in 1..cores {
+        sum += parts.slice([core * rows, 0], [rows, block]);
+    }
+    let residual = residual.load().cast(FloatDType::F32);
+    out.store((sum + residual).cast(dtype));
 }

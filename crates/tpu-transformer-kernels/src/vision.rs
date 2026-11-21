@@ -6,10 +6,10 @@
 
 use tpu_kernel::DimensionSemantics::Parallel;
 use tpu_kernel::{
-    Comparison, DType, DotOptions, Grid, IndexMap, Ix, Kernel, KernelError, OperandSpec,
-    ScratchSpec,
+    Comparison, ContractPrecision, DType, DotOptions, Grid, IndexMap, Ix, Kernel, KernelError,
+    OperandSpec,
 };
-use tpu_kiln::{Dim, Float, FloatDType, Int, KilnError, with_builder};
+use tpu_kiln::{Dim, DmaBuf, Float, FloatDType, Hbm, Int, KilnError, Kx, Smem, Vmem, with_builder};
 use tpu_types::spec;
 
 use super::Numerics;
@@ -321,70 +321,70 @@ pub fn insert_rows(
             "{feature_rows} feature rows: need a multiple of 16"
         )));
     }
-    Kernel::builder("insert_rows")
-        .scalar_prefetch(spec::s32([3]))
-        .input(OperandSpec::vmem(numerics.spec([chunk, width])))
-        .input(OperandSpec::hbm(numerics.spec([feature_rows, width])))
-        .output(OperandSpec::vmem(numerics.spec([chunk, width])))
-        .scratch(ScratchSpec::Vmem(numerics.spec([FEATURE_BLOCK, width])))
-        .scratch(ScratchSpec::DmaSemaphore)
-        .build(move |b, args| {
-            Ok(with_builder(b, |kx| -> Result<(), KilnError> {
-                let dtype = numerics.float_dtype();
-                let prefetch = kx.prefetch::<1, Int>(args, 0)?;
-                let to = prefetch.load([0.into()]);
-                let from = prefetch.load([1.into()]);
-                let count = prefetch.load([2.into()]);
-                let x = kx.input::<2, Float>(args, 0)?.load().cast(FloatDType::F32);
-                let features = kx.hbm_input::<2, Float>(args, 1)?;
-                let mut buffer = kx.scratch_vmem::<2, Float>(args, 0)?;
-                let mut semaphore = kx.dma_semaphore(args, 1)?;
-                // For each row of the chunk, the feature row it receives.
-                let rows = kx.iota([chunk, width], 0);
-                let shift = from - to;
-                let shifts = shift.broadcast_like(rows);
-                let source = rows + shifts;
-                let tos = to.broadcast_like(rows);
-                let end = to + count;
-                let ends = end.broadcast_like(rows);
-                let after_start = rows.ge(tos);
-                let before_end = rows.lt(ends);
-                let receiving = after_start & before_end;
-                let pick_rows = kx.iota([chunk, FEATURE_BLOCK], 0);
-                let pick_columns = kx.iota([chunk, FEATURE_BLOCK], 1);
-                let pick_shifts = shift.broadcast_like(pick_rows);
-                let wanted = pick_rows + pick_shifts;
-                let one = kx.full([chunk, FEATURE_BLOCK], dtype, 1.0);
-                let zero = kx.full([chunk, FEATURE_BLOCK], dtype, 0.0);
-                let exact = DotOptions { precision: numerics.precision(), ..DotOptions::default() };
-                let first = from / FEATURE_BLOCK as i32;
-                let last = from + count;
-                let last = last - 1;
-                let last = last / FEATURE_BLOCK as i32;
-                let last = last + 1;
-                let x = kx.for_range(first, last, x, |i, x| {
-                    let block_start = (i * FEATURE_BLOCK as i32).multiple_of(FEATURE_BLOCK as i32);
-                    let rows_of_block =
-                        features.view::<2, _>([Dim::ds(block_start, FEATURE_BLOCK), Dim::All]);
-                    buffer.fetch(&rows_of_block, &mut semaphore);
-                    let block = buffer.load();
-                    // Row r takes feature row `r + from - to`, if it is in the block.
-                    let starts = block_start.broadcast_like(pick_columns);
-                    let feature = pick_columns + starts;
-                    let picks = feature.eq_tile(wanted);
-                    let selection = picks.select(one, zero);
-                    let placed = selection.dot_with(block, exact);
-                    let block_starts = block_start.broadcast_like(rows);
-                    let in_block = source.ge(block_starts);
-                    let block_end = block_start + FEATURE_BLOCK as i32;
-                    let block_ends = block_end.broadcast_like(rows);
-                    let below_end = source.lt(block_ends);
-                    let in_block = in_block & below_end;
-                    let taken = in_block & receiving;
-                    taken.select(placed, x)
-                });
-                kx.output::<2, Float>(args, 0)?.store(x.cast(dtype));
-                Ok(())
-            })??)
-        })
+    Ok(place_rows(chunk, width, feature_rows, numerics.float_dtype(), numerics.precision())?)
+}
+
+/// [`insert_rows`], its check made: `buffer` holds a block of features.
+#[tpu_kiln::kernel(name = "insert_rows")]
+fn place_rows(
+    kx: Kx,
+    #[prefetch([3])] prefetch: &Smem<1, Int>,
+    #[vmem(dtype, [chunk, width])] x: &Vmem<2, Float>,
+    #[hbm(dtype, [feature_rows, width])] features: &Hbm<2, Float>,
+    #[vmem(dtype, [chunk, width])] out: &mut Vmem<2, Float>,
+    #[scratch(dtype, [FEATURE_BLOCK, width])] mut buffer: DmaBuf<2, Float>,
+    chunk: i64,
+    width: i64,
+    feature_rows: i64,
+    dtype: FloatDType,
+    precision: Option<ContractPrecision>,
+) {
+    let to = prefetch.load([0.into()]);
+    let from = prefetch.load([1.into()]);
+    let count = prefetch.load([2.into()]);
+    let x = x.load().cast(FloatDType::F32);
+    // For each row of the chunk, the feature row it receives.
+    let rows = kx.iota([chunk, width], 0);
+    let shift = from - to;
+    let shifts = shift.broadcast_like(rows);
+    let source = rows + shifts;
+    let tos = to.broadcast_like(rows);
+    let end = to + count;
+    let ends = end.broadcast_like(rows);
+    let after_start = rows.ge(tos);
+    let before_end = rows.lt(ends);
+    let receiving = after_start & before_end;
+    let pick_rows = kx.iota([chunk, FEATURE_BLOCK], 0);
+    let pick_columns = kx.iota([chunk, FEATURE_BLOCK], 1);
+    let pick_shifts = shift.broadcast_like(pick_rows);
+    let wanted = pick_rows + pick_shifts;
+    let one = kx.full([chunk, FEATURE_BLOCK], dtype, 1.0);
+    let zero = kx.full([chunk, FEATURE_BLOCK], dtype, 0.0);
+    let exact = DotOptions { precision, ..DotOptions::default() };
+    let first = from / FEATURE_BLOCK as i32;
+    let last = from + count;
+    let last = last - 1;
+    let last = last / FEATURE_BLOCK as i32;
+    let last = last + 1;
+    let x = kx.for_range(first, last, x, |i, x| {
+        let block_start = (i * FEATURE_BLOCK as i32).multiple_of(FEATURE_BLOCK as i32);
+        let rows_of_block = features.view::<2, _>([Dim::ds(block_start, FEATURE_BLOCK), Dim::All]);
+        buffer.fetch(&rows_of_block);
+        let block = buffer.load();
+        // Row r takes feature row `r + from - to`, if it is in the block.
+        let starts = block_start.broadcast_like(pick_columns);
+        let feature = pick_columns + starts;
+        let picks = feature.eq_tile(wanted);
+        let selection = picks.select(one, zero);
+        let placed = selection.dot_with(block, exact);
+        let block_starts = block_start.broadcast_like(rows);
+        let in_block = source.ge(block_starts);
+        let block_end = block_start + FEATURE_BLOCK as i32;
+        let block_ends = block_end.broadcast_like(rows);
+        let below_end = source.lt(block_ends);
+        let in_block = in_block & below_end;
+        let taken = in_block & receiving;
+        taken.select(placed, x)
+    });
+    out.store(x.cast(dtype));
 }
