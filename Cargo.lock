@@ -4233,6 +4233,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "qwen35-tokenspeed"
+version = "0.1.0"
+dependencies = [
+ "qwen35",
+ "thiserror 2.0.21",
+ "tokenspeed-sys",
+]
+
+[[package]]
 name = "qwen38-flash-next"
 version = "0.1.0"
 dependencies = [
